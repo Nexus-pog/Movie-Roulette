@@ -1,0 +1,18 @@
+# Runtime dependencies & environment secrets
+node_modules/
+.env
+.env.*
+!.env.example
+
+# Runtime state, private session store & signing secret
+sessions/
+state.json
+*.tmp
+
+# Local design-inspection artifacts
+.impeccable/build/
+.impeccable/review/
+
+# OS & editor files
+.DS_Store
+Thumbs.db

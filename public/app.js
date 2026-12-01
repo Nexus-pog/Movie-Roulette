@@ -1,0 +1,2638 @@
+(function (global) {
+  const { createWheel, createSoundEngine, createMotionController } = global.CR;
+
+  const ALL_TYPES = ['movie', 'tv', 'anime_series', 'anime_movie', 'other'];
+  const ALL_TIERS = ['underrated', 'essential'];
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const LEGACY_SESSIONS_STORAGE_KEY = 'cinema-roulette:sessions:v1';
+  const PREFS_STORAGE_KEY = 'cinema-roulette:prefs:v1';
+  const SUPPORTED_WATCH_REGIONS = ['US', 'IN', 'GB', 'CA', 'AU', 'DE', 'JP'];
+  const SESSION_ID_REGEX = /^[a-z0-9][a-z0-9_-]{2,31}$/;
+  const ID_PREFIXES = ['reel', 'noir', 'frame', 'lens', 'kino', 'spool', 'print', 'matte'];
+
+  const OFFLINE_PREVIEW_SLICES = [
+    { id: '001', title: 'Beyond the Infinite Two Minutes', year: '2020', language: 'Japanese', tier: 'underrated', type: 'movie', subcategory: 'Sci-Fi', synopsis: 'A Kyoto cafe owner discovers his downstairs monitor displays events two minutes into the future, triggering an ingenious single-take time loop.' },
+    { id: '022', title: 'Cure', year: '1997', language: 'Japanese', tier: 'underrated', type: 'movie', subcategory: 'Mystery', synopsis: 'A Tokyo detective investigates eerie murders linked to a quiet drifter with hypnotic power.' },
+    { id: '002', title: 'River', year: '2023', language: 'Japanese', tier: 'underrated', type: 'movie', subcategory: 'Sci-Fi', synopsis: 'A Kyoto inn becomes trapped in a repeating two-minute cycle.' },
+    { id: '004', title: 'Aniara', year: '2018', language: 'Swedish', tier: 'underrated', type: 'movie', subcategory: 'Sci-Fi', synopsis: 'A luxury Mars transport is knocked off course into deep space.' },
+    { id: '005', title: 'The Vast of Night', year: '2019', language: 'English', tier: 'underrated', type: 'movie', subcategory: 'Sci-Fi', synopsis: 'A switchboard operator and DJ chase a strange 1950s radio signal.' },
+    { id: '019', title: 'Brick', year: '2005', language: 'English', tier: 'underrated', type: 'movie', subcategory: 'Neo-Noir', synopsis: 'Hardboiled detective noir set in a California high school.' },
+    { id: '099', title: 'Primer', year: '2004', language: 'English', tier: 'underrated', type: 'movie', subcategory: 'Sci-Fi', synopsis: 'Two garage engineers build a bafflingly dense time-travel device.' },
+    { id: '020', title: 'Blue Ruin', year: '2013', language: 'English', tier: 'underrated', type: 'movie', subcategory: 'Thriller', synopsis: 'A soft-spoken drifter sets out on an improvised revenge journey.' },
+    { id: '098', title: 'Triangle', year: '2009', language: 'English', tier: 'underrated', type: 'movie', subcategory: 'Mystery', synopsis: 'Yacht passengers board an abandoned ocean liner caught in a loop.' },
+    { id: '009', title: 'Coherence', year: '2013', language: 'English', tier: 'underrated', type: 'movie', subcategory: 'Sci-Fi', synopsis: 'A passing comet fractures reality during an intimate dinner party.' },
+    { id: '003', title: 'Timecrimes', year: '2007', language: 'Spanish', tier: 'underrated', type: 'movie', subcategory: 'Sci-Fi', synopsis: 'A suburban man stumbles into a looping time-travel thriller.' },
+    { id: '006', title: 'Prospect', year: '2018', language: 'English', tier: 'underrated', type: 'movie', subcategory: 'Sci-Fi', synopsis: 'A father and daughter mine toxic alien moons.' },
+  ];
+
+  const OFFLINE_WATCHED_EXTRAS = [
+    { id: '015', title: 'eXistenZ', year: '1999', language: 'English', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: "David Cronenberg's surreal, organic VR-game thriller blurring reality and fleshy game pods." },
+    { id: '016', title: 'World on a Wire', year: '1973', language: 'German (English Subtitles)', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: "Fassbinder's sleek two-part simulated-reality paranoid thriller decades ahead of its time." },
+  ];
+
+  const OFFLINE_EXTRA_POOL = [
+    { id: '007', title: 'Upstream Color', year: '2013', language: 'English', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: 'Experimental, sensory sci-fi romance built around mind-controlling organisms and fractured lives.' },
+    { id: '008', title: 'The Endless', year: '2017', language: 'English', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: 'Lo-fi cosmic mystery about two brothers revisiting the UFO death cult they escaped years earlier.' },
+    { id: '010', title: 'The Infinite Man', year: '2014', language: 'English', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: 'Sharp Australian three-person time-loop romantic comedy set at an empty outback motel.' },
+    { id: '011', title: 'Save the Green Planet!', year: '2003', language: 'Korean (English Subtitles)', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: 'Wild genre-bending dark comedy and thriller about a man convinced his cruel boss is an alien.' },
+    { id: '012', title: 'Strange Days', year: '1995', language: 'English', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: 'Visionary cyberpunk neo-noir unfolding across the chaotic final hours of 1999 in Los Angeles.' },
+    { id: '013', title: 'Dark City', year: '1998', language: 'English', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: 'Expressionist sci-fi noir about an amnesiac hunted through a nocturnal city reshaped every midnight.' },
+    { id: '014', title: 'The Thirteenth Floor', year: '1999', language: 'English', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: 'Overlooked simulation-noir thriller exploring nested virtual worlds of 1937 and 1999 Los Angeles.' },
+    { id: '017', title: 'The Quiet Earth', year: '1985', language: 'English', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: 'Haunting New Zealand post-apocalyptic mystery about a scientist waking up seemingly alone on Earth.' },
+    { id: '018', title: 'Summer Time Machine Blues', year: '2005', language: 'Japanese (English Subtitles)', tier: 'underrated', type: 'movie', subcategory: '1. Sci-Fi, Speculative & Mind-Bending Movies', synopsis: 'Joyful college sci-fi club comedy where students use a time machine just to save a broken AC remote.' },
+    { id: '021', title: 'Under the Silver Lake', year: '2018', language: 'English', tier: 'underrated', type: 'movie', subcategory: '2. Mystery, Neo-Noir & Psychological Thrillers', synopsis: 'Paranoid puzzle-box neo-noir following an aimless slacker decoding secret pop-culture clues in LA.' },
+    { id: '023', title: 'Confessions', year: '2010', language: 'Japanese (English Subtitles)', tier: 'underrated', type: 'movie', subcategory: '2. Mystery, Neo-Noir & Psychological Thrillers', synopsis: 'Ice-cold, razor-edged revenge thriller narrated by a middle-school teacher addressing her class.' },
+    { id: '024', title: 'No Mercy', year: '2010', language: 'Korean (English Subtitles)', tier: 'underrated', type: 'movie', subcategory: '2. Mystery, Neo-Noir & Psychological Thrillers', synopsis: 'Twisty forensic-pathologist thriller racing to save a kidnapped daughter through a lethal mind game.' },
+    { id: '025', title: 'Memoir of a Murderer', year: '2017', language: 'Korean (English Subtitles)', tier: 'underrated', type: 'movie', subcategory: '2. Mystery, Neo-Noir & Psychological Thrillers', synopsis: "Retired serial killer losing his memory to Alzheimer's fights to protect his daughter from a new killer." },
+    { id: '026', title: 'The Invisible Guest', year: '2016', language: 'Spanish (English Subtitles)', tier: 'underrated', type: 'movie', subcategory: '2. Mystery, Neo-Noir & Psychological Thrillers', synopsis: 'Clockwork locked-room Spanish mystery peeling back unreliable testimony layer by layer.' },
+    { id: '027', title: 'Tell No One', year: '2006', language: 'French (English Subtitles)', tier: 'underrated', type: 'movie', subcategory: '2. Mystery, Neo-Noir & Psychological Thrillers', synopsis: 'Breathless French thriller about a doctor receiving evidence suggesting his murdered wife is alive.' },
+    { id: '028', title: 'The Vanishing', year: '1988', language: 'Dutch / French (English Subtitles)', tier: 'underrated', type: 'movie', subcategory: '2. Mystery, Neo-Noir & Psychological Thrillers', synopsis: 'Chilling, clinically unnerving psychological masterpiece about obsession after a sudden disappearance.' },
+  ];
+
+  const TYPE_LABELS = {
+    movie: 'Movie',
+    tv: 'TV Show',
+    anime_series: 'Anime Series',
+    anime_movie: 'Anime Movie',
+    other: 'Docs & More',
+  };
+
+  const els = {
+    filterPools: document.getElementById('filter-pools'),
+    poolAllBtn: document.getElementById('pool-all-btn'),
+    filterTiers: document.getElementById('filter-tiers'),
+    filterSearch: document.getElementById('filter-search'),
+    eligibleCount: document.getElementById('eligible-count'),
+    sessionBtn: document.getElementById('session-btn'),
+    wheelShell: document.getElementById('wheel-shell'),
+    wheelCanvas: document.getElementById('wheel-canvas'),
+    wheelPointer: document.getElementById('wheel-pointer'),
+    needleReadout: document.getElementById('needle-readout'),
+    needleText: document.getElementById('needle-text'),
+    spinBtn: document.getElementById('spin-btn'),
+    hubSpinBtn: document.getElementById('hub-spin-btn'),
+    reshuffleBtn: document.getElementById('reshuffle-btn'),
+    muteBtn: document.getElementById('mute-btn'),
+    tabQueue: document.getElementById('tab-queue'),
+    tabArchive: document.getElementById('tab-archive'),
+    tabBrowse: document.getElementById('tab-browse'),
+    panelQueue: document.getElementById('panel-queue'),
+    panelArchive: document.getElementById('panel-archive'),
+    panelBrowse: document.getElementById('panel-browse'),
+    archiveToolbar: document.getElementById('archive-toolbar'),
+    archiveRatingSummary: document.getElementById('archive-rating-summary'),
+    archiveSortRecent: document.getElementById('archive-sort-recent'),
+    archiveSortTop: document.getElementById('archive-sort-top'),
+    queueCount: document.getElementById('queue-count'),
+    archiveCount: document.getElementById('archive-count'),
+    browseCount: document.getElementById('browse-count'),
+    queueList: document.getElementById('queue-list'),
+    archiveList: document.getElementById('archive-list'),
+    browseList: document.getElementById('browse-list'),
+    noteTitle: document.getElementById('note-title'),
+    noteMeta: document.getElementById('note-meta'),
+    noteSynopsis: document.getElementById('note-synopsis'),
+    programWatchBtn: document.getElementById('program-watch-btn'),
+    filterSubcategory: document.getElementById('filter-subcategory'),
+    modeSampleBtn: document.getElementById('mode-sample-btn'),
+    modeFullBtn: document.getElementById('mode-full-btn'),
+    resetFiltersBtn: document.getElementById('reset-filters-btn'),
+    poolSummaryReadout: document.getElementById('pool-summary-readout'),
+    dossierSessionName: document.getElementById('dossier-session-name'),
+    dossierWatchingCount: document.getElementById('dossier-watching-count'),
+    dossierWatchedCount: document.getElementById('dossier-watched-count'),
+    dossierAvgRating: document.getElementById('dossier-avg-rating'),
+    dossierEligibleCount: document.getElementById('dossier-eligible-count'),
+    openSessionDrawerBtn: document.getElementById('open-session-drawer-btn'),
+    restoreAllWatchedBtn: document.getElementById('restore-all-watched-btn'),
+    mediumIndexGrid: document.getElementById('medium-index-grid'),
+    sessionModal: document.getElementById('session-modal'),
+    sessionModalTitle: document.getElementById('session-modal-title'),
+    sessionCloseBtn: document.getElementById('session-close-btn'),
+    sessionAuthView: document.getElementById('session-auth-view'),
+    authTabLogin: document.getElementById('auth-tab-login'),
+    authTabRegister: document.getElementById('auth-tab-register'),
+    sessionAuthForm: document.getElementById('session-auth-form'),
+    authSessionId: document.getElementById('auth-session-id'),
+    generateSessionIdBtn: document.getElementById('generate-session-id-btn'),
+    authPassword: document.getElementById('auth-password'),
+    togglePasswordBtn: document.getElementById('toggle-password-btn'),
+    authConfirmRow: document.getElementById('auth-confirm-row'),
+    authPasswordConfirm: document.getElementById('auth-password-confirm'),
+    authSubmitBtn: document.getElementById('auth-submit-btn'),
+    authBackToActiveBtn: document.getElementById('auth-back-to-active-btn'),
+    sessionActiveView: document.getElementById('session-active-view'),
+    activeSessionIdLabel: document.getElementById('active-session-id-label'),
+    activeSessionWatchingCount: document.getElementById('active-session-watching-count'),
+    activeSessionWatchedCount: document.getElementById('active-session-watched-count'),
+    activeSessionAvgRating: document.getElementById('active-session-avg-rating'),
+    sessionWatchRegion: document.getElementById('session-watch-region'),
+    sessionLogoutBtn: document.getElementById('session-logout-btn'),
+    sessionSwitchBtn: document.getElementById('session-switch-btn'),
+    sessionFeedback: document.getElementById('session-feedback'),
+    winnerModal: document.getElementById('winner-modal'),
+    winnerCloseBtn: document.getElementById('winner-close-btn'),
+    winnerKicker: document.getElementById('winner-kicker'),
+    winnerModalTitle: document.getElementById('winner-modal-title'),
+    winnerBadges: document.getElementById('winner-badges'),
+    winnerSynopsis: document.getElementById('winner-synopsis'),
+    winnerCountdownBox: document.getElementById('winner-countdown-box'),
+    winnerCountdownLabel: document.getElementById('winner-countdown-label'),
+    winnerTimerReadout: document.getElementById('winner-timer-readout'),
+    winnerTrack: document.getElementById('winner-track'),
+    winnerProgressFill: document.getElementById('winner-progress-fill'),
+    winnerRatingBox: document.getElementById('winner-rating-box'),
+    winnerRatingStars: document.getElementById('winner-rating-stars'),
+    winnerRatingNote: document.getElementById('winner-rating-note'),
+    winnerKeepBtn: document.getElementById('winner-keep-btn'),
+    winnerWatchedBtn: document.getElementById('winner-watched-btn'),
+    winnerRestoreBtn: document.getElementById('winner-restore-btn'),
+    winnerWatchPanel: document.getElementById('winner-watch-panel'),
+    winnerWatchRegion: document.getElementById('winner-watch-region'),
+    winnerWatchContent: document.getElementById('winner-watch-content'),
+    watchModal: document.getElementById('watch-modal'),
+    watchModalKicker: document.getElementById('watch-modal-kicker'),
+    watchModalTitle: document.getElementById('watch-modal-title'),
+    closeWatchModalBtn: document.getElementById('close-watch-modal-btn'),
+    watchModalMeta: document.getElementById('watch-modal-meta'),
+    watchModalRegion: document.getElementById('watch-modal-region'),
+    watchModalBody: document.getElementById('watch-modal-body'),
+  };
+
+  const sound = createSoundEngine();
+  const motion = createMotionController();
+  let lastTickSoundAt = 0;
+
+  let catalog = { items: [], parts: [], subcategories: [] };
+  let catalogById = new Map();
+  let sessionState = { authenticated: false, session: null };
+  let offlinePreviewSession = null;
+  let prefs = { muted: sound.isMuted(), watchRegion: 'US' };
+  let serverTimeOffsetMs = 0;
+  let guestExcludedIds = new Set();
+  let pendingSaveId = null;
+  let currentWinnerId = null;
+  let currentWatchModalItem = null;
+  let activeNoteItem = OFFLINE_PREVIEW_SLICES[0];
+  let authMode = 'login';
+  let showAuthViewWhileSignedIn = false;
+  let authInFlight = false;
+  let mutationInFlight = false;
+  let expirySyncInFlight = false;
+  let lastExpirySyncAt = 0;
+  let winnerDraftRating = null;
+  let archiveSortMode = 'recent';
+  const savingRatingIds = new Set();
+  const openNoteEditorIds = new Set();
+  const noteDraftById = new Map();
+  const ratingErrorById = new Map();
+
+  const MAX_WATCH_CACHE_ENTRIES = 200;
+  const WATCH_PROVIDER_GROUPS = [
+    { key: 'flatrate', label: 'STREAM', included: true },
+    { key: 'free', label: 'FREE', included: true },
+    { key: 'ads', label: 'ADS', included: false },
+    { key: 'rent', label: 'RENT', included: false },
+    { key: 'buy', label: 'BUY', included: false },
+  ];
+  const watchCache = new Map();
+  const watchInflight = new Map();
+  const panelRequestSeq = { winner: 0, modal: 0 };
+  const activeWatchPanelItem = { winner: null, modal: null };
+
+  let activeFilters = {
+    types: [...ALL_TYPES],
+    tiers: [...ALL_TIERS],
+    subcategory: 'all',
+    search: '',
+  };
+  let wheelMode = 'sample';
+  let wheelSlices = [...OFFLINE_PREVIEW_SLICES];
+  let spinInFlight = false;
+  let onlineMode = false;
+  let apiAvailable = false;
+
+  function purgeLegacySessionsStorage() {
+    try {
+      global.localStorage.removeItem(LEGACY_SESSIONS_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function normalizeWatchRegion(code) {
+    if (typeof code !== 'string') return 'US';
+    const upper = code.trim().toUpperCase();
+    return SUPPORTED_WATCH_REGIONS.includes(upper) ? upper : 'US';
+  }
+
+  function loadPrefs() {
+    const defaults = { muted: sound.isMuted(), watchRegion: 'US' };
+    try {
+      const raw = global.localStorage.getItem(PREFS_STORAGE_KEY);
+      if (!raw) return defaults;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return defaults;
+      const watchRegion = normalizeWatchRegion(parsed.watchRegion);
+      const muted = typeof parsed.muted === 'boolean' ? parsed.muted : defaults.muted;
+      return { muted, watchRegion };
+    } catch {
+      return defaults;
+    }
+  }
+
+  function savePrefs() {
+    try {
+      global.localStorage.setItem(
+        PREFS_STORAGE_KEY,
+        JSON.stringify({ muted: Boolean(prefs.muted), watchRegion: prefs.watchRegion }),
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function getWatchRegion() {
+    return prefs.watchRegion;
+  }
+
+  function syncRegionSelects(region) {
+    const selects = [els.sessionWatchRegion, els.winnerWatchRegion, els.watchModalRegion];
+    for (const sel of selects) {
+      if (sel) sel.value = region;
+    }
+  }
+
+  function setWatchRegion(code) {
+    prefs.watchRegion = normalizeWatchRegion(code);
+    savePrefs();
+    syncRegionSelects(prefs.watchRegion);
+    return prefs.watchRegion;
+  }
+
+  function extractStartYear(yearStr) {
+    if (typeof yearStr !== 'string' && typeof yearStr !== 'number') return '';
+    const match = String(yearStr).match(/(?:^|\D)(\d{4})(?!\d)/);
+    return match ? match[1] : '';
+  }
+
+  function isSafeHttpsUrl(url) {
+    if (typeof url !== 'string' || !url.startsWith('https://')) return false;
+    try {
+      const parsed = new URL(url);
+      return parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  function buildClientWatchLinks(item, region = getWatchRegion()) {
+    const resolvedRegion = normalizeWatchRegion(region);
+    const title = String(item?.title ?? '').trim();
+    const startYear = extractStartYear(item?.year);
+    const queryWithYear = startYear ? `${title} ${startYear}` : title;
+    const encodedTitle = encodeURIComponent(title);
+
+    const links = [
+      {
+        label: 'JustWatch',
+        kind: 'aggregator',
+        url: `https://www.justwatch.com/${resolvedRegion.toLowerCase()}/search?q=${encodedTitle}`,
+      },
+      {
+        label: 'IMDb',
+        kind: 'catalog',
+        url: `https://www.imdb.com/find/?q=${encodeURIComponent(queryWithYear)}&s=tt`,
+      },
+    ];
+
+    const type = item?.type;
+    if (type === 'anime_series' || type === 'anime_movie') {
+      links.push(
+        {
+          label: 'Crunchyroll',
+          kind: 'streaming',
+          url: `https://www.crunchyroll.com/search?q=${encodedTitle}`,
+        },
+        {
+          label: 'AniList',
+          kind: 'catalog',
+          url: `https://anilist.co/search/anime?search=${encodedTitle}`,
+        },
+      );
+    } else if (type === 'movie') {
+      links.push(
+        {
+          label: 'TMDB',
+          kind: 'catalog',
+          url: `https://www.themoviedb.org/search/movie?query=${encodedTitle}`,
+        },
+        {
+          label: 'Letterboxd',
+          kind: 'catalog',
+          url: `https://letterboxd.com/search/${encodedTitle}/`,
+        },
+      );
+    } else {
+      const tmdbPath = type === 'tv' ? '/tv' : '';
+      const watchQuery = `where to watch ${queryWithYear}`;
+      links.push(
+        {
+          label: 'TMDB',
+          kind: 'catalog',
+          url: `https://www.themoviedb.org/search${tmdbPath}?query=${encodedTitle}`,
+        },
+        {
+          label: 'Watch Search',
+          kind: 'search',
+          url: `https://www.google.com/search?q=${encodeURIComponent(watchQuery)}`,
+        },
+      );
+    }
+
+    return links;
+  }
+
+  function getCachedWatchData(key) {
+    const entry = watchCache.get(key);
+    if (!entry) return null;
+    watchCache.delete(key);
+    watchCache.set(key, entry);
+    return entry;
+  }
+
+  function setCachedWatchData(key, payload) {
+    if (watchCache.has(key)) {
+      watchCache.delete(key);
+    }
+    while (watchCache.size >= MAX_WATCH_CACHE_ENTRIES) {
+      const oldestKey = watchCache.keys().next().value;
+      watchCache.delete(oldestKey);
+    }
+    watchCache.set(key, payload);
+  }
+
+  function buildFallbackWatchPayload(item, region) {
+    const resolvedRegion = normalizeWatchRegion(region);
+    return {
+      id: item.id,
+      region: resolvedRegion,
+      mode: 'links_only',
+      tmdb: null,
+      links: buildClientWatchLinks(item, resolvedRegion),
+      fallback: true,
+    };
+  }
+
+  async function fetchWhereToWatch(item, region) {
+    const resolvedRegion = normalizeWatchRegion(region);
+    if (!apiAvailable) {
+      return buildFallbackWatchPayload(item, resolvedRegion);
+    }
+
+    const cacheKey = `${item.id}:${resolvedRegion}`;
+    const cached = getCachedWatchData(cacheKey);
+    if (cached) return cached;
+
+    if (watchInflight.has(cacheKey)) {
+      return watchInflight.get(cacheKey);
+    }
+
+    const requestPromise = (async () => {
+      try {
+        const data = await apiJson(
+          `/api/where-to-watch?id=${encodeURIComponent(item.id)}&region=${encodeURIComponent(resolvedRegion)}`,
+          { method: 'GET' },
+        );
+        const payload = {
+          id: data?.id || item.id,
+          region: normalizeWatchRegion(data?.region || resolvedRegion),
+          mode: data?.mode === 'tmdb_plus_links' ? 'tmdb_plus_links' : 'links_only',
+          tmdb: data?.tmdb || null,
+          links: Array.isArray(data?.links) && data.links.length > 0
+            ? data.links
+            : buildClientWatchLinks(item, resolvedRegion),
+          fallback: false,
+        };
+        setCachedWatchData(cacheKey, payload);
+        return payload;
+      } catch {
+        return buildFallbackWatchPayload(item, resolvedRegion);
+      } finally {
+        watchInflight.delete(cacheKey);
+      }
+    })();
+
+    watchInflight.set(cacheKey, requestPromise);
+    return requestPromise;
+  }
+
+  function createExternalArrowSvg() {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'watch-link-arrow');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.6');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+
+    const path = document.createElementNS(svgNS, 'path');
+    path.setAttribute('d', 'M4.5 11.5L11.5 4.5M6 4.5H11.5V10');
+    svg.append(path);
+    return svg;
+  }
+
+  function renderWatchPanel(containerEl, payload) {
+    if (!containerEl || !payload) return;
+    containerEl.innerHTML = '';
+
+    if (payload.mode === 'tmdb_plus_links' && payload.tmdb) {
+      const groupsEl = document.createElement('div');
+      groupsEl.className = 'watch-provider-groups';
+      let hasProviders = false;
+
+      for (const group of WATCH_PROVIDER_GROUPS) {
+        const providers = Array.isArray(payload.tmdb[group.key]) ? payload.tmdb[group.key] : [];
+        const validProviders = providers.filter((p) => p && typeof p.name === 'string' && p.name.trim() !== '');
+        if (validProviders.length === 0) continue;
+
+        hasProviders = true;
+        const row = document.createElement('div');
+        row.className = 'watch-group-row';
+
+        const label = document.createElement('span');
+        label.className = 'watch-group-label';
+        label.textContent = group.label;
+
+        const list = document.createElement('div');
+        list.className = 'watch-provider-list';
+        for (const provider of validProviders) {
+          const pill = document.createElement('span');
+          pill.className = `watch-provider-pill ${group.included ? 'is-included' : 'is-transactional'}`;
+          pill.textContent = provider.name.trim();
+          list.append(pill);
+        }
+
+        row.append(label, list);
+        groupsEl.append(row);
+      }
+
+      if (hasProviders) {
+        containerEl.append(groupsEl);
+      } else {
+        const note = document.createElement('p');
+        note.className = 'watch-status-note';
+        note.textContent = `No streaming or rental providers listed in ${payload.region}. Try the search links below.`;
+        containerEl.append(note);
+      }
+
+      const attribution = document.createElement('p');
+      attribution.className = 'watch-attribution';
+      attribution.append(document.createTextNode('Data via TMDB & JustWatch'));
+      if (isSafeHttpsUrl(payload.tmdb.justWatchUrl)) {
+        attribution.append(document.createTextNode(' · '));
+        const jwLink = document.createElement('a');
+        jwLink.className = 'watch-attribution-link';
+        jwLink.href = payload.tmdb.justWatchUrl;
+        jwLink.target = '_blank';
+        jwLink.rel = 'noopener noreferrer';
+        jwLink.append(document.createTextNode('JustWatch listing'), createExternalArrowSvg());
+        attribution.append(jwLink);
+      }
+      containerEl.append(attribution);
+    } else {
+      const note = document.createElement('p');
+      note.className = 'watch-status-note';
+      note.textContent = 'Curated platform search links';
+      containerEl.append(note);
+    }
+
+    const linkGrid = document.createElement('div');
+    linkGrid.className = 'watch-link-grid';
+    for (const link of payload.links || []) {
+      if (!link || !isSafeHttpsUrl(link.url)) continue;
+      const anchor = document.createElement('a');
+      anchor.className = 'watch-link-btn';
+      anchor.href = link.url;
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = String(link.label || 'Watch');
+      anchor.append(labelSpan, createExternalArrowSvg());
+      linkGrid.append(anchor);
+    }
+    containerEl.append(linkGrid);
+    motion.animateWatchPanel(containerEl);
+  }
+
+  async function loadAndRenderWatchPanel(item, containerEl, panelKey) {
+    if (!item || !containerEl) return;
+    const region = getWatchRegion();
+    const seq = (panelRequestSeq[panelKey] || 0) + 1;
+    panelRequestSeq[panelKey] = seq;
+    activeWatchPanelItem[panelKey] = item;
+
+    const cacheKey = `${item.id}:${region}`;
+    const cached = apiAvailable ? getCachedWatchData(cacheKey) : null;
+    if (cached) {
+      renderWatchPanel(containerEl, cached);
+      return;
+    }
+
+    if (apiAvailable) {
+      containerEl.innerHTML = '';
+      const loading = document.createElement('p');
+      loading.className = 'watch-status-note';
+      loading.textContent = `Checking ${region} watch availability…`;
+      containerEl.append(loading);
+    }
+
+    const payload = await fetchWhereToWatch(item, region);
+
+    if (seq !== panelRequestSeq[panelKey] || !containerEl.isConnected) return;
+    if (panelKey === 'winner' && (!els.winnerModal?.open || currentWinnerId !== item.id)) return;
+    if (panelKey === 'modal' && (!els.watchModal?.open || currentWatchModalItem?.id !== item.id)) return;
+    if (getWatchRegion() !== region) return;
+
+    renderWatchPanel(containerEl, payload);
+  }
+
+  function refreshVisibleWatchPanels() {
+    if (els.winnerModal?.open) {
+      const winnerItem = (currentWinnerId && catalogById.get(currentWinnerId)) || activeWatchPanelItem.winner;
+      if (winnerItem && els.winnerWatchContent) {
+        loadAndRenderWatchPanel(winnerItem, els.winnerWatchContent, 'winner');
+      }
+    }
+    if (els.watchModal?.open && currentWatchModalItem && els.watchModalBody) {
+      loadAndRenderWatchPanel(currentWatchModalItem, els.watchModalBody, 'modal');
+    }
+  }
+
+  function syncServerClock(serverNow) {
+    if (typeof serverNow === 'number' && Number.isFinite(serverNow)) {
+      serverTimeOffsetMs = serverNow - Date.now();
+    }
+  }
+
+  function nowServerMs() {
+    return Date.now() + serverTimeOffsetMs;
+  }
+
+  function getActiveSessionRecord() {
+    if (apiAvailable) {
+      return sessionState.authenticated ? sessionState.session : null;
+    }
+    return offlinePreviewSession;
+  }
+
+  function clearPrivateViewState() {
+    sessionState = { authenticated: false, session: null };
+    pendingSaveId = null;
+    currentWinnerId = null;
+    guestExcludedIds.clear();
+    showAuthViewWhileSignedIn = false;
+    winnerDraftRating = null;
+    archiveSortMode = 'recent';
+    savingRatingIds.clear();
+    openNoteEditorIds.clear();
+    noteDraftById.clear();
+    ratingErrorById.clear();
+    if (els.authSessionId) els.authSessionId.value = '';
+    if (els.authPassword) els.authPassword.value = '';
+    if (els.authPasswordConfirm) els.authPasswordConfirm.value = '';
+    if (els.winnerRatingNote) els.winnerRatingNote.value = '';
+    if (els.winnerRatingStars) els.winnerRatingStars.innerHTML = '';
+    if (els.winnerRatingBox) els.winnerRatingBox.hidden = true;
+    setPasswordVisibility(false);
+    renderSessionButton();
+    renderQueueList();
+    renderArchiveList();
+    renderSecondaryDossier(getFilteredEligible().length);
+  }
+
+  async function apiJson(url, options = {}) {
+    const method = String(options.method || 'GET').toUpperCase();
+    const defaultHeaders =
+      method === 'GET' || method === 'HEAD' ? {} : { 'Content-Type': 'application/json' };
+    const res = await fetch(url, {
+      ...options,
+      credentials: 'same-origin',
+      headers: {
+        ...defaultHeaders,
+        ...(options.headers || {}),
+      },
+    });
+
+    const data = await res.json().catch(() => ({}));
+    syncServerClock(data?.serverNow);
+
+    const isProtectedSessionMutation =
+      url.startsWith('/api/sessions/')
+      && url !== '/api/sessions/login'
+      && url !== '/api/sessions/register'
+      && url !== '/api/sessions/me'
+      && url !== '/api/sessions/logout';
+
+    if (res.status === 401 && isProtectedSessionMutation) {
+      clearPrivateViewState();
+      renderPoolAndWheel(false);
+      openSessionModal('login', null, 'Your session expired or was signed out. Please sign in again.');
+      const authErr = new Error(data?.error || 'Authentication required.');
+      authErr.status = 401;
+      authErr.handledAuth = true;
+      throw authErr;
+    }
+
+    if (!res.ok) {
+      const err = new Error(data?.error || `Request failed (${res.status}).`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+
+    return data;
+  }
+
+  function formatReadout(item) {
+    if (!item) return 'Ready to spin';
+    return `${item.id} · ${item.title} (${item.year})`;
+  }
+
+  function updateProgramNote(item) {
+    activeNoteItem = item || null;
+    if (!item) {
+      if (els.noteTitle) els.noteTitle.textContent = 'No Eligible Titles';
+      if (els.noteMeta) els.noteMeta.textContent = 'Adjust filters or restore watched titles';
+      if (els.noteSynopsis) els.noteSynopsis.textContent = '';
+      if (els.programWatchBtn) {
+        els.programWatchBtn.disabled = true;
+        els.programWatchBtn.setAttribute('aria-label', 'Where to watch unavailable');
+      }
+      return;
+    }
+    if (els.noteTitle) els.noteTitle.textContent = `${item.title} (${item.year})`;
+    if (els.noteMeta) {
+      const tierLabel = item.tier === 'underrated' ? 'Underrated' : 'Essential';
+      const sub = item.subcategory || TYPE_LABELS[item.type] || 'Cinema';
+      els.noteMeta.textContent = `#${item.id} · ${sub} · ${tierLabel} · ${item.language}`;
+    }
+    if (els.noteSynopsis) {
+      els.noteSynopsis.textContent = item.synopsis || '';
+    }
+    if (els.programWatchBtn) {
+      els.programWatchBtn.disabled = false;
+      els.programWatchBtn.setAttribute('aria-label', `Where to watch ${item.title}`);
+    }
+  }
+
+  const wheel = createWheel(els.wheelCanvas, {
+    onTick(item) {
+      const now = performance.now();
+      if (now - lastTickSoundAt > 24) {
+        sound.playTick();
+        lastTickSoundAt = now;
+      }
+      if (item && els.needleText) {
+        els.needleText.textContent = formatReadout(item);
+      }
+    },
+    onHover(item) {
+      if (wheel.isSpinning()) return;
+      const target = item || wheel.getActiveSlice();
+      if (els.needleText && target) {
+        els.needleText.textContent = formatReadout(target);
+      }
+      if (target) updateProgramNote(target);
+    },
+    onClapper(angleDeg) {
+      els.wheelPointer?.style.setProperty('--clapper-angle', `${angleDeg.toFixed(2)}deg`);
+    },
+    onSpinStateChange(isSpinning) {
+      els.wheelShell?.classList.toggle('spinning', isSpinning);
+    },
+  });
+
+  function reconcileOfflineExpired(nowMs = nowServerMs()) {
+    if (apiAvailable || !offlinePreviewSession) return false;
+    const stillActive = [];
+    const newlyWatched = [];
+    const watchedIds = new Set(offlinePreviewSession.archived.map((e) => e.id));
+
+    for (const entry of offlinePreviewSession.activeQueue) {
+      if (entry.expiresAt <= nowMs) {
+        if (!watchedIds.has(entry.id)) {
+          watchedIds.add(entry.id);
+          newlyWatched.push({
+            id: entry.id,
+            selectedAt: entry.selectedAt,
+            expiredAt: nowMs,
+            archivedReason: 'expired_24h',
+          });
+        }
+      } else {
+        stillActive.push(entry);
+      }
+    }
+
+    if (newlyWatched.length > 0) {
+      offlinePreviewSession.activeQueue = stillActive;
+      offlinePreviewSession.archived = [...newlyWatched, ...offlinePreviewSession.archived];
+      return true;
+    }
+    return false;
+  }
+
+  function cryptoRandomInt(maxExclusive) {
+    if (maxExclusive <= 1) return 0;
+    const arr = new Uint32Array(1);
+    const limit = Math.floor(0x100000000 / maxExclusive) * maxExclusive;
+    let value;
+    do {
+      crypto.getRandomValues(arr);
+      value = arr[0];
+    } while (value >= limit);
+    return value % maxExclusive;
+  }
+
+  function generatePrivateSessionId() {
+    const bytes = new Uint8Array(3);
+    crypto.getRandomValues(bytes);
+    const prefix = ID_PREFIXES[bytes[0] % ID_PREFIXES.length];
+    const hex = Array.from(bytes.slice(1))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `${prefix}-${hex}`;
+  }
+
+  function sampleUniform(items, count) {
+    if (items.length <= count) return [...items];
+    const copy = [...items];
+    for (let i = copy.length - 1; i > copy.length - 1 - count; i -= 1) {
+      const j = cryptoRandomInt(i + 1);
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy.slice(copy.length - count);
+  }
+
+  function formatDuration(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    return [hrs, mins, secs].map((v) => String(v).padStart(2, '0')).join(':');
+  }
+
+  function getFilteredEligible() {
+    const session = getActiveSessionRecord();
+    const excluded = session
+      ? new Set([
+          ...session.activeQueue.map((e) => e.id),
+          ...session.archived.map((e) => e.id),
+        ])
+      : guestExcludedIds;
+    const query = activeFilters.search.trim().toLowerCase();
+
+    return catalog.items.filter((item) => {
+      if (excluded.has(item.id)) return false;
+      if (!activeFilters.types.includes(item.type)) return false;
+      if (!activeFilters.tiers.includes(item.tier)) return false;
+      if (activeFilters.subcategory !== 'all' && item.subcategory !== activeFilters.subcategory) return false;
+      if (query) {
+        const hay = `${item.title} ${item.year} ${item.language} ${item.synopsis} ${item.subcategory}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderMuteButton() {
+    const muted = sound.isMuted();
+    if (!els.muteBtn) return;
+    els.muteBtn.setAttribute('aria-pressed', String(muted));
+    els.muteBtn.setAttribute('aria-label', muted ? 'Unmute wheel sound effects' : 'Mute wheel sound effects');
+    const lbl = els.muteBtn.querySelector('.sound-label');
+    if (lbl) lbl.textContent = muted ? 'Muted' : 'Sound On';
+  }
+
+  function renderSessionButton() {
+    if (!els.sessionBtn) return;
+    const labelSpan = els.sessionBtn.querySelector('.session-btn-label') || els.sessionBtn;
+    if (!apiAvailable && onlineMode) {
+      labelSpan.textContent = 'Offline Preview';
+      els.sessionBtn.title = 'Offline Preview · Server required for Private Sessions';
+      return;
+    }
+    if (sessionState.authenticated && sessionState.session) {
+      labelSpan.textContent = `Session: ${sessionState.session.id}`;
+      els.sessionBtn.title = `Signed in as ${sessionState.session.id}`;
+      return;
+    }
+    labelSpan.textContent = 'Private · Sign In';
+    els.sessionBtn.title = 'Sign in or create a private Session ID';
+  }
+
+  function renderPoolFilterButtons() {
+    if (!els.filterPools) return;
+    const allSelected = ALL_TYPES.every((t) => activeFilters.types.includes(t));
+    els.poolAllBtn?.classList.toggle('active', allSelected);
+    els.poolAllBtn?.setAttribute('aria-pressed', String(allSelected));
+
+    for (const btn of els.filterPools.querySelectorAll('button[data-type]')) {
+      const isActive = activeFilters.types.includes(btn.dataset.type);
+      btn.classList.toggle('is-selected', !allSelected && isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    }
+
+    for (const btn of els.filterTiers?.querySelectorAll('button[data-tier]') || []) {
+      const isActive = activeFilters.tiers.includes(btn.dataset.tier);
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    }
+  }
+
+  function createLockedLedgerCard() {
+    const card = document.createElement('li');
+    card.className = 'ledger-locked-card';
+
+    const head = document.createElement('div');
+    head.className = 'ledger-locked-head';
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'ledger-lock-icon');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.85');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+
+    const rect = document.createElementNS(svgNS, 'rect');
+    rect.setAttribute('x', '4.5');
+    rect.setAttribute('y', '10.5');
+    rect.setAttribute('width', '15');
+    rect.setAttribute('height', '10');
+    rect.setAttribute('rx', '2');
+
+    const shackle = document.createElementNS(svgNS, 'path');
+    shackle.setAttribute('d', 'M8 10.5V7.5a4 4 0 0 1 8 0v3');
+
+    const keyhole = document.createElementNS(svgNS, 'circle');
+    keyhole.setAttribute('cx', '12');
+    keyhole.setAttribute('cy', '15.5');
+    keyhole.setAttribute('r', '1.1');
+    keyhole.setAttribute('fill', 'currentColor');
+    keyhole.setAttribute('stroke', 'none');
+
+    svg.append(rect, shackle, keyhole);
+
+    const heading = document.createElement('h3');
+    heading.className = 'ledger-locked-title';
+    heading.textContent = 'Private Ledger Locked';
+    head.append(svg, heading);
+
+    const copy = document.createElement('p');
+    copy.className = 'ledger-locked-copy';
+    copy.textContent = 'Sign in or create a private Session ID to save your 24-hour watchlist, watched history, and ratings.';
+
+    const cta = document.createElement('button');
+    cta.type = 'button';
+    cta.className = 'ledger-locked-btn';
+    cta.textContent = 'Sign In / Create Session';
+    cta.addEventListener('click', () => openSessionModal('login'));
+
+    card.append(head, copy, cta);
+    return card;
+  }
+
+  function createWatchRowButton(item) {
+    const watchBtn = document.createElement('button');
+    watchBtn.type = 'button';
+    watchBtn.className = 'btn-row-watch';
+    watchBtn.dataset.action = 'watch';
+    watchBtn.textContent = 'Watch';
+    watchBtn.setAttribute('aria-label', `Where to watch ${item.title}`);
+    watchBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openWatchModal(item);
+    });
+    return watchBtn;
+  }
+
+  function renderQueueList() {
+    if (!onlineMode || !els.queueList) return;
+    const session = getActiveSessionRecord();
+    if (!session) {
+      motion.animateCount(els.queueCount, 0);
+      els.queueList.innerHTML = '';
+      els.queueList.append(createLockedLedgerCard());
+      return;
+    }
+
+    const entries = session.activeQueue;
+    motion.animateCount(els.queueCount, entries.length);
+    els.queueList.innerHTML = '';
+
+    if (entries.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'ledger-row ledger-empty';
+      empty.textContent = 'No titles currently watching. Spin the wheel to cue tonight’s screening.';
+      els.queueList.append(empty);
+      return;
+    }
+
+    const now = nowServerMs();
+    entries.forEach((entry, idx) => {
+      const item = catalogById.get(entry.id);
+      if (!item) return;
+      const li = document.createElement('li');
+      li.className = 'ledger-row';
+      li.dataset.itemId = entry.id;
+
+      const num = document.createElement('span');
+      num.className = 'ledger-num tabular';
+      num.textContent = String(idx + 1).padStart(2, '0');
+
+      const main = document.createElement('div');
+      main.className = 'ledger-main';
+      const title = document.createElement('h3');
+      title.className = 'ledger-title';
+      title.textContent = `${item.title} · ${item.year}`;
+
+      const barWrap = document.createElement('div');
+      barWrap.className = 'ledger-bar-wrap';
+      const track = document.createElement('div');
+      track.className = 'progress-track';
+      const fill = document.createElement('div');
+      fill.className = 'progress-fill';
+      fill.dataset.progressId = entry.id;
+      const remaining = Math.max(0, entry.expiresAt - now);
+      const ratio = Math.max(0, Math.min(1, remaining / DAY_MS));
+      fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      track.append(fill);
+
+      const timer = document.createElement('span');
+      timer.className = 'ledger-timer tabular';
+      timer.dataset.countdownId = entry.id;
+      timer.textContent = formatDuration(remaining);
+      barWrap.append(track, timer);
+      main.append(title, barWrap);
+
+      const actions = document.createElement('div');
+      actions.className = 'ledger-actions';
+      const restoreBtn = document.createElement('button');
+      restoreBtn.type = 'button';
+      restoreBtn.className = 'btn-ledger';
+      restoreBtn.dataset.action = 'restore';
+      restoreBtn.textContent = 'Restore';
+      restoreBtn.addEventListener('click', () => handleRestore(entry.id, li));
+
+      const watchedBtn = document.createElement('button');
+      watchedBtn.type = 'button';
+      watchedBtn.className = 'btn-ledger';
+      watchedBtn.dataset.action = 'watched';
+      watchedBtn.textContent = 'Mark Watched';
+      watchedBtn.addEventListener('click', () => handleMarkWatched(entry.id, li));
+
+      actions.append(createWatchRowButton(item), restoreBtn, watchedBtn);
+      li.append(num, main, actions);
+      els.queueList.append(li);
+    });
+  }
+
+  function createStarSvg(className = 'star-svg') {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', className);
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+
+    const path = document.createElementNS(svgNS, 'path');
+    path.setAttribute(
+      'd',
+      'M12 2.4l2.92 5.92 6.53.95-4.72 4.6 1.11 6.5L12 17.3l-5.84 3.07 1.11-6.5-4.72-4.6 6.53-.95L12 2.4z',
+    );
+    svg.append(path);
+    return svg;
+  }
+
+  function createStarRatingControl({
+    currentRating = null,
+    label = 'Rating',
+    compact = false,
+    disabled = false,
+    onRate,
+  } = {}) {
+    let selectedRating =
+      Number.isInteger(currentRating) && currentRating >= 1 && currentRating <= 5 ? currentRating : null;
+
+    const wrap = document.createElement('div');
+    wrap.className = compact ? 'star-rating star-rating--compact' : 'star-rating';
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', label);
+
+    const buttons = [];
+
+    const syncButtons = (previewScore = 0) => {
+      const filledLimit = selectedRating || 0;
+      buttons.forEach((btn, idx) => {
+        const score = idx + 1;
+        btn.classList.toggle('is-filled', score <= filledLimit);
+        btn.classList.toggle('is-preview', previewScore > 0 && score <= previewScore);
+        btn.setAttribute('aria-pressed', String(selectedRating === score));
+        btn.setAttribute(
+          'aria-label',
+          selectedRating === score
+            ? `Clear ${score}-star rating`
+            : `Rate ${score} of 5 stars`,
+        );
+      });
+    };
+
+    for (let score = 1; score <= 5; score += 1) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = compact ? 'star-btn star-btn--compact' : 'star-btn';
+      btn.dataset.score = String(score);
+      btn.disabled = Boolean(disabled);
+      btn.append(createStarSvg('star-svg'));
+
+      btn.addEventListener('mouseenter', () => {
+        if (!btn.disabled) syncButtons(score);
+      });
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (btn.disabled) return;
+        const nextScore = selectedRating === score ? null : score;
+        selectedRating = nextScore;
+        syncButtons(0);
+        if (nextScore !== null) {
+          motion.animateStarSelection(wrap, nextScore);
+        }
+        if (typeof onRate === 'function') {
+          onRate(nextScore, score);
+        }
+      });
+
+      btn.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        const currentIndex = score - 1;
+        const nextIndex =
+          e.key === 'ArrowRight'
+            ? Math.min(buttons.length - 1, currentIndex + 1)
+            : Math.max(0, currentIndex - 1);
+        buttons[nextIndex]?.focus();
+      });
+
+      buttons.push(btn);
+      wrap.append(btn);
+    }
+
+    wrap.addEventListener('mouseleave', () => syncButtons(0));
+    syncButtons(0);
+    return wrap;
+  }
+
+  function computeArchiveStats(archived = []) {
+    const total = archived.length;
+    const ratedEntries = archived.filter(
+      (entry) => Number.isInteger(entry.rating) && entry.rating >= 1 && entry.rating <= 5,
+    );
+    const ratedCount = ratedEntries.length;
+    const avg =
+      ratedCount > 0
+        ? ratedEntries.reduce((sum, entry) => sum + entry.rating, 0) / ratedCount
+        : null;
+    return {
+      total,
+      ratedCount,
+      avgText: avg !== null ? avg.toFixed(1) : null,
+    };
+  }
+
+  function renderAvgRatingValue(el, session) {
+    if (!el) return;
+    el.innerHTML = '';
+    if (!session) {
+      el.textContent = 'Locked';
+      return;
+    }
+    const stats = computeArchiveStats(session.archived);
+    if (stats.avgText === null) {
+      el.textContent = '—';
+      return;
+    }
+    el.append(createStarSvg('stat-star-svg'), document.createTextNode(stats.avgText));
+  }
+
+  function updateArchiveSortButtons() {
+    const isTop = archiveSortMode === 'top_rated';
+    els.archiveSortRecent?.classList.toggle('is-active', !isTop);
+    els.archiveSortRecent?.setAttribute('aria-pressed', String(!isTop));
+    els.archiveSortTop?.classList.toggle('is-active', isTop);
+    els.archiveSortTop?.setAttribute('aria-pressed', String(isTop));
+  }
+
+  function renderArchiveList() {
+    if (!onlineMode || !els.archiveList) return;
+    const session = getActiveSessionRecord();
+    if (!session) {
+      if (els.archiveToolbar) els.archiveToolbar.hidden = true;
+      if (els.archiveRatingSummary) els.archiveRatingSummary.innerHTML = '';
+      updateArchiveSortButtons();
+      motion.animateCount(els.archiveCount, 0);
+      els.archiveList.innerHTML = '';
+      els.archiveList.append(createLockedLedgerCard());
+      return;
+    }
+
+    const entries = session.archived;
+    motion.animateCount(els.archiveCount, entries.length);
+    els.archiveList.innerHTML = '';
+
+    if (entries.length === 0) {
+      if (els.archiveToolbar) els.archiveToolbar.hidden = true;
+      if (els.archiveRatingSummary) els.archiveRatingSummary.innerHTML = '';
+      const empty = document.createElement('li');
+      empty.className = 'ledger-row ledger-empty';
+      empty.textContent = 'No watched titles recorded in this session yet.';
+      els.archiveList.append(empty);
+      return;
+    }
+
+    const stats = computeArchiveStats(entries);
+    if (els.archiveToolbar) els.archiveToolbar.hidden = false;
+    updateArchiveSortButtons();
+    if (els.archiveRatingSummary) {
+      els.archiveRatingSummary.innerHTML = '';
+      if (stats.ratedCount > 0) {
+        els.archiveRatingSummary.append(
+          createStarSvg('summary-star-svg'),
+          document.createTextNode(`Rated ${stats.ratedCount}/${stats.total} · Avg ${stats.avgText}`),
+        );
+      } else {
+        els.archiveRatingSummary.textContent = `${stats.total} Watched · Click stars to rate`;
+      }
+    }
+
+    const sortedEntries =
+      archiveSortMode === 'top_rated'
+        ? [...entries].sort((a, b) => {
+            const aRating = Number.isInteger(a.rating) && a.rating >= 1 && a.rating <= 5 ? a.rating : 0;
+            const bRating = Number.isInteger(b.rating) && b.rating >= 1 && b.rating <= 5 ? b.rating : 0;
+            if (aRating !== bRating) return bRating - aRating;
+            return (b.expiredAt || 0) - (a.expiredAt || 0);
+          })
+        : entries;
+
+    sortedEntries.forEach((entry, idx) => {
+      const item = catalogById.get(entry.id);
+      if (!item) return;
+      const li = document.createElement('li');
+      li.className = 'ledger-row';
+      li.dataset.itemId = entry.id;
+
+      const num = document.createElement('span');
+      num.className = 'ledger-num tabular';
+      num.textContent = String(idx + 1).padStart(2, '0');
+
+      const main = document.createElement('div');
+      main.className = 'ledger-main';
+      const title = document.createElement('h3');
+      title.className = 'ledger-title';
+      title.textContent = `${item.title} · ${item.year}`;
+      main.append(title);
+
+      const isSaving = savingRatingIds.has(entry.id);
+      const isNoteOpen = openNoteEditorIds.has(entry.id);
+      const hasRating = Number.isInteger(entry.rating) && entry.rating >= 1 && entry.rating <= 5;
+      const savedNote = typeof entry.ratingNote === 'string' ? entry.ratingNote.trim() : '';
+      const hasNote = savedNote.length > 0;
+
+      const ratingRow = document.createElement('div');
+      ratingRow.className = 'watched-rating-row';
+
+      const starControl = createStarRatingControl({
+        currentRating: hasRating ? entry.rating : null,
+        label: `Rate ${item.title}`,
+        compact: true,
+        disabled: isSaving,
+        onRate: (nextScore, clickedScore) => {
+          handleRateEntry(
+            entry.id,
+            { rating: nextScore, note: savedNote },
+            { animateStars: nextScore !== null, focusStarScore: clickedScore },
+          );
+        },
+      });
+
+      const scoreBadge = document.createElement('span');
+      scoreBadge.className = hasRating ? 'watched-score-badge tabular is-rated' : 'watched-score-badge tabular';
+      scoreBadge.textContent = hasRating ? `${entry.rating}/5` : 'Unrated';
+
+      const noteToggleBtn = document.createElement('button');
+      noteToggleBtn.type = 'button';
+      noteToggleBtn.className = 'btn-note-toggle';
+      noteToggleBtn.disabled = isSaving;
+      noteToggleBtn.textContent = isNoteOpen ? 'Close Note' : hasNote ? 'Edit Note' : 'Add Note';
+      noteToggleBtn.setAttribute('aria-expanded', String(isNoteOpen));
+      noteToggleBtn.addEventListener('click', () => {
+        if (openNoteEditorIds.has(entry.id)) {
+          openNoteEditorIds.delete(entry.id);
+          noteDraftById.delete(entry.id);
+          ratingErrorById.delete(entry.id);
+          renderArchiveList();
+        } else {
+          openNoteEditorIds.add(entry.id);
+          noteDraftById.set(entry.id, savedNote);
+          ratingErrorById.delete(entry.id);
+          renderArchiveList();
+          const inputEl = els.archiveList?.querySelector(
+            `[data-item-id="${entry.id}"] .watched-note-input`,
+          );
+          inputEl?.focus();
+        }
+      });
+
+      ratingRow.append(starControl, scoreBadge, noteToggleBtn);
+      main.append(ratingRow);
+
+      if (hasNote && !isNoteOpen) {
+        const quote = document.createElement('p');
+        quote.className = 'watched-note-quote';
+        quote.textContent = `“${savedNote}”`;
+        main.append(quote);
+      }
+
+      if (isNoteOpen) {
+        const form = document.createElement('form');
+        form.className = 'watched-note-form';
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'watched-note-input';
+        input.maxLength = 240;
+        input.placeholder = 'Brief screening note (max 240 chars)';
+        input.setAttribute('aria-label', `Screening note for ${item.title}`);
+        input.value = noteDraftById.has(entry.id) ? noteDraftById.get(entry.id) : savedNote;
+        input.disabled = isSaving;
+        input.addEventListener('input', () => {
+          noteDraftById.set(entry.id, input.value);
+        });
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'submit';
+        saveBtn.className = 'watched-note-btn watched-note-btn--save';
+        saveBtn.disabled = isSaving;
+        saveBtn.textContent = isSaving ? 'Saving…' : 'Save';
+
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'watched-note-btn';
+        clearBtn.dataset.noteClear = 'true';
+        clearBtn.disabled = isSaving || (!hasNote && !input.value.trim());
+        clearBtn.textContent = 'Clear';
+        clearBtn.setAttribute('aria-label', `Clear screening note for ${item.title}`);
+        clearBtn.addEventListener('click', () => {
+          handleRateEntry(
+            entry.id,
+            { rating: hasRating ? entry.rating : null, note: '' },
+            { closeNoteEditorOnSuccess: true },
+          );
+        });
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'watched-note-btn';
+        cancelBtn.disabled = isSaving;
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.addEventListener('click', () => {
+          openNoteEditorIds.delete(entry.id);
+          noteDraftById.delete(entry.id);
+          ratingErrorById.delete(entry.id);
+          renderArchiveList();
+        });
+
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const nextNote = input.value.trim().slice(0, 240);
+          handleRateEntry(
+            entry.id,
+            { rating: hasRating ? entry.rating : null, note: nextNote },
+            { closeNoteEditorOnSuccess: true },
+          );
+        });
+
+        form.append(input, saveBtn, clearBtn, cancelBtn);
+        main.append(form);
+      }
+
+      const rowError = ratingErrorById.get(entry.id);
+      if (rowError) {
+        const errEl = document.createElement('p');
+        errEl.className = 'watched-inline-error';
+        errEl.setAttribute('role', 'alert');
+        errEl.textContent = rowError;
+        main.append(errEl);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'ledger-actions';
+      const restoreBtn = document.createElement('button');
+      restoreBtn.type = 'button';
+      restoreBtn.className = 'btn-ledger';
+      restoreBtn.dataset.action = 'restore';
+      restoreBtn.textContent = 'Restore';
+      restoreBtn.addEventListener('click', () => handleRestore(entry.id, li));
+      actions.append(createWatchRowButton(item), restoreBtn);
+
+      li.append(num, main, actions);
+      els.archiveList.append(li);
+    });
+  }
+
+  function renderBrowseList(eligible) {
+    if (!onlineMode || !els.browseList) return;
+    motion.animateCount(els.browseCount, eligible.length);
+    els.browseList.innerHTML = '';
+
+    if (eligible.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'ledger-row ledger-empty';
+      empty.textContent = 'No titles match active filters.';
+      els.browseList.append(empty);
+      return;
+    }
+
+    const slice = eligible.slice(0, 80);
+    for (const item of slice) {
+      const li = document.createElement('li');
+      li.className = 'ledger-row';
+      li.dataset.selectable = 'true';
+      li.tabIndex = 0;
+      const num = document.createElement('span');
+      num.className = 'ledger-num tabular';
+      num.textContent = item.id;
+      const main = document.createElement('div');
+      main.className = 'ledger-main';
+      const title = document.createElement('h3');
+      title.className = 'ledger-title';
+      title.textContent = `${item.title} · ${item.year}`;
+      main.append(title);
+      const actions = document.createElement('div');
+      actions.className = 'ledger-actions';
+      actions.append(createWatchRowButton(item));
+      li.append(num, main, actions);
+
+      const inspectItem = () => {
+        if (els.needleText) els.needleText.textContent = formatReadout(item);
+        updateProgramNote(item);
+      };
+      li.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return;
+        inspectItem();
+      });
+      li.addEventListener('keydown', (e) => {
+        if (e.target !== li) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          inspectItem();
+        }
+      });
+      els.browseList.append(li);
+    }
+  }
+
+  function populateSubcategories() {
+    if (!els.filterSubcategory) return;
+    const subs = Array.isArray(catalog.subcategories) ? catalog.subcategories : [];
+    const current = activeFilters.subcategory;
+    els.filterSubcategory.innerHTML = '';
+    const allOpt = document.createElement('option');
+    allOpt.value = 'all';
+    allOpt.textContent = `All Subcategories (${subs.length})`;
+    els.filterSubcategory.append(allOpt);
+    for (const sub of subs) {
+      const opt = document.createElement('option');
+      opt.value = sub;
+      opt.textContent = sub;
+      els.filterSubcategory.append(opt);
+    }
+    els.filterSubcategory.value = subs.includes(current) ? current : 'all';
+  }
+
+  function renderSecondaryDossier(eligibleCount) {
+    const session = getActiveSessionRecord();
+    if (els.dossierSessionName) {
+      if (!apiAvailable && onlineMode) {
+        els.dossierSessionName.textContent = 'Offline Preview · Server required for Private Sessions';
+      } else if (session) {
+        els.dossierSessionName.textContent = `Private Session: ${session.id}`;
+      } else {
+        els.dossierSessionName.textContent = 'Guest Mode (Signed Out)';
+      }
+    }
+
+    if (els.dossierWatchingCount) {
+      els.dossierWatchingCount.textContent = session ? String(session.activeQueue.length) : 'Locked';
+    }
+    if (els.dossierWatchedCount) {
+      els.dossierWatchedCount.textContent = session ? String(session.archived.length) : 'Locked';
+    }
+    renderAvgRatingValue(els.dossierAvgRating, session);
+    if (els.dossierEligibleCount && eligibleCount !== undefined) {
+      els.dossierEligibleCount.textContent = String(eligibleCount);
+    }
+    if (els.openSessionDrawerBtn) {
+      if (!apiAvailable && onlineMode) {
+        els.openSessionDrawerBtn.textContent = 'Offline Preview';
+      } else if (session) {
+        els.openSessionDrawerBtn.textContent = 'Session & Region';
+      } else {
+        els.openSessionDrawerBtn.textContent = 'Sign In / Create Session';
+      }
+    }
+    if (els.restoreAllWatchedBtn) {
+      els.restoreAllWatchedBtn.disabled = !onlineMode || !session || session.archived.length === 0 || mutationInFlight;
+    }
+
+    if (els.poolSummaryReadout && onlineMode && eligibleCount !== undefined) {
+      const poolText =
+        activeFilters.types.length === ALL_TYPES.length
+          ? 'all media pools'
+          : activeFilters.types.map((t) => TYPE_LABELS[t] || t).join(', ');
+      const tierText =
+        activeFilters.tiers.length === ALL_TIERS.length
+          ? 'Underrated & Essentials'
+          : activeFilters.tiers.map((t) => (t === 'underrated' ? 'Underrated' : 'Essential')).join(', ');
+      const subText = activeFilters.subcategory === 'all' ? 'all genres' : activeFilters.subcategory;
+      els.poolSummaryReadout.textContent = `${eligibleCount} eligible titles across ${poolText} · ${tierText} · ${subText}.`;
+    }
+
+    els.modeSampleBtn?.classList.toggle('active', wheelMode === 'sample');
+    els.modeSampleBtn?.setAttribute('aria-pressed', String(wheelMode === 'sample'));
+    els.modeFullBtn?.classList.toggle('active', wheelMode === 'full');
+    els.modeFullBtn?.setAttribute('aria-pressed', String(wheelMode === 'full'));
+  }
+
+  function renderMediumBreakdown() {
+    if (!onlineMode || !els.mediumIndexGrid) return;
+    const headingEl = document.querySelector('#catalog-index .index-heading');
+    if (headingEl) {
+      headingEl.textContent = apiAvailable
+        ? `Curated Archive by Repertory Medium (${catalog.items.length} Selections)`
+        : `Curated Archive by Repertory Medium (${catalog.items.length} Offline Preview Titles)`;
+    }
+    for (const countEl of els.mediumIndexGrid.querySelectorAll('[data-count-type]')) {
+      const typeKey = countEl.dataset.countType;
+      const rowBtn = countEl.closest('button[data-jump-type]');
+      const items = catalog.items.filter((i) => i.type === typeKey);
+      if (items.length === 0) {
+        countEl.textContent = '0 Titles in offline preview';
+        if (rowBtn) rowBtn.disabled = true;
+      } else {
+        const und = items.filter((i) => i.tier === 'underrated').length;
+        const ess = items.filter((i) => i.tier === 'essential').length;
+        countEl.textContent = `${items.length} Titles · ${und} Underrated / ${ess} Essential`;
+        if (rowBtn) rowBtn.disabled = false;
+      }
+    }
+  }
+
+  function renderPoolAndWheel(preserveSlices = false) {
+    if (!onlineMode) return;
+    const eligible = getFilteredEligible();
+    if (els.eligibleCount) {
+      els.eligibleCount.textContent = `${eligible.length} Curated Titles`;
+    }
+
+    if (!preserveSlices) {
+      wheelSlices = wheelMode === 'full' ? [...eligible] : sampleUniform(eligible, 24);
+      wheel.setSlices(wheelSlices);
+      const active = wheel.getActiveSlice();
+      if (els.needleText) els.needleText.textContent = formatReadout(active);
+      updateProgramNote(active);
+    }
+
+    const locked = eligible.length === 0 || spinInFlight || wheel.isSpinning();
+    if (els.spinBtn) els.spinBtn.disabled = locked;
+    if (els.hubSpinBtn) els.hubSpinBtn.disabled = locked;
+    if (els.reshuffleBtn) {
+      els.reshuffleBtn.disabled =
+        wheelMode === 'full' || eligible.length <= 24 || spinInFlight || wheel.isSpinning();
+    }
+
+    renderBrowseList(eligible);
+    renderSecondaryDossier(eligible.length);
+  }
+
+  function renderAllPrivateViews() {
+    renderSessionButton();
+    renderQueueList();
+    renderArchiveList();
+    renderPoolAndWheel(false);
+    if (els.sessionModal?.open) {
+      renderSessionModalView();
+    }
+  }
+
+  async function handleRestore(id, rowEl = null) {
+    if (spinInFlight || mutationInFlight) return;
+    if (apiAvailable && !sessionState.authenticated) return;
+
+    mutationInFlight = true;
+    try {
+      if (apiAvailable) {
+        const data = await apiJson('/api/sessions/restore', {
+          method: 'POST',
+          body: JSON.stringify({ id }),
+        });
+        await motion.animateRowLeave(rowEl);
+        sessionState.session = data.session;
+      } else if (offlinePreviewSession) {
+        await motion.animateRowLeave(rowEl);
+        offlinePreviewSession.activeQueue = offlinePreviewSession.activeQueue.filter((e) => e.id !== id);
+        offlinePreviewSession.archived = offlinePreviewSession.archived.filter((e) => e.id !== id);
+      }
+      openNoteEditorIds.delete(id);
+      noteDraftById.delete(id);
+      ratingErrorById.delete(id);
+      savingRatingIds.delete(id);
+      renderQueueList();
+      renderArchiveList();
+      renderPoolAndWheel(false);
+    } catch (err) {
+      if (!err.handledAuth && els.sessionFeedback) {
+        els.sessionFeedback.textContent = err.message || 'Unable to restore title.';
+      }
+    } finally {
+      mutationInFlight = false;
+      renderSecondaryDossier(getFilteredEligible().length);
+    }
+  }
+
+  async function handleMarkWatched(id, rowEl = null, ratingOptions = null) {
+    if (spinInFlight || mutationInFlight) return;
+    if (apiAvailable && !sessionState.authenticated) return;
+
+    mutationInFlight = true;
+    try {
+      const normalizedRating =
+        ratingOptions && Number.isInteger(ratingOptions.rating) && ratingOptions.rating >= 1 && ratingOptions.rating <= 5
+          ? ratingOptions.rating
+          : null;
+      const normalizedNote =
+        ratingOptions && typeof ratingOptions.note === 'string'
+          ? ratingOptions.note.trim().slice(0, 240)
+          : '';
+
+      if (apiAvailable) {
+        const body = { id };
+        if (normalizedRating !== null) body.rating = normalizedRating;
+        if (normalizedNote) body.note = normalizedNote;
+        const data = await apiJson('/api/sessions/archive-now', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+        await motion.animateRowLeave(rowEl);
+        sessionState.session = data.session;
+      } else if (offlinePreviewSession) {
+        await motion.animateRowLeave(rowEl);
+        const existing = offlinePreviewSession.activeQueue.find((e) => e.id === id);
+        offlinePreviewSession.activeQueue = offlinePreviewSession.activeQueue.filter((e) => e.id !== id);
+        const now = nowServerMs();
+        const existingArchivedIdx = offlinePreviewSession.archived.findIndex((e) => e.id === id);
+        if (existingArchivedIdx === -1) {
+          const newEntry = {
+            id,
+            selectedAt: existing?.selectedAt ?? now,
+            expiredAt: now,
+            archivedReason: 'manual',
+          };
+          if (normalizedRating !== null) newEntry.rating = normalizedRating;
+          if (normalizedNote) newEntry.ratingNote = normalizedNote;
+          if (normalizedRating !== null || normalizedNote) newEntry.ratedAt = now;
+          offlinePreviewSession.archived = [newEntry, ...offlinePreviewSession.archived];
+        } else if (normalizedRating !== null || normalizedNote) {
+          offlinePreviewSession.archived = offlinePreviewSession.archived.map((entry, idx) => {
+            if (idx !== existingArchivedIdx) return entry;
+            const { rating: _r, ratingNote: _n, ratedAt: _t, ...base } = entry;
+            if (normalizedRating !== null) base.rating = normalizedRating;
+            if (normalizedNote) base.ratingNote = normalizedNote;
+            base.ratedAt = now;
+            return base;
+          });
+        }
+      }
+      renderQueueList();
+      renderArchiveList();
+      renderPoolAndWheel(false);
+    } catch (err) {
+      if (!err.handledAuth && els.sessionFeedback) {
+        els.sessionFeedback.textContent = err.message || 'Unable to mark title watched.';
+      }
+    } finally {
+      mutationInFlight = false;
+      renderSecondaryDossier(getFilteredEligible().length);
+    }
+  }
+
+  async function handleRateEntry(id, { rating = null, note = '' } = {}, options = {}) {
+    if (!onlineMode || savingRatingIds.has(id)) return;
+    if (apiAvailable && !sessionState.authenticated) return;
+
+    const normalizedRating =
+      Number.isInteger(rating) && rating >= 1 && rating <= 5 ? rating : null;
+    const normalizedNote = typeof note === 'string' ? note.trim().slice(0, 240) : '';
+
+    savingRatingIds.add(id);
+    ratingErrorById.delete(id);
+    renderArchiveList();
+
+    let rateSucceeded = false;
+    try {
+      if (apiAvailable) {
+        const data = await apiJson('/api/sessions/rate', {
+          method: 'POST',
+          body: JSON.stringify({ id, rating: normalizedRating, note: normalizedNote }),
+        });
+        sessionState.session = data.session;
+      } else if (offlinePreviewSession) {
+        const now = nowServerMs();
+        offlinePreviewSession.archived = offlinePreviewSession.archived.map((entry) => {
+          if (entry.id !== id) return entry;
+          const { rating: _r, ratingNote: _n, ratedAt: _t, ...base } = entry;
+          if (normalizedRating !== null || normalizedNote) {
+            if (normalizedRating !== null) base.rating = normalizedRating;
+            if (normalizedNote) base.ratingNote = normalizedNote;
+            base.ratedAt = now;
+          }
+          return base;
+        });
+      }
+
+      rateSucceeded = true;
+      if (options.closeNoteEditorOnSuccess) {
+        openNoteEditorIds.delete(id);
+        noteDraftById.delete(id);
+      }
+      if (els.sessionModal?.open) {
+        renderSessionModalView();
+      }
+    } catch (err) {
+      if (err.handledAuth) return;
+      ratingErrorById.set(id, err.message || 'Unable to save rating.');
+    } finally {
+      savingRatingIds.delete(id);
+      if (!apiAvailable || sessionState.authenticated) {
+        renderArchiveList();
+        renderSecondaryDossier(getFilteredEligible().length);
+
+        const rowEl = els.archiveList?.querySelector(`[data-item-id="${id}"]`);
+        if (rowEl) {
+          if (rateSucceeded && options.animateStars && normalizedRating !== null) {
+            const starWrap = rowEl.querySelector('.star-rating');
+            if (starWrap) {
+              motion.animateStarSelection(starWrap, normalizedRating);
+            }
+          }
+          if (Number.isInteger(options.focusStarScore)) {
+            const activeEl = document.activeElement;
+            const canRestoreFocus =
+              !activeEl || activeEl === document.body || els.archiveList?.contains(activeEl);
+            if (canRestoreFocus) {
+              const targetStarBtn = rowEl.querySelector(
+                `.star-btn[data-score="${options.focusStarScore}"]`,
+              );
+              targetStarBtn?.focus({ preventScroll: true });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  async function handleRestoreAllWatched() {
+    if (!onlineMode || spinInFlight || mutationInFlight) return;
+    const session = getActiveSessionRecord();
+    if (!session || session.archived.length === 0) return;
+
+    mutationInFlight = true;
+    renderSecondaryDossier(getFilteredEligible().length);
+    try {
+      if (apiAvailable) {
+        const idsToRestore = session.archived.map((e) => e.id);
+        for (const id of idsToRestore) {
+          const data = await apiJson('/api/sessions/restore', {
+            method: 'POST',
+            body: JSON.stringify({ id }),
+          });
+          sessionState.session = data.session;
+        }
+      } else if (offlinePreviewSession) {
+        offlinePreviewSession.archived = [];
+      }
+      openNoteEditorIds.clear();
+      noteDraftById.clear();
+      ratingErrorById.clear();
+      savingRatingIds.clear();
+      renderArchiveList();
+      renderPoolAndWheel(false);
+    } catch (err) {
+      if (!err.handledAuth && els.sessionFeedback) {
+        els.sessionFeedback.textContent = err.message || 'Unable to restore watched titles.';
+      }
+    } finally {
+      mutationInFlight = false;
+      renderSecondaryDossier(getFilteredEligible().length);
+    }
+  }
+
+  async function openDialog(dialogEl) {
+    if (!dialogEl || dialogEl.open) return;
+    dialogEl.showModal();
+    motion.animateModalOpen(dialogEl);
+  }
+
+  async function closeDialog(dialogEl) {
+    if (!dialogEl || !dialogEl.open) return;
+    await motion.animateModalClose(dialogEl);
+    dialogEl.close();
+  }
+
+  function setPasswordVisibility(visible) {
+    if (!els.authPassword || !els.togglePasswordBtn) return;
+    const isVisible = Boolean(visible);
+    els.authPassword.type = isVisible ? 'text' : 'password';
+    els.togglePasswordBtn.setAttribute('aria-pressed', String(isVisible));
+    els.togglePasswordBtn.setAttribute('aria-label', isVisible ? 'Hide password' : 'Show password');
+    const eye = els.togglePasswordBtn.querySelector('.icon-eye');
+    const eyeOff = els.togglePasswordBtn.querySelector('.icon-eye-off');
+    if (eye) eye.hidden = isVisible;
+    if (eyeOff) eyeOff.hidden = !isVisible;
+  }
+
+  function setAuthMode(nextMode) {
+    authMode = nextMode === 'register' ? 'register' : 'login';
+    const isRegister = authMode === 'register';
+
+    els.authTabLogin?.classList.toggle('is-active', !isRegister);
+    els.authTabLogin?.setAttribute('aria-pressed', String(!isRegister));
+    els.authTabRegister?.classList.toggle('is-active', isRegister);
+    els.authTabRegister?.setAttribute('aria-pressed', String(isRegister));
+
+    if (els.generateSessionIdBtn) els.generateSessionIdBtn.hidden = !isRegister || !apiAvailable;
+    if (els.authConfirmRow) els.authConfirmRow.hidden = !isRegister;
+    if (els.authPassword) {
+      els.authPassword.autocomplete = isRegister ? 'new-password' : 'current-password';
+    }
+    if (els.authSubmitBtn) {
+      els.authSubmitBtn.textContent = isRegister ? 'Create Private Session' : 'Sign In';
+    }
+    if (els.sessionFeedback && apiAvailable) {
+      els.sessionFeedback.textContent = '';
+    }
+  }
+
+  function renderSessionModalView() {
+    const showActive = apiAvailable && sessionState.authenticated && sessionState.session && !showAuthViewWhileSignedIn;
+
+    if (els.sessionAuthView) els.sessionAuthView.hidden = showActive;
+    if (els.sessionActiveView) els.sessionActiveView.hidden = !showActive;
+
+    if (els.sessionModalTitle) {
+      els.sessionModalTitle.textContent = showActive ? 'Active Private Session' : 'Private Screening Session';
+    }
+
+    if (showActive && sessionState.session) {
+      if (els.activeSessionIdLabel) els.activeSessionIdLabel.textContent = sessionState.session.id;
+      if (els.activeSessionWatchingCount) {
+        els.activeSessionWatchingCount.textContent = String(sessionState.session.activeQueue.length);
+      }
+      if (els.activeSessionWatchedCount) {
+        els.activeSessionWatchedCount.textContent = String(sessionState.session.archived.length);
+      }
+      renderAvgRatingValue(els.activeSessionAvgRating, sessionState.session);
+      if (els.sessionWatchRegion) {
+        els.sessionWatchRegion.value = getWatchRegion();
+      }
+      return;
+    }
+
+    setAuthMode(authMode);
+    if (els.authBackToActiveBtn) {
+      els.authBackToActiveBtn.hidden = !(apiAvailable && sessionState.authenticated && showAuthViewWhileSignedIn);
+    }
+    if (!apiAvailable) {
+      if (els.authSubmitBtn) els.authSubmitBtn.disabled = true;
+      if (els.generateSessionIdBtn) els.generateSessionIdBtn.disabled = true;
+      if (els.sessionFeedback) {
+        els.sessionFeedback.textContent = 'Offline Preview · Start the local server (npm start) for Private Sessions.';
+      }
+    } else {
+      if (els.authSubmitBtn) els.authSubmitBtn.disabled = authInFlight;
+      if (els.generateSessionIdBtn) els.generateSessionIdBtn.disabled = false;
+    }
+  }
+
+  function openSessionModal(defaultTab = 'login', nextPendingPickId = null, initialFeedback = '') {
+    pendingSaveId = nextPendingPickId || null;
+    showAuthViewWhileSignedIn = false;
+    authMode = defaultTab === 'register' ? 'register' : 'login';
+    if (els.authSessionId) els.authSessionId.value = '';
+    if (els.authPassword) els.authPassword.value = '';
+    if (els.authPasswordConfirm) els.authPasswordConfirm.value = '';
+    setPasswordVisibility(false);
+    renderSessionModalView();
+    if (els.sessionFeedback) {
+      if (initialFeedback) {
+        els.sessionFeedback.textContent = initialFeedback;
+      } else if (pendingSaveId && apiAvailable) {
+        els.sessionFeedback.textContent = `Sign in or create a session to save title #${pendingSaveId} to Currently Watching.`;
+      } else if (apiAvailable) {
+        els.sessionFeedback.textContent = '';
+      }
+    }
+    openDialog(els.sessionModal);
+  }
+
+  async function handleAuthSubmit(e) {
+    e.preventDefault();
+    if (!apiAvailable || authInFlight) return;
+
+    const rawId = els.authSessionId?.value || '';
+    const sessionId = rawId.trim().toLowerCase();
+    const password = els.authPassword?.value || '';
+    const confirmPassword = els.authPasswordConfirm?.value || '';
+
+    if (!SESSION_ID_REGEX.test(sessionId)) {
+      if (els.sessionFeedback) {
+        els.sessionFeedback.textContent =
+          'Session ID must be 3–32 characters (lowercase letters, numbers, hyphens, or underscores, starting with a letter or number).';
+      }
+      els.authSessionId?.focus();
+      return;
+    }
+
+    if (authMode === 'register') {
+      if (password.trim().length === 0 || password.length < 8 || password.length > 128) {
+        if (els.sessionFeedback) {
+          els.sessionFeedback.textContent = 'Password must be 8–128 characters and not whitespace only.';
+        }
+        els.authPassword?.focus();
+        return;
+      }
+      if (password !== confirmPassword) {
+        if (els.sessionFeedback) {
+          els.sessionFeedback.textContent = 'Passwords do not match.';
+        }
+        els.authPasswordConfirm?.focus();
+        return;
+      }
+    } else if (password.trim().length === 0 || password.length > 128) {
+      if (els.sessionFeedback) {
+        els.sessionFeedback.textContent = 'Enter your session password.';
+      }
+      els.authPassword?.focus();
+      return;
+    }
+
+    authInFlight = true;
+    if (els.authSubmitBtn) els.authSubmitBtn.disabled = true;
+    if (els.sessionFeedback) {
+      els.sessionFeedback.textContent = authMode === 'register' ? 'Creating private session…' : 'Signing in…';
+    }
+
+    try {
+      const endpoint = authMode === 'register' ? '/api/sessions/register' : '/api/sessions/login';
+      const data = await apiJson(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ sessionId, password }),
+      });
+
+      sessionState = { authenticated: true, session: data.session };
+      guestExcludedIds.clear();
+      showAuthViewWhileSignedIn = false;
+      if (els.authSessionId) els.authSessionId.value = '';
+      if (els.authPassword) els.authPassword.value = '';
+      if (els.authPasswordConfirm) els.authPasswordConfirm.value = '';
+      setPasswordVisibility(false);
+
+      const pickToSave = pendingSaveId;
+      pendingSaveId = null;
+      let pickSaved = false;
+
+      if (pickToSave) {
+        try {
+          const selectData = await apiJson('/api/sessions/select', {
+            method: 'POST',
+            body: JSON.stringify({ id: pickToSave }),
+          });
+          sessionState.session = selectData.session;
+          pickSaved = true;
+        } catch (selectErr) {
+          if (selectErr.handledAuth) return;
+          renderSessionButton();
+          renderQueueList();
+          renderArchiveList();
+          renderPoolAndWheel(false);
+          renderSessionModalView();
+          motion.animateLedgerUnlock(els.panelQueue);
+          motion.animateLedgerUnlock(els.panelArchive);
+          if (els.sessionFeedback) {
+            els.sessionFeedback.textContent = selectErr.message || 'Signed in, but could not save pick.';
+          }
+          return;
+        }
+      }
+
+      renderSessionButton();
+      renderQueueList();
+      renderArchiveList();
+      renderPoolAndWheel(false);
+      await closeDialog(els.sessionModal);
+
+      if (pickSaved) {
+        els.tabQueue?.click();
+      } else {
+        motion.animateLedgerUnlock(els.panelQueue);
+      }
+      motion.animateLedgerUnlock(els.panelArchive);
+      if (pickSaved) {
+        const savedRow = els.queueList?.querySelector(`[data-item-id="${pickToSave}"]`);
+        if (savedRow) motion.animateRowEnter(savedRow);
+      }
+    } catch (err) {
+      if (els.sessionFeedback) {
+        els.sessionFeedback.textContent = err.message || 'Authentication failed.';
+      }
+    } finally {
+      authInFlight = false;
+      if (els.authSubmitBtn) els.authSubmitBtn.disabled = !apiAvailable;
+    }
+  }
+
+  async function handleLogout() {
+    if (!apiAvailable || authInFlight) return;
+    authInFlight = true;
+    if (els.sessionLogoutBtn) els.sessionLogoutBtn.disabled = true;
+    try {
+      await apiJson('/api/sessions/logout', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+    } catch {
+      // Clear client private state even if request fails
+    } finally {
+      authInFlight = false;
+      if (els.sessionLogoutBtn) els.sessionLogoutBtn.disabled = false;
+      clearPrivateViewState();
+      await closeDialog(els.sessionModal);
+      renderPoolAndWheel(false);
+      motion.animateLedgerUnlock(els.panelQueue);
+      motion.animateLedgerUnlock(els.panelArchive);
+    }
+  }
+
+  function openWatchModal(item) {
+    if (!item || !els.watchModal) return;
+    currentWatchModalItem = item;
+    const typeLabel = (TYPE_LABELS[item.type] || item.type || 'Title').toUpperCase();
+    const tierLabel = item.tier === 'underrated' ? 'Underrated Gem' : 'Essential Pick';
+    if (els.watchModalKicker) {
+      els.watchModalKicker.textContent = `${typeLabel} · ${item.year}`;
+    }
+    if (els.watchModalTitle) {
+      els.watchModalTitle.textContent = `${item.title} (${item.year})`;
+    }
+    if (els.watchModalMeta) {
+      els.watchModalMeta.textContent = [`#${item.id}`, tierLabel, item.subcategory, item.language]
+        .filter(Boolean)
+        .join(' · ');
+    }
+    syncRegionSelects(getWatchRegion());
+    openDialog(els.watchModal);
+    loadAndRenderWatchPanel(item, els.watchModalBody, 'modal');
+  }
+
+  function showWinnerModal(selected, entry) {
+    if (!els.winnerModal || !selected) return;
+    currentWinnerId = selected.id;
+    winnerDraftRating = null;
+    if (els.winnerRatingNote) els.winnerRatingNote.value = '';
+    const isGuestHttp = apiAvailable && !sessionState.authenticated;
+    const session = getActiveSessionRecord();
+    const alreadyArchived = Boolean(session?.archived?.some((e) => e.id === selected.id));
+
+    if (els.winnerKicker) {
+      if (isGuestHttp) {
+        els.winnerKicker.textContent = `GUEST SCREENING · ${selected.id} · UNLISTED`;
+      } else if (!apiAvailable) {
+        els.winnerKicker.textContent = `OFFLINE PREVIEW · ${selected.id}`;
+      } else {
+        els.winnerKicker.textContent = `SELECTED SCREENING · ${selected.id} · SESSION: ${session.id.toUpperCase()}`;
+      }
+    }
+
+    if (els.winnerModalTitle) {
+      els.winnerModalTitle.textContent = `${selected.title} (${selected.year})`;
+    }
+
+    if (els.winnerBadges) {
+      els.winnerBadges.innerHTML = '';
+      const badgeItems = [
+        { text: TYPE_LABELS[selected.type] || selected.type, cls: '' },
+        {
+          text: selected.tier === 'underrated' ? 'Underrated Gem' : 'Essential Pick',
+          cls: selected.tier === 'underrated' ? 'tier-underrated' : 'tier-essential',
+        },
+        { text: selected.subcategory, cls: '' },
+        { text: selected.language, cls: '' },
+      ];
+      for (const b of badgeItems) {
+        const span = document.createElement('span');
+        span.className = `winner-badge ${b.cls}`.trim();
+        span.textContent = b.text;
+        els.winnerBadges.append(span);
+      }
+    }
+
+    if (els.winnerSynopsis) {
+      els.winnerSynopsis.textContent = selected.synopsis || '';
+    }
+
+    if (isGuestHttp) {
+      els.winnerCountdownBox?.classList.add('is-guest');
+      if (els.winnerCountdownLabel) {
+        els.winnerCountdownLabel.textContent = 'GUEST SPIN · NOT SAVED TO A PRIVATE SESSION';
+      }
+      if (els.winnerTimerReadout) els.winnerTimerReadout.hidden = true;
+      if (els.winnerTrack) els.winnerTrack.hidden = true;
+      if (els.winnerKeepBtn) els.winnerKeepBtn.textContent = 'Sign In to Save Pick';
+      if (els.winnerWatchedBtn) els.winnerWatchedBtn.hidden = true;
+      if (els.winnerRestoreBtn) els.winnerRestoreBtn.hidden = true;
+    } else {
+      els.winnerCountdownBox?.classList.remove('is-guest');
+      if (els.winnerCountdownLabel) {
+        els.winnerCountdownLabel.textContent = '24-HOUR SCREENING HOLD · AUTO-ARCHIVES ON EXPIRY';
+      }
+      if (els.winnerTimerReadout) els.winnerTimerReadout.hidden = false;
+      if (els.winnerTrack) els.winnerTrack.hidden = false;
+      const now = nowServerMs();
+      const remaining = Math.max(0, (entry?.expiresAt ?? now + DAY_MS) - now);
+      if (els.winnerTimerReadout) {
+        els.winnerTimerReadout.textContent = formatDuration(remaining);
+      }
+      if (els.winnerProgressFill) {
+        els.winnerProgressFill.style.transform = `scaleX(${Math.max(0, Math.min(1, remaining / DAY_MS)).toFixed(4)})`;
+      }
+      if (els.winnerKeepBtn) els.winnerKeepBtn.textContent = 'Keep Currently Watching (24h)';
+      if (els.winnerWatchedBtn) els.winnerWatchedBtn.hidden = false;
+      if (els.winnerRestoreBtn) els.winnerRestoreBtn.hidden = false;
+    }
+
+    if (els.winnerRatingBox) {
+      const showWinnerRating = !isGuestHttp && Boolean(session) && !alreadyArchived;
+      els.winnerRatingBox.hidden = !showWinnerRating;
+      if (els.winnerRatingStars) {
+        els.winnerRatingStars.innerHTML = '';
+        if (showWinnerRating) {
+          els.winnerRatingStars.append(
+            createStarRatingControl({
+              currentRating: winnerDraftRating,
+              label: `Rate ${selected.title}`,
+              compact: false,
+              disabled: false,
+              onRate: (nextScore) => {
+                winnerDraftRating = nextScore;
+              },
+            }),
+          );
+        }
+      }
+    }
+
+    syncRegionSelects(getWatchRegion());
+    openDialog(els.winnerModal);
+    loadAndRenderWatchPanel(selected, els.winnerWatchContent, 'winner');
+  }
+
+  async function handleSpin() {
+    if (spinInFlight || wheel.isSpinning()) return;
+    const poolSource = onlineMode ? getFilteredEligible() : wheelSlices;
+    if (poolSource.length === 0) return;
+
+    spinInFlight = true;
+    sound.unlock();
+    els.needleReadout?.classList.remove('locked-in');
+    motion.animateSpinStart(els.wheelShell, els.hubSpinBtn, els.spinBtn);
+
+    try {
+      let selected = null;
+      let queueEntry = null;
+
+      if (apiAvailable) {
+        if (sessionState.authenticated) {
+          const data = await apiJson('/api/sessions/spin', {
+            method: 'POST',
+            body: JSON.stringify({ filters: activeFilters }),
+          });
+          selected = data.selected;
+          sessionState.session = data.session;
+          queueEntry = sessionState.session.activeQueue.find((e) => e.id === selected.id) || null;
+        } else {
+          const data = await apiJson('/api/spin', {
+            method: 'POST',
+            body: JSON.stringify({
+              stateless: true,
+              filters: activeFilters,
+              excludeIds: Array.from(guestExcludedIds),
+            }),
+          });
+          selected = data.selected;
+          guestExcludedIds.add(selected.id);
+        }
+      } else {
+        selected = poolSource[cryptoRandomInt(poolSource.length)];
+        if (offlinePreviewSession) {
+          const now = nowServerMs();
+          queueEntry = offlinePreviewSession.activeQueue.find((e) => e.id === selected.id);
+          if (!queueEntry) {
+            queueEntry = { id: selected.id, selectedAt: now, expiresAt: now + DAY_MS };
+            offlinePreviewSession.activeQueue.unshift(queueEntry);
+          }
+        }
+      }
+
+      if (!selected) return;
+
+      let winnerIndex = wheelSlices.findIndex((s) => s.id === selected.id);
+      if (winnerIndex === -1) {
+        if (wheelSlices.length === 0) {
+          wheelSlices = [selected];
+          winnerIndex = 0;
+        } else {
+          winnerIndex = cryptoRandomInt(wheelSlices.length);
+          wheelSlices[winnerIndex] = selected;
+        }
+        wheel.setSlices(wheelSlices);
+      }
+
+      await wheel.spinToIndex(winnerIndex);
+      sound.playWin();
+      if (els.needleText) els.needleText.textContent = formatReadout(selected);
+      els.needleReadout?.classList.add('locked-in');
+      updateProgramNote(selected);
+      motion.animateWinnerLock(els.needleReadout, document.getElementById('program-note'));
+
+      if (onlineMode) {
+        if (getActiveSessionRecord()) {
+          renderQueueList();
+          const newRow = els.queueList?.querySelector(`[data-item-id="${selected.id}"]`);
+          if (newRow) motion.animateRowEnter(newRow);
+        }
+        renderPoolAndWheel(true);
+      }
+      showWinnerModal(selected, queueEntry);
+    } catch (err) {
+      if (!err.handledAuth && els.sessionFeedback && els.sessionModal?.open) {
+        els.sessionFeedback.textContent = err.message || 'Unable to spin wheel.';
+      }
+    } finally {
+      spinInFlight = false;
+      if (onlineMode) renderPoolAndWheel(true);
+    }
+  }
+
+  function setupTabs() {
+    const tabs = [
+      { btn: els.tabQueue, panel: els.panelQueue },
+      { btn: els.tabArchive, panel: els.panelArchive },
+      { btn: els.tabBrowse, panel: els.panelBrowse },
+    ].filter((t) => t.btn && t.panel);
+
+    tabs.forEach(({ btn, panel }) => {
+      btn.addEventListener('click', () => {
+        if (btn.classList.contains('active')) return;
+        tabs.forEach((t) => {
+          const isTarget = t.btn === btn;
+          t.btn.classList.toggle('active', isTarget);
+          t.btn.setAttribute('aria-selected', String(isTarget));
+          t.panel.classList.toggle('active', isTarget);
+          t.panel.dataset.inactive = String(!isTarget);
+          t.panel.setAttribute('aria-hidden', String(!isTarget));
+          t.panel.inert = !isTarget;
+        });
+        motion.animateTabSwitch(panel);
+      });
+    });
+  }
+
+  function setupEventListeners() {
+    els.filterPools?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn || spinInFlight || wheel.isSpinning()) return;
+      if (btn.dataset.pool === 'all') {
+        const allActive = ALL_TYPES.every((t) => activeFilters.types.includes(t));
+        activeFilters.types = allActive ? [] : [...ALL_TYPES];
+      } else if (btn.dataset.type) {
+        const t = btn.dataset.type;
+        activeFilters.types = activeFilters.types.includes(t)
+          ? activeFilters.types.filter((x) => x !== t)
+          : [...activeFilters.types, t];
+      }
+      renderPoolFilterButtons();
+      renderPoolAndWheel(false);
+      motion.animateFilterChange(els.wheelShell);
+    });
+
+    els.filterTiers?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tier]');
+      if (!btn || spinInFlight || wheel.isSpinning()) return;
+      const tier = btn.dataset.tier;
+      activeFilters.tiers = activeFilters.tiers.includes(tier)
+        ? activeFilters.tiers.filter((x) => x !== tier)
+        : [...activeFilters.tiers, tier];
+      renderPoolFilterButtons();
+      renderPoolAndWheel(false);
+      motion.animateFilterChange(els.wheelShell);
+    });
+
+    els.filterSearch?.addEventListener('input', () => {
+      activeFilters.search = els.filterSearch.value;
+      renderPoolAndWheel(false);
+    });
+
+    els.filterSubcategory?.addEventListener('change', () => {
+      if (spinInFlight || wheel.isSpinning()) return;
+      activeFilters.subcategory = els.filterSubcategory.value || 'all';
+      renderPoolAndWheel(false);
+    });
+
+    const setWheelMode = (nextMode) => {
+      if (spinInFlight || wheel.isSpinning() || wheelMode === nextMode) return;
+      wheelMode = nextMode;
+      renderPoolAndWheel(false);
+      wheel.nudgeSettle();
+    };
+    els.modeSampleBtn?.addEventListener('click', () => setWheelMode('sample'));
+    els.modeFullBtn?.addEventListener('click', () => setWheelMode('full'));
+
+    els.resetFiltersBtn?.addEventListener('click', () => {
+      if (spinInFlight || wheel.isSpinning()) return;
+      activeFilters = {
+        types: [...ALL_TYPES],
+        tiers: [...ALL_TIERS],
+        subcategory: 'all',
+        search: '',
+      };
+      if (els.filterSearch) els.filterSearch.value = '';
+      if (els.filterSubcategory) els.filterSubcategory.value = 'all';
+      renderPoolFilterButtons();
+      renderPoolAndWheel(false);
+    });
+
+    els.mediumIndexGrid?.addEventListener('click', (e) => {
+      const card = e.target.closest('[data-jump-type]');
+      if (!card || spinInFlight || wheel.isSpinning()) return;
+      activeFilters.types = [card.dataset.jumpType];
+      activeFilters.subcategory = 'all';
+      if (els.filterSubcategory) els.filterSubcategory.value = 'all';
+      renderPoolFilterButtons();
+      renderPoolAndWheel(false);
+      document.getElementById('broadsheet-hero')?.scrollIntoView({ behavior: 'smooth' });
+    });
+
+    els.restoreAllWatchedBtn?.addEventListener('click', handleRestoreAllWatched);
+
+    els.sessionBtn?.addEventListener('click', () => openSessionModal('login'));
+    els.openSessionDrawerBtn?.addEventListener('click', () => openSessionModal('login'));
+    els.sessionCloseBtn?.addEventListener('click', () => closeDialog(els.sessionModal));
+
+    els.authTabLogin?.addEventListener('click', () => setAuthMode('login'));
+    els.authTabRegister?.addEventListener('click', () => setAuthMode('register'));
+
+    els.generateSessionIdBtn?.addEventListener('click', () => {
+      if (!els.authSessionId || !apiAvailable) return;
+      els.authSessionId.value = generatePrivateSessionId();
+      els.authSessionId.focus();
+    });
+
+    els.togglePasswordBtn?.addEventListener('click', () => {
+      const isCurrentlyText = els.authPassword?.type === 'text';
+      setPasswordVisibility(!isCurrentlyText);
+    });
+
+    els.sessionAuthForm?.addEventListener('submit', handleAuthSubmit);
+    els.sessionLogoutBtn?.addEventListener('click', handleLogout);
+
+    els.sessionSwitchBtn?.addEventListener('click', () => {
+      showAuthViewWhileSignedIn = true;
+      if (els.authPassword) els.authPassword.value = '';
+      if (els.authPasswordConfirm) els.authPasswordConfirm.value = '';
+      setPasswordVisibility(false);
+      renderSessionModalView();
+      if (els.sessionFeedback) els.sessionFeedback.textContent = '';
+      els.authSessionId?.focus();
+    });
+
+    els.authBackToActiveBtn?.addEventListener('click', () => {
+      showAuthViewWhileSignedIn = false;
+      renderSessionModalView();
+      if (els.sessionFeedback) els.sessionFeedback.textContent = '';
+    });
+
+    els.sessionWatchRegion?.addEventListener('change', () => {
+      setWatchRegion(els.sessionWatchRegion.value);
+      refreshVisibleWatchPanels();
+    });
+
+    els.winnerWatchRegion?.addEventListener('change', () => {
+      setWatchRegion(els.winnerWatchRegion.value);
+      refreshVisibleWatchPanels();
+    });
+
+    els.watchModalRegion?.addEventListener('change', () => {
+      setWatchRegion(els.watchModalRegion.value);
+      refreshVisibleWatchPanels();
+    });
+
+    els.programWatchBtn?.addEventListener('click', () => {
+      if (activeNoteItem) openWatchModal(activeNoteItem);
+    });
+
+    els.closeWatchModalBtn?.addEventListener('click', () => closeDialog(els.watchModal));
+
+    els.winnerCloseBtn?.addEventListener('click', () => closeDialog(els.winnerModal));
+    els.winnerKeepBtn?.addEventListener('click', async () => {
+      if (apiAvailable && !sessionState.authenticated) {
+        const pickId = currentWinnerId;
+        await closeDialog(els.winnerModal);
+        openSessionModal('login', pickId);
+        return;
+      }
+      await closeDialog(els.winnerModal);
+      els.tabQueue?.click();
+    });
+    els.winnerWatchedBtn?.addEventListener('click', async () => {
+      const id = currentWinnerId;
+      const rating = winnerDraftRating;
+      const note = (els.winnerRatingNote?.value || '').trim().slice(0, 240);
+      winnerDraftRating = null;
+      if (els.winnerRatingNote) els.winnerRatingNote.value = '';
+      await closeDialog(els.winnerModal);
+      if (id) {
+        const row = els.queueList?.querySelector(`[data-item-id="${id}"]`);
+        await handleMarkWatched(id, row, { rating, note });
+      }
+    });
+    els.winnerRestoreBtn?.addEventListener('click', async () => {
+      const id = currentWinnerId;
+      await closeDialog(els.winnerModal);
+      if (id) {
+        const row = els.queueList?.querySelector(`[data-item-id="${id}"]`);
+        await handleRestore(id, row);
+      }
+    });
+
+    els.archiveSortRecent?.addEventListener('click', () => {
+      if (archiveSortMode === 'recent') return;
+      archiveSortMode = 'recent';
+      renderArchiveList();
+    });
+    els.archiveSortTop?.addEventListener('click', () => {
+      if (archiveSortMode === 'top_rated') return;
+      archiveSortMode = 'top_rated';
+      renderArchiveList();
+    });
+
+    els.sessionModal?.addEventListener('close', () => {
+      if (!sessionState.authenticated) {
+        pendingSaveId = null;
+      }
+    });
+
+    els.winnerModal?.addEventListener('close', () => {
+      winnerDraftRating = null;
+      if (els.winnerRatingNote) els.winnerRatingNote.value = '';
+    });
+
+    [els.sessionModal, els.winnerModal, els.watchModal].forEach((dlg) => {
+      dlg?.addEventListener('click', (e) => {
+        if (e.target === dlg) closeDialog(dlg);
+      });
+    });
+
+    els.spinBtn?.addEventListener('click', handleSpin);
+    els.hubSpinBtn?.addEventListener('click', handleSpin);
+    els.reshuffleBtn?.addEventListener('click', () => {
+      if (!spinInFlight && !wheel.isSpinning()) {
+        renderPoolAndWheel(false);
+        wheel.nudgeSettle();
+      }
+    });
+    els.muteBtn?.addEventListener('click', () => {
+      const nextMuted = !sound.isMuted();
+      sound.setMuted(nextMuted);
+      prefs.muted = sound.isMuted();
+      savePrefs();
+      renderMuteButton();
+    });
+
+    setupTabs();
+  }
+
+  async function syncAuthoritativeExpiry() {
+    if (!apiAvailable || !sessionState.authenticated || expirySyncInFlight) return;
+    const now = Date.now();
+    if (now - lastExpirySyncAt < 3000) return;
+    expirySyncInFlight = true;
+    lastExpirySyncAt = now;
+    try {
+      const meData = await apiJson('/api/sessions/me', { method: 'GET' });
+      if (meData.authenticated && meData.session) {
+        sessionState = { authenticated: true, session: meData.session };
+      } else {
+        clearPrivateViewState();
+      }
+      renderQueueList();
+      renderArchiveList();
+      renderPoolAndWheel(false);
+    } catch {
+      // Ignore transient poll failures
+    } finally {
+      expirySyncInFlight = false;
+    }
+  }
+
+  function updateLiveCountdowns() {
+    if (!onlineMode) return;
+    const session = getActiveSessionRecord();
+    if (!session) return;
+    const now = nowServerMs();
+    let expired = false;
+
+    for (const entry of session.activeQueue) {
+      const remaining = Math.max(0, entry.expiresAt - now);
+      if (remaining <= 0) expired = true;
+      const formatted = formatDuration(remaining);
+      const ratio = Math.max(0, Math.min(1, remaining / DAY_MS)).toFixed(4);
+      const el = els.queueList?.querySelector(`[data-countdown-id="${entry.id}"]`);
+      if (el) el.textContent = formatted;
+      const bar = els.queueList?.querySelector(`[data-progress-id="${entry.id}"]`);
+      if (bar) bar.style.transform = `scaleX(${ratio})`;
+
+      if (els.winnerModal?.open && entry.id === currentWinnerId) {
+        if (els.winnerTimerReadout) els.winnerTimerReadout.textContent = formatted;
+        if (els.winnerProgressFill) els.winnerProgressFill.style.transform = `scaleX(${ratio})`;
+      }
+    }
+
+    if (expired) {
+      if (apiAvailable) {
+        syncAuthoritativeExpiry();
+      } else if (reconcileOfflineExpired(now)) {
+        renderQueueList();
+        renderArchiveList();
+        renderPoolAndWheel(false);
+      }
+    }
+  }
+
+  function setupOfflinePreview() {
+    const allOffline = [...OFFLINE_PREVIEW_SLICES, ...OFFLINE_WATCHED_EXTRAS, ...OFFLINE_EXTRA_POOL];
+    catalog = {
+      items: allOffline,
+      subcategories: [
+        '1. Sci-Fi, Speculative & Mind-Bending Movies',
+        '2. Mystery, Neo-Noir & Psychological Thrillers',
+        'Sci-Fi',
+        'Mystery',
+        'Neo-Noir',
+        'Thriller',
+      ],
+    };
+    catalogById = new Map(allOffline.map((item) => [item.id, item]));
+    onlineMode = true;
+    apiAvailable = false;
+    sessionState = { authenticated: false, session: null };
+
+    const now = Date.now();
+    const previewRemainingMs = (23 * 3600 + 14 * 60 + 8) * 1000;
+    offlinePreviewSession = {
+      id: 'offline-preview',
+      activeQueue: [
+        { id: '001', selectedAt: now - (DAY_MS - previewRemainingMs), expiresAt: now + previewRemainingMs },
+        { id: '022', selectedAt: now - (DAY_MS - previewRemainingMs), expiresAt: now + previewRemainingMs },
+      ],
+      archived: [
+        { id: '015', selectedAt: now - DAY_MS, expiredAt: now - 3600000, archivedReason: 'manual' },
+        { id: '016', selectedAt: now - DAY_MS * 2, expiredAt: now - DAY_MS, archivedReason: 'manual' },
+      ],
+    };
+
+    populateSubcategories();
+    renderSessionButton();
+    renderMediumBreakdown();
+    renderQueueList();
+    renderArchiveList();
+    const initialEligible = getFilteredEligible();
+    const featured = initialEligible.find((i) => i.id === '018');
+    const initialSample = featured
+      ? [featured, ...initialEligible.filter((i) => i.id !== '018').slice(0, 23)]
+      : initialEligible.slice(0, 24);
+    wheelSlices = initialSample;
+    wheel.setSlices(wheelSlices);
+    const activeSlice = wheel.getActiveSlice();
+    if (els.needleText) els.needleText.textContent = formatReadout(activeSlice);
+    if (activeSlice) updateProgramNote(activeSlice);
+    renderPoolAndWheel(true);
+    setInterval(updateLiveCountdowns, 1000);
+  }
+
+  async function init() {
+    purgeLegacySessionsStorage();
+    prefs = loadPrefs();
+    if (typeof prefs.muted === 'boolean' && prefs.muted !== sound.isMuted()) {
+      sound.setMuted(prefs.muted);
+    }
+    syncRegionSelects(prefs.watchRegion);
+
+    renderMuteButton();
+    renderSessionButton();
+    renderPoolFilterButtons();
+    setupEventListeners();
+    motion.setupResponsiveScroll();
+
+    wheel.setSlices(OFFLINE_PREVIEW_SLICES);
+
+    if (global.location.protocol === 'file:') {
+      setupOfflinePreview();
+      motion.playIntro();
+      return;
+    }
+
+    try {
+      const [catRes, meRes] = await Promise.all([
+        fetch('/api/catalog', { credentials: 'same-origin' }),
+        fetch('/api/sessions/me', { credentials: 'same-origin' }).catch(() => null),
+      ]);
+
+      if (!catRes.ok) {
+        setupOfflinePreview();
+        motion.playIntro();
+        return;
+      }
+
+      catalog = await catRes.json();
+      catalogById = new Map(catalog.items.map((item) => [item.id, item]));
+      onlineMode = true;
+      apiAvailable = true;
+
+      if (meRes && meRes.ok) {
+        const meData = await meRes.json().catch(() => null);
+        syncServerClock(meData?.serverNow);
+        if (meData?.authenticated && meData?.session) {
+          sessionState = { authenticated: true, session: meData.session };
+        } else {
+          sessionState = { authenticated: false, session: null };
+        }
+      } else {
+        sessionState = { authenticated: false, session: null };
+      }
+
+      populateSubcategories();
+      renderSessionButton();
+      renderMediumBreakdown();
+      renderQueueList();
+      renderArchiveList();
+      renderPoolAndWheel(false);
+      setInterval(updateLiveCountdowns, 1000);
+      motion.playIntro();
+    } catch {
+      setupOfflinePreview();
+      motion.playIntro();
+    }
+  }
+
+  global.CR = global.CR || {};
+  global.CR.app = {
+    getSessionState: () => sessionState,
+    apiJson,
+    clearPrivateViewState,
+    openSessionModal,
+    openWatchModal,
+    getWatchRegion,
+    setWatchRegion,
+    createStarRatingControl,
+  };
+
+  init();
+})(window);

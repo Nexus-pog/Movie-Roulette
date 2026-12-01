@@ -1,0 +1,438 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-29T19:42:46.547Z",
+  "title": "Design System: Cinema Roulette",
+  "seededFrom": {
+    "seed": "seed:0b2e96b00e902466",
+    "world": "Cinematheque Repertory Program"
+  },
+  "extensions": {
+    "colorMeta": {
+      "vermilion": {
+        "role": "primary",
+        "displayName": "Vermilion Spot Ink",
+        "canonical": "#c5391e",
+        "description": "Primary SPIN WHEEL CTA, SVG clapper pointer, locked wheel slice stroke, active focus ring, and search caret.",
+        "tonalRamp": [
+          "oklch(15% 0.081 32.9)",
+          "oklch(26% 0.127 32.9)",
+          "oklch(38% 0.163 32.9)",
+          "oklch(50% 0.181 32.9)",
+          "oklch(62% 0.172 32.9)",
+          "oklch(74% 0.141 32.9)",
+          "oklch(86% 0.091 32.9)",
+          "oklch(95% 0.04 32.9)"
+        ]
+      },
+      "vermilion-ink": {
+        "role": "primary",
+        "displayName": "Vermilion Editorial Ink",
+        "canonical": "#b13119",
+        "description": "High-contrast small-type vermilion for Underrated Gem badges, winner submeta lines, and dialog validation feedback.",
+        "tonalRamp": [
+          "oklch(15% 0.076 32.7)",
+          "oklch(26% 0.118 32.7)",
+          "oklch(38% 0.152 32.7)",
+          "oklch(50% 0.168 32.7)",
+          "oklch(62% 0.16 32.7)",
+          "oklch(74% 0.131 32.7)",
+          "oklch(86% 0.084 32.7)",
+          "oklch(95% 0.037 32.7)"
+        ]
+      },
+      "vermilion-hover": {
+        "role": "primary",
+        "displayName": "Vermilion Press Hover",
+        "canonical": "#ad2f16",
+        "description": "Hover fill on primary vermilion action buttons.",
+        "tonalRamp": [
+          "oklch(15% 0.075 33)",
+          "oklch(26% 0.117 33)",
+          "oklch(38% 0.15 33)",
+          "oklch(50% 0.167 33)",
+          "oklch(62% 0.158 33)",
+          "oklch(74% 0.13 33)",
+          "oklch(86% 0.083 33)",
+          "oklch(95% 0.037 33)"
+        ]
+      },
+      "cobalt": {
+        "role": "secondary",
+        "displayName": "Repertory Cobalt",
+        "canonical": "#182756",
+        "description": "Friend session controls, active 24h countdown progress bar fills, timer headers, and Essential Pick badges.",
+        "tonalRamp": [
+          "oklch(15% 0.039 267.4)",
+          "oklch(26% 0.061 267.4)",
+          "oklch(38% 0.079 267.4)",
+          "oklch(50% 0.087 267.4)",
+          "oklch(62% 0.083 267.4)",
+          "oklch(74% 0.068 267.4)",
+          "oklch(86% 0.044 267.4)",
+          "oklch(95% 0.019 267.4)"
+        ]
+      },
+      "cobalt-hover": {
+        "role": "secondary",
+        "displayName": "Repertory Cobalt Hover",
+        "canonical": "#21346f",
+        "description": "Hover fill on cobalt session management controls.",
+        "tonalRamp": [
+          "oklch(15% 0.047 267.3)",
+          "oklch(26% 0.073 267.3)",
+          "oklch(38% 0.095 267.3)",
+          "oklch(50% 0.105 267.3)",
+          "oklch(62% 0.1 267.3)",
+          "oklch(74% 0.082 267.3)",
+          "oklch(86% 0.052 267.3)",
+          "oklch(95% 0.023 267.3)"
+        ]
+      },
+      "paper-bone": {
+        "role": "neutral",
+        "displayName": "Warm Bone Paper",
+        "canonical": "#f6ebe3",
+        "description": "Primary sheet canvas beneath paper-texture.png, progress track background, and modal sheet surface.",
+        "tonalRamp": [
+          "oklch(15% 0.007 58.6)",
+          "oklch(26% 0.011 58.6)",
+          "oklch(38% 0.014 58.6)",
+          "oklch(50% 0.016 58.6)",
+          "oklch(62% 0.015 58.6)",
+          "oklch(74% 0.013 58.6)",
+          "oklch(86% 0.008 58.6)",
+          "oklch(95% 0.004 58.6)"
+        ]
+      },
+      "paper-linen": {
+        "role": "neutral",
+        "displayName": "Warm Linen Paper",
+        "canonical": "#ede3cc",
+        "description": "Alternating wheel slice fill, badge tint, and medium index row hover tint.",
+        "tonalRamp": [
+          "oklch(15% 0.015 87.3)",
+          "oklch(26% 0.023 87.3)",
+          "oklch(38% 0.029 87.3)",
+          "oklch(50% 0.032 87.3)",
+          "oklch(62% 0.031 87.3)",
+          "oklch(74% 0.025 87.3)",
+          "oklch(86% 0.016 87.3)",
+          "oklch(95% 0.007 87.3)"
+        ]
+      },
+      "ink-charcoal": {
+        "role": "neutral",
+        "displayName": "Charcoal Ink",
+        "canonical": "#141211",
+        "description": "Primary display/body ink, structural rule lines, wheel wedge strokes, and control borders.",
+        "tonalRamp": [
+          "oklch(15% 0.002 48.5)",
+          "oklch(26% 0.003 48.5)",
+          "oklch(38% 0.004 48.5)",
+          "oklch(50% 0.004 48.5)",
+          "oklch(62% 0.004 48.5)",
+          "oklch(74% 0.003 48.5)",
+          "oklch(86% 0.002 48.5)",
+          "oklch(95% 0.001 48.5)"
+        ]
+      },
+      "ink-solid": {
+        "role": "neutral",
+        "displayName": "Solid Charcoal Ink",
+        "canonical": "#171716",
+        "description": "Solid inverted fill for active All Pools pill, active ledger tab, and active mode toggle.",
+        "tonalRamp": [
+          "oklch(15% 0.001 106.6)",
+          "oklch(26% 0.001 106.6)",
+          "oklch(38% 0.002 106.6)",
+          "oklch(50% 0.002 106.6)",
+          "oklch(62% 0.002 106.6)",
+          "oklch(74% 0.001 106.6)",
+          "oklch(86% 0.001 106.6)",
+          "oklch(95% 0 106.6)"
+        ]
+      },
+      "ink-muted": {
+        "role": "neutral",
+        "displayName": "Sepia Muted Ink",
+        "canonical": "#5a5751",
+        "description": "Secondary metadata lines, inactive tier labels, search placeholders, helper copy, and colophon text.",
+        "tonalRamp": [
+          "oklch(15% 0.005 84.6)",
+          "oklch(26% 0.007 84.6)",
+          "oklch(38% 0.009 84.6)",
+          "oklch(50% 0.01 84.6)",
+          "oklch(62% 0.01 84.6)",
+          "oklch(74% 0.008 84.6)",
+          "oklch(86% 0.005 84.6)",
+          "oklch(95% 0.002 84.6)"
+        ]
+      },
+      "rule-hairline": {
+        "role": "neutral",
+        "displayName": "Hairline Ink Rule",
+        "canonical": "rgba(20, 18, 17, 0.24)",
+        "description": "Secondary vertical column dividers and dossier stat borders.",
+        "tonalRamp": [
+          "oklch(15% 0.002 48.5)",
+          "oklch(26% 0.003 48.5)",
+          "oklch(38% 0.004 48.5)",
+          "oklch(50% 0.004 48.5)",
+          "oklch(62% 0.004 48.5)",
+          "oklch(74% 0.003 48.5)",
+          "oklch(86% 0.002 48.5)",
+          "oklch(95% 0.001 48.5)"
+        ]
+      },
+      "on-ink-bone": {
+        "role": "neutral",
+        "displayName": "On-Ink Bone",
+        "canonical": "#f4ece2",
+        "description": "Light paper text set on solid charcoal active controls.",
+        "tonalRamp": [
+          "oklch(15% 0.007 73.7)",
+          "oklch(26% 0.011 73.7)",
+          "oklch(38% 0.014 73.7)",
+          "oklch(50% 0.016 73.7)",
+          "oklch(62% 0.015 73.7)",
+          "oklch(74% 0.012 73.7)",
+          "oklch(86% 0.008 73.7)",
+          "oklch(95% 0.003 73.7)"
+        ]
+      },
+      "on-accent-cream": {
+        "role": "neutral",
+        "displayName": "On-Accent Cream",
+        "canonical": "#f8ece6",
+        "description": "Warm cream label ink set inside solid vermilion and cobalt action buttons.",
+        "tonalRamp": [
+          "oklch(15% 0.007 48.6)",
+          "oklch(26% 0.011 48.6)",
+          "oklch(38% 0.014 48.6)",
+          "oklch(50% 0.015 48.6)",
+          "oklch(62% 0.015 48.6)",
+          "oklch(74% 0.012 48.6)",
+          "oklch(86% 0.008 48.6)",
+          "oklch(95% 0.003 48.6)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Editorial Serif Masthead & Indices",
+        "style": "normal",
+        "purpose": "Condensed variable-width serif (Noto Serif Display, wdth 62.5-68) for the uppercase broadsheet masthead, needle readout, and numbered ledger indices."
+      },
+      "headline": {
+        "displayName": "Condensed Headings",
+        "style": "normal",
+        "purpose": "Sofia Sans Condensed headings for Selected Program Note titles, Curated Archive section headers, modal titles, and dossier counters."
+      },
+      "title": {
+        "displayName": "Condensed UI Titles",
+        "style": "normal",
+        "purpose": "Barlow Condensed for the primary SPIN WHEEL CTA, appendix block labels, and session modal names."
+      },
+      "body": {
+        "displayName": "Broadsheet Copy & Controls",
+        "style": "normal",
+        "purpose": "Archivo Narrow for filter pills, ledger row titles, film synopses, modal copy, and form fields."
+      },
+      "label": {
+        "displayName": "Tabular Timers & Metadata",
+        "style": "normal",
+        "purpose": "Compact labels for HH:MM:SS countdowns, colophon stamps, ledger action cues, and stat definitions."
+      }
+    },
+    "shadows": [
+      {
+        "name": "flat-broadsheet",
+        "value": "none",
+        "purpose": "Zero drop shadows across all cards, buttons, and dialogs; depth is conveyed via 1.5px-2.25px charcoal ink rules, double-rule frames, paper grain, and translucent washes."
+      }
+    ],
+    "motion": [
+      {
+        "name": "control-hover",
+        "value": "140ms ease",
+        "purpose": "Background, color, and border transitions on pills, tabs, and action buttons."
+      },
+      {
+        "name": "control-press",
+        "value": "120ms ease",
+        "purpose": "Tactile hover translateY(-1px) lift and active scale(0.975) / scale(0.99) press feedback."
+      },
+      {
+        "name": "rotor-windup",
+        "value": "240ms (-0.11rad)",
+        "purpose": "Pre-spin counter-recoil and 5deg clapper preload before rotor launch."
+      },
+      {
+        "name": "rotor-spin",
+        "value": "4500ms easeOutQuint",
+        "purpose": "6-turn canvas wheel deceleration coupled to spring-damped (-28deg..14deg) pointer deflection."
+      },
+      {
+        "name": "rotor-pulse",
+        "value": "0.7s ease-in-out infinite alternate",
+        "purpose": "Pulsing vermilion halo inside .wheel-shell.spinning::before during active spins."
+      },
+      {
+        "name": "gsap-stage-choreography",
+        "value": "280ms-550ms power3.out / power2.out",
+        "purpose": "Intro entrance, 25ms-50ms filter/row staggers, ScrollTrigger appendix reveals, and 380ms/190ms modal transitions."
+      },
+      {
+        "name": "reduced-motion-policy",
+        "value": "bypassed (always active)",
+        "purpose": "Intentionally ignores prefers-reduced-motion: reduce per PRODUCT.md so full GSAP and rotor physics always run."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "compact-tabs",
+        "value": "600px",
+        "purpose": "Compresses ledger tab labels to 13px with 0 4px padding on narrow phones."
+      },
+      {
+        "name": "broadsheet-collapse",
+        "value": "960px",
+        "purpose": "Switches 1376/768 proportional broadsheet stage to a vertical stack, hides vertical dividers, and collapses 3-col appendices to 1fr."
+      },
+      {
+        "name": "stage-baseline",
+        "value": "1376px",
+        "purpose": "Measured 1376x768 container reference driving --px: calc(100cqw / 1376) above 960px."
+      },
+      {
+        "name": "stage-max",
+        "value": "1600px",
+        "purpose": "Maximum container width for .broadsheet-hero and .program-appendices."
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Spin CTA",
+      "kind": "button",
+      "refersTo": "button-spin",
+      "description": "Full-width vermilion primary button triggering cryptographic selection and wheel spin.",
+      "html": "<button type=\"button\" class=\"ds-btn-spin\">SPIN WHEEL</button>",
+      "css": ".ds-btn-spin { width: 100%; max-width: 340px; height: 38px; border: 1.5px solid #c5391e; border-radius: 5px; background-color: #c5391e; color: #f8ece6; font-family: \"Barlow Condensed\", \"Archivo Narrow\", sans-serif; font-size: 20px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: background-color 140ms ease, transform 120ms ease; } .ds-btn-spin:hover { background-color: #ad2f16; transform: translateY(-1px); } .ds-btn-spin:focus-visible { outline: 2px solid #c5391e; outline-offset: 2px; } .ds-btn-spin:active { transform: scale(0.99); }"
+    },
+    {
+      "name": "Cobalt Session Button",
+      "kind": "button",
+      "refersTo": "button-session",
+      "description": "Deep repertory cobalt pill launching or switching isolated friend watchlist sessions.",
+      "html": "<button type=\"button\" class=\"ds-btn-session\">Session: Alex</button>",
+      "css": ".ds-btn-session { height: 36px; padding: 0 14px; border: 1.5px solid #182756; border-radius: 5px; background-color: #182756; color: #f7f1f0; font-family: \"Archivo Narrow\", \"Barlow Condensed\", sans-serif; font-size: 18px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: background-color 140ms ease, transform 120ms ease; } .ds-btn-session:hover { background-color: #21346f; transform: translateY(-1px); } .ds-btn-session:focus-visible { outline: 2px solid #c5391e; outline-offset: 2px; } .ds-btn-session:active { transform: scale(0.975); }"
+    },
+    {
+      "name": "Outlined Paper Action",
+      "kind": "button",
+      "refersTo": "button-outline",
+      "description": "Charcoal-bordered transparent paper button for Restore, Mark Watched, Sound On, and Reshuffle actions.",
+      "html": "<div class=\"ds-action-row\"><button type=\"button\" class=\"ds-btn-outline\">Restore</button><button type=\"button\" class=\"ds-btn-outline\">Mark Watched</button></div>",
+      "css": ".ds-action-row { display: inline-flex; gap: 8px; padding: 8px 10px; background-color: #f6ebe3; border-radius: 6px; } .ds-btn-outline { height: 32px; padding: 0 12px; border: 1.75px solid #141211; border-radius: 5px; background-color: transparent; color: #141211; font-family: \"Archivo Narrow\", \"Barlow Condensed\", sans-serif; font-size: 17px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: background-color 140ms ease, transform 120ms ease; } .ds-btn-outline:hover { background-color: rgba(20, 18, 17, 0.08); } .ds-btn-outline:focus-visible { outline: 2px solid #c5391e; outline-offset: 2px; } .ds-btn-outline:active { transform: scale(0.975); }"
+    },
+    {
+      "name": "Pool & Tier Filter Chips",
+      "kind": "chip",
+      "refersTo": "pill-filter",
+      "description": "Horizontal media pool pills paired with the split Underrated / Essentials curation toggle.",
+      "html": "<div class=\"ds-chip-strip\"><button type=\"button\" class=\"ds-pill ds-pill--active\" aria-pressed=\"true\">All Pools</button><button type=\"button\" class=\"ds-pill\" aria-pressed=\"false\">Movies</button><div class=\"ds-tier-pill\"><button type=\"button\" class=\"ds-tier-half ds-tier-half--active\">Underrated</button><span class=\"ds-tier-slash\">/</span><button type=\"button\" class=\"ds-tier-half\">Essentials</button></div></div>",
+      "css": ".ds-chip-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; background-color: #f6ebe3; border-radius: 6px; } .ds-pill { height: 34px; padding: 0 11px; border: 1.75px solid #141211; border-radius: 6px; background-color: transparent; color: #141211; font-family: \"Archivo Narrow\", \"Barlow Condensed\", sans-serif; font-size: 17px; font-weight: 500; cursor: pointer; transition: background-color 140ms ease, color 140ms ease, transform 120ms ease; } .ds-pill--active { background-color: #171716; color: #f4ece2; } .ds-pill:hover:not(.ds-pill--active) { background-color: rgba(20, 18, 17, 0.06); transform: translateY(-1px); } .ds-pill:focus-visible, .ds-tier-half:focus-visible { outline: 2px solid #c5391e; outline-offset: 2px; } .ds-pill:active { transform: scale(0.975); } .ds-tier-pill { height: 34px; padding: 0 7px; border: 1.75px solid #141211; border-radius: 6px; display: inline-flex; align-items: center; gap: 3px; } .ds-tier-half { border: 0; border-radius: 4px; padding: 2px 4px; background: transparent; color: #5a5751; font-family: \"Archivo Narrow\", \"Barlow Condensed\", sans-serif; font-size: 17px; font-weight: 500; cursor: pointer; transition: color 140ms ease, background-color 140ms ease; } .ds-tier-half--active { color: #141211; } .ds-tier-half:hover { background-color: rgba(20, 18, 17, 0.06); } .ds-tier-slash { color: #141211; font-size: 17px; }"
+    },
+    {
+      "name": "Catalog Search Field",
+      "kind": "input",
+      "refersTo": "input-search",
+      "description": "Translucent paper search pill with charcoal rule border and vermilion caret.",
+      "html": "<div class=\"ds-search-wrap\"><input type=\"search\" class=\"ds-search-input\" placeholder=\"Search...\" aria-label=\"Search titles\"></div>",
+      "css": ".ds-search-wrap { padding: 8px 10px; background-color: #f6ebe3; border-radius: 6px; } .ds-search-input { width: 220px; height: 36px; padding: 0 11px; border: 1.75px solid #141211; border-radius: 6px; background-color: rgba(255, 255, 255, 0.25); color: #141211; caret-color: #c5391e; font-family: \"Archivo Narrow\", \"Barlow Condensed\", sans-serif; font-size: 17px; font-weight: 500; transition: background-color 140ms ease, border-color 140ms ease; } .ds-search-input::placeholder { color: #5a5751; } .ds-search-input:hover { background-color: rgba(255, 255, 255, 0.38); } .ds-search-input:focus-visible { outline: 2px solid #c5391e; outline-offset: 2px; background-color: rgba(255, 255, 255, 0.48); } .ds-search-input:active { border-color: #171716; background-color: rgba(255, 255, 255, 0.42); }"
+    },
+    {
+      "name": "Repertory Ledger Tabs",
+      "kind": "nav",
+      "refersTo": "tab-ledger",
+      "description": "Flush-bottom ledger tab strip switching between Currently Watching, Watched, and Pool views.",
+      "html": "<div class=\"ds-tabs-shell\"><div class=\"ds-ledger-tabs\" role=\"tablist\"><button type=\"button\" class=\"ds-ledger-tab ds-ledger-tab--active\" role=\"tab\" aria-selected=\"true\">Currently Watching (2)</button><button type=\"button\" class=\"ds-ledger-tab\" role=\"tab\" aria-selected=\"false\">Watched (2)</button><button type=\"button\" class=\"ds-ledger-tab\" role=\"tab\" aria-selected=\"false\">Pool (750)</button></div><div class=\"ds-tabs-rule\"></div></div>",
+      "css": ".ds-tabs-shell { width: 100%; max-width: 390px; padding: 10px 10px 8px; background-color: #f6ebe3; border-radius: 6px; } .ds-ledger-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; } .ds-ledger-tab { height: 36px; padding: 0 8px; border: 0; border-radius: 6px 6px 0 0; background-color: transparent; color: #141211; font-family: \"Archivo Narrow\", \"Barlow Condensed\", sans-serif; font-size: 15px; font-weight: 500; font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap; transition: background-color 140ms ease, color 140ms ease; } .ds-ledger-tab--active { background-color: #171716; color: #f4ece2; } .ds-ledger-tab:hover:not(.ds-ledger-tab--active) { background-color: rgba(20, 18, 17, 0.08); } .ds-ledger-tab:focus-visible { outline: 2px solid #c5391e; outline-offset: 2px; } .ds-ledger-tab:active { transform: translateY(1px); } .ds-tabs-rule { width: 100%; height: 1.75px; background-color: #141211; }"
+    },
+    {
+      "name": "Watchlist Ledger Row & 24h Bar",
+      "kind": "card",
+      "refersTo": "progress-track",
+      "description": "Numbered screening row pairing condensed serif index numerals, cobalt 24h progress pill, and row actions.",
+      "html": "<div class=\"ds-ledger-row\"><span class=\"ds-ledger-num\">01</span><div class=\"ds-ledger-main\"><h3 class=\"ds-ledger-title\">Beyond the Infinite Two Minutes · 2020</h3><div class=\"ds-ledger-bar-wrap\"><div class=\"ds-progress-track\"><div class=\"ds-progress-fill\"></div></div><span class=\"ds-ledger-timer\">23:14:08</span></div></div><div class=\"ds-ledger-actions\"><button type=\"button\" class=\"ds-row-btn\">Restore</button><button type=\"button\" class=\"ds-row-btn\">Mark Watched</button></div></div>",
+      "css": ".ds-ledger-row { width: 100%; max-width: 410px; display: grid; grid-template-columns: 36px 1fr; gap: 6px 10px; padding: 10px 10px 12px; background-color: #f6ebe3; border-bottom: 2px solid #141211; color: #141211; } .ds-ledger-num { font-family: \"Noto Serif Display\", Georgia, serif; font-variation-settings: \"wdth\" 68, \"wght\" 700; font-stretch: 68%; font-size: 28px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; } .ds-ledger-main { min-width: 0; display: flex; flex-direction: column; gap: 6px; } .ds-ledger-title { margin: 0; font-family: \"Archivo Narrow\", \"Barlow Condensed\", sans-serif; font-size: 18px; font-weight: 500; line-height: 1.1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .ds-ledger-bar-wrap { display: flex; align-items: center; gap: 8px; } .ds-progress-track { flex: 1; height: 16px; border: 1.75px solid #141211; border-radius: 999px; background-color: #f6ebe3; overflow: hidden; } .ds-progress-fill { width: 100%; height: 100%; background-color: #182756; border-radius: 999px; transform-origin: left center; transform: scaleX(0.58); } .ds-ledger-timer { font-family: \"Archivo Narrow\", sans-serif; font-size: 16px; font-weight: 500; font-variant-numeric: tabular-nums; } .ds-ledger-actions { grid-column: 2; display: flex; gap: 8px; margin-top: 2px; } .ds-row-btn { height: 28px; padding: 0 10px; border: 1.75px solid #141211; border-radius: 5px; background: transparent; color: #141211; font-family: \"Archivo Narrow\", sans-serif; font-size: 15px; font-weight: 500; cursor: pointer; transition: background-color 140ms ease, transform 120ms ease; } .ds-row-btn:hover { background-color: rgba(20, 18, 17, 0.08); } .ds-row-btn:focus-visible { outline: 2px solid #c5391e; outline-offset: 2px; } .ds-row-btn:active { transform: scale(0.975); }"
+    },
+    {
+      "name": "Double-Framed Needle Readout & Clapper",
+      "kind": "custom",
+      "refersTo": "needle-readout",
+      "description": "Double-ruled title banner paired with the vermilion rotor clapper triangle (hover previews locked state).",
+      "html": "<div class=\"ds-readout-wrap\"><svg class=\"ds-clapper\" viewBox=\"0 0 40 44\" fill=\"none\" aria-hidden=\"true\"><path d=\"M20 42L3 4H37L20 42Z\" fill=\"#c5391e\"></path></svg><div class=\"ds-needle-readout\" tabindex=\"0\"><span class=\"ds-needle-text\">001 · Beyond the Infinite Two Minutes (2020)</span></div></div>",
+      "css": ".ds-readout-wrap { width: 100%; max-width: 390px; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px; background-color: #f6ebe3; border-radius: 6px; } .ds-clapper { width: 28px; height: 32px; display: block; transition: transform 180ms ease; } .ds-readout-wrap:hover .ds-clapper { transform: rotate(-10deg); } .ds-needle-readout { position: relative; width: 100%; min-height: 38px; padding: 6px 14px; border: 2px solid #141211; border-radius: 5px; background-color: rgba(255, 255, 255, 0.16); display: flex; align-items: center; justify-content: center; cursor: pointer; transition: background-color 160ms ease, border-color 160ms ease, transform 120ms ease; } .ds-needle-readout::after { content: ''; position: absolute; inset: 3px; border: 1.25px solid #141211; border-radius: 3px; pointer-events: none; } .ds-needle-readout:hover { background-color: rgba(197, 57, 30, 0.11); border-color: #c5391e; } .ds-needle-readout:focus-visible { outline: 2px solid #c5391e; outline-offset: 2px; } .ds-needle-readout:active { transform: scale(0.99); } .ds-needle-text { font-family: \"Noto Serif Display\", Georgia, serif; font-variation-settings: \"wdth\" 62.5, \"wght\" 700; font-stretch: 62.5%; font-size: 19px; font-weight: 700; line-height: 1.1; color: #141211; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Cinematheque Repertory Program",
+    "overview": "Cinema Roulette treats title selection as an archival repertory screening broadsheet printed on warm bone paper stock (`public/assets/plates/paper-texture.png`) in deep charcoal ink, vermilion spot accents, and repertory cobalt timekeeping bars. Grown from the `Cinematheque Repertory Program` world (`seed:0b2e96b00e902466`), the shipped implementation refines the broadsheet palette into warm bone (`#f6ebe3`), alternating linen (`#ede3cc`), charcoal ink (`#141211` / `#171716`), vermilion (`#c5391e` / `#b13119`), and deep cobalt (`#182756`) paired with self-hosted `Noto Serif Display`, `Sofia Sans Condensed`, `Barlow Condensed`, and `Archivo Narrow` web fonts. The interface rejects dark-mode SaaS cards, drop shadows, frosted glass, and Vegas roulette gradients in favor of explicit `1.5px–2px` ink rules, double-bordered colophon dividers, crisp `5px–6px` ticket corners, and tabular index numerals (`01`, `02`, `001`). By product requirement, the experience explicitly bypasses `prefers-reduced-motion: reduce` so GSAP entrance, tab, scroll, and modal transitions as well as canvas wheel deceleration and spring-damped clapper physics always run in full.",
+    "keyCharacteristics": [
+      "Tiled warm archival bone paper (`#f6ebe3` + `public/assets/plates/paper-texture.png`) across both the broadsheet page and modal dialog sheets.",
+      "Flat, zero-shadow architectural partitioning driven by `1.5px–2px` charcoal rules and `5px–6px` double-line broadsheet dividers.",
+      "Two-role spot accent split: vermilion (`#c5391e` / `#b13119`) for spin action, clapper pointer, and locked picks; deep cobalt (`#182756`) for friend sessions and 24-hour countdown tracking.",
+      "Condensed variable-width editorial serif (`Noto Serif Display`) for masthead, needle readout, and indices paired with `Sofia Sans Condensed`, `Barlow Condensed`, and `Archivo Narrow` for narrow grotesque headings, labels, and tabular numerals.",
+      "Unconditional motion choreography (`public/animations.js` + `public/wheel.js`) intentionally ignoring `prefers-reduced-motion: reduce`."
+    ],
+    "rules": [
+      {
+        "name": "The Spot-Ink Scarcity Rule",
+        "body": "Vermilion (`#c5391e` / `#b13119`) is restricted to spin initiation, the mechanical clapper pointer, the locked-in wheel slice and readout state, `:focus-visible` rings, and `Underrated` status ink—never applied as a panel fill or multi-chip decoration.",
+        "section": "colors"
+      },
+      {
+        "name": "The Cobalt Timekeeping Rule",
+        "body": "Repertory cobalt (`#182756`) is strictly reserved for friend-session ownership controls, the 24-hour active watch countdown bars, and `Essential Pick` badges, separating time-bound viewer state from selection mechanics.",
+        "section": "colors"
+      },
+      {
+        "name": "The Condensed Masthead & Tabular Index Rule",
+        "body": "Display headlines, needle readouts, and ledger row indices (`01`, `02`) compress horizontally using `Noto Serif Display` width axes (`\"wdth\" 62.5–68`), while every count, catalog ID, and live `HH:MM:SS` timer carries `.tabular` (`font-variant-numeric: tabular-nums`) to eliminate horizontal layout shift during ticks and spins.",
+        "section": "typography"
+      },
+      {
+        "name": "The Ink-Rule Partition Rule",
+        "body": "Divide spatial zones exclusively with crisp `1.5px–2px` charcoal ink rules and `5px–6px` double-rule dividers rather than card containers, drop-shadow gutters, or rounded background panels.",
+        "section": "layout"
+      },
+      {
+        "name": "The Zero-Shadow Broadsheet Rule",
+        "body": "Never add `box-shadow`, soft elevation halos, or backdrop blur to buttons, cards, rows, or dialogs; communicate hierarchy strictly through paper grain, border weight (`1.25px–2.25px`), double-rule dividers, and flat tonal tinting.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Flush-Tab & Pill-Meter Rule",
+        "body": "Keep ticket buttons and dialogs crisp at `5px–6px`, flatten the bottom corners (`6px 6px 0 0`) of ledger tabs onto their baseline rule, and reserve `999px` pill geometry strictly for 24-hour countdown progress bars.",
+        "section": "shapes"
+      }
+    ],
+    "dos": [
+      "**Do** use the exact normative `:root` colors (`#f6ebe3`, `#ede3cc`, `#141211`, `#171716`, `#5a5751`, `#c5391e`, `#b13119`, `#182756`) layered over `assets/plates/paper-texture.png` on every broadsheet surface and modal sheet.",
+      "**Do** partition layout zones with `1.5px–2px` charcoal rules and `5px–6px` double-rule dividers (`border-top: 2px solid #141211; border-bottom: 1.5px solid #141211`), preserving flat zero-shadow depth.",
+      "**Do** keep vermilion (`#c5391e` / `#b13119`) scoped to spin triggers, the top clapper pointer, locked-in slice/readout state, focus outlines, and `Underrated` cues, and keep cobalt (`#182756`) scoped to friend sessions and 24-hour countdown bars.",
+      "**Do** enforce `.tabular` (`font-variant-numeric: tabular-nums`) on all counters, catalog IDs, and `HH:MM:SS` countdowns, and condensed `wdth` `62.5–68` variation settings on `Noto Serif Display` mastheads, needle readouts, and ledger indices.",
+      "**Do** execute all GSAP timelines, ScrollTrigger reveals, CSS spin-ring pulses, and `requestAnimationFrame` wheel/clapper physics unconditionally, explicitly bypassing `prefers-reduced-motion: reduce`.",
+      "**Do** preserve `2px solid #c5391e` (`outline-offset: 2px`) `:focus-visible` rings across all buttons, tabs, filter pills, selectable ledger rows, and inputs."
+    ],
+    "donts": [
+      "**Don't** add `box-shadow`, blurred elevation halos, dark-mode surfaces, frosted glass (`backdrop-filter`), or saturated casino wheel gradients anywhere in the UI.",
+      "**Don't** apply pill rounding (`999px`) to buttons, pills, or cards; keep interactive controls at `5px–6px`, reserve `999px` exclusively for 24-hour countdown bars, and reserve `50%` exclusively for the wheel rotor.",
+      "**Don't** wrap GSAP animations, `.wheel-shell.spinning::before`, or canvas spin/clapper loops in `@media (prefers-reduced-motion: reduce)` guards.",
+      "**Don't** introduce un-canonized eyebrow kickers above section headings or unrelated display/monospace font stacks outside `Noto Serif Display`, `Sofia Sans Condensed`, `Barlow Condensed`, and `Archivo Narrow`.",
+      "**Don't** colorize roulette wedges with multi-color rainbow fills; alternate warm paper tones (`#ede3cc` and `#f7efe6`) so the vermilion pointer and active wedge highlight retain maximum contrast."
+    ]
+  }
+}

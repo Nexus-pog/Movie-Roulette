@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cinema Roulette — Tonight’s Screening Wheel</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="broadsheet-hero" id="broadsheet-hero">
+    <header class="masthead-bar">
+      <h1 class="masthead-title">CINEMA ROULETTE — TONIGHT’S SCREENING WHEEL</h1>
+      <span class="masthead-count tabular" id="eligible-count" aria-live="polite">750 Curated Titles</span>
+      <button type="button" class="session-btn" id="session-btn" aria-haspopup="dialog"><span class="session-btn-label">Private · Sign In</span></button>
+      <button type="button" class="sound-btn" id="mute-btn" aria-pressed="false" aria-label="Mute wheel sound effects">
+        <span class="sound-label">Sound On</span>
+      </button>
+    </header>
+
+    <div class="rule-single masthead-rule" aria-hidden="true"></div>
+
+    <div class="filter-strip" id="filter-pools" role="group" aria-label="Media pools and search">
+      <button type="button" class="pill-btn active" id="pool-all-btn" data-pool="all" aria-pressed="true">All Pools</button>
+      <button type="button" class="pill-btn" data-type="movie" aria-pressed="true">Movies</button>
+      <button type="button" class="pill-btn" data-type="tv" aria-pressed="true">TV Shows</button>
+      <button type="button" class="pill-btn" data-type="anime_series" aria-pressed="true">Anime Series</button>
+      <button type="button" class="pill-btn" data-type="anime_movie" aria-pressed="true">Anime Movies</button>
+      <button type="button" class="pill-btn" data-type="other" aria-pressed="true">Docs &amp; More</button>
+
+      <div class="tier-pill" id="filter-tiers" role="group" aria-label="Select curation tiers">
+        <button type="button" class="tier-half active" data-tier="underrated" aria-pressed="true">Underrated</button>
+        <span class="tier-slash" aria-hidden="true">/</span>
+        <button type="button" class="tier-half active" data-tier="essential" aria-pressed="true">Essentials</button>
+      </div>
+
+      <input id="filter-search" class="search-pill" type="search" placeholder="Search..." aria-label="Search titles" autocomplete="off">
+    </div>
+
+    <div class="rule-single filter-rule" aria-hidden="true"></div>
+
+    <section class="wheel-stage" aria-label="Roulette screening stage">
+      <div class="wheel-shell" id="wheel-shell">
+        <div class="wheel-pointer" id="wheel-pointer" aria-hidden="true">
+          <svg viewBox="0 0 40 44" fill="none">
+            <path d="M20 42L3 4H37L20 42Z" fill="#c5391e"></path>
+          </svg>
+        </div>
+        <canvas id="wheel-canvas" width="452" height="452" aria-label="Random selection wheel"></canvas>
+        <button type="button" class="wheel-hub-btn" id="hub-spin-btn" aria-label="Spin wheel"></button>
+      </div>
+
+      <button type="button" class="spin-cta" id="spin-btn">SPIN WHEEL</button>
+
+      <div class="needle-readout" id="needle-readout" aria-live="polite">
+        <span class="needle-text" id="needle-text">001 · Beyond the Infinite Two Minutes (2020)</span>
+      </div>
+    </section>
+
+    <div class="column-divider" aria-hidden="true"></div>
+
+    <aside class="repertory-ledger" aria-label="Currently watching, watched, and pool ledger">
+      <h2 class="sr-only">Currently Watching, Watched, and Pool Ledger</h2>
+      <div class="ledger-tabs" role="tablist" aria-label="Watchlist views">
+        <button type="button" role="tab" class="ledger-tab active" id="tab-queue" aria-selected="true" aria-controls="panel-queue">
+          <span>Currently Watching (<span class="tabular" id="queue-count">0</span>)</span>
+        </button>
+        <button type="button" role="tab" class="ledger-tab" id="tab-archive" aria-selected="false" aria-controls="panel-archive">
+          <span>Watched (<span class="tabular" id="archive-count">0</span>)</span>
+        </button>
+        <button type="button" role="tab" class="ledger-tab" id="tab-browse" aria-selected="false" aria-controls="panel-browse">
+          <span>Pool (<span class="tabular" id="browse-count">750</span>)</span>
+        </button>
+      </div>
+
+      <div class="rule-single tabs-rule" aria-hidden="true"></div>
+
+      <div class="ledger-panels">
+        <div id="panel-queue" role="tabpanel" aria-labelledby="tab-queue" class="ledger-panel active" data-inactive="false">
+          <ul class="ledger-list" id="queue-list"></ul>
+        </div>
+
+        <div id="panel-archive" role="tabpanel" aria-labelledby="tab-archive" class="ledger-panel" data-inactive="true" aria-hidden="true" inert>
+          <div class="archive-toolbar" id="archive-toolbar" hidden>
+            <span class="archive-rating-summary tabular" id="archive-rating-summary"></span>
+            <div class="archive-sort-group" role="group" aria-label="Sort watched titles">
+              <button type="button" id="archive-sort-recent" class="archive-sort-btn is-active" aria-pressed="true">Recent</button>
+              <button type="button" id="archive-sort-top" class="archive-sort-btn" aria-pressed="false">Top Rated</button>
+            </div>
+          </div>
+          <ul class="ledger-list" id="archive-list"></ul>
+        </div>
+
+        <div id="panel-browse" role="tabpanel" aria-labelledby="tab-browse" class="ledger-panel" data-inactive="true" aria-hidden="true" inert>
+          <ul class="ledger-list" id="browse-list"></ul>
+        </div>
+      </div>
+
+      <div class="rule-single note-rule" aria-hidden="true"></div>
+
+      <section class="program-note" id="program-note" aria-label="Selected program note">
+        <h2 class="note-title" id="note-title">Beyond the Infinite Two Minutes (2020)</h2>
+        <p class="note-meta" id="note-meta">#001 · Sci-Fi · Underrated · Japanese</p>
+        <p class="note-synopsis" id="note-synopsis">A Kyoto cafe owner discovers his downstairs monitor displays events two minutes into the future, triggering an ingenious single-take time loop.</p>
+        <button type="button" class="btn-program-watch" id="program-watch-btn" aria-label="Where to watch Beyond the Infinite Two Minutes">
+          <svg class="program-watch-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5"/>
+            <path d="M6.5 5.6L10.6 8L6.5 10.4Z" fill="currentColor" stroke="none"/>
+          </svg>
+          <span>Where to Watch</span>
+        </button>
+      </section>
+
+      <button type="button" class="reshuffle-btn" id="reshuffle-btn">Reshuffle 24-Title Sample</button>
+      <div class="rule-single bottom-rule" aria-hidden="true"></div>
+    </aside>
+  </main>
+
+  <section class="program-appendices" id="program-appendices" aria-label="Repertory controls and catalog index">
+    <div class="appendix-divider" aria-hidden="true"></div>
+
+    <div class="appendix-controls-grid" id="appendix-controls">
+      <div class="appendix-block">
+        <label class="appendix-label" for="filter-subcategory">Filter by Subcategory or Genre</label>
+        <div class="select-wrap">
+          <select id="filter-subcategory" class="repertory-select" aria-label="Filter catalog by subcategory">
+            <option value="all">All Subcategories (51)</option>
+          </select>
+        </div>
+        <p class="appendix-help" id="pool-summary-readout">Showing all media pools across underrated picks and essentials.</p>
+      </div>
+
+      <div class="appendix-block">
+        <span class="appendix-label">Wheel Sampling &amp; Slice Density</span>
+        <div class="mode-toggle" id="wheel-mode-group" role="group" aria-label="Wheel slice mode">
+          <button type="button" class="mode-btn active" id="mode-sample-btn" data-mode="sample" aria-pressed="true">24-Title Sample</button>
+          <button type="button" class="mode-btn" id="mode-full-btn" data-mode="full" aria-pressed="false">Full Eligible Pool</button>
+        </div>
+        <div class="appendix-action-row">
+          <button type="button" class="btn-outline" id="reset-filters-btn">Reset All Filters</button>
+        </div>
+      </div>
+
+      <div class="appendix-block">
+        <span class="appendix-label" id="dossier-session-name">Guest Mode (Signed Out)</span>
+        <dl class="dossier-stats" id="dossier-stats">
+          <div class="stat-pair">
+            <dt>Currently Watching</dt>
+            <dd class="tabular" id="dossier-watching-count">Locked</dd>
+          </div>
+          <div class="stat-pair">
+            <dt>Watched Archive</dt>
+            <dd class="tabular" id="dossier-watched-count">Locked</dd>
+          </div>
+          <div class="stat-pair">
+            <dt>Avg Rating</dt>
+            <dd class="tabular dossier-avg-val" id="dossier-avg-rating">Locked</dd>
+          </div>
+          <div class="stat-pair">
+            <dt>Eligible Pool</dt>
+            <dd class="tabular" id="dossier-eligible-count">750</dd>
+          </div>
+        </dl>
+        <div class="appendix-action-row">
+          <button type="button" class="btn-outline cobalt-outline" id="open-session-drawer-btn">Sign In / Create Session</button>
+          <button type="button" class="btn-outline" id="restore-all-watched-btn" disabled>Restore All Watched</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="appendix-rule-single" aria-hidden="true"></div>
+
+    <div class="catalog-index-section" id="catalog-index">
+      <div class="index-header-row">
+        <h2 class="index-heading">Curated Archive by Repertory Medium (750 Selections)</h2>
+        <span class="index-subnote">Select a medium ledger entry to focus the screening rotor above.</span>
+      </div>
+      <div class="index-ledger" id="medium-index-grid">
+        <button type="button" class="index-row" data-jump-type="movie">
+          <span class="index-row-title">Movies</span>
+          <span class="index-row-meta tabular" data-count-type="movie">335 Titles</span>
+          <span class="index-row-cta">Focus Pool</span>
+        </button>
+        <button type="button" class="index-row" data-jump-type="tv">
+          <span class="index-row-title">TV Shows</span>
+          <span class="index-row-meta tabular" data-count-type="tv">190 Titles</span>
+          <span class="index-row-cta">Focus Pool</span>
+        </button>
+        <button type="button" class="index-row" data-jump-type="anime_series">
+          <span class="index-row-title">Anime Series</span>
+          <span class="index-row-meta tabular" data-count-type="anime_series">125 Titles</span>
+          <span class="index-row-cta">Focus Pool</span>
+        </button>
+        <button type="button" class="index-row" data-jump-type="anime_movie">
+          <span class="index-row-title">Anime Movies</span>
+          <span class="index-row-meta tabular" data-count-type="anime_movie">70 Titles</span>
+          <span class="index-row-cta">Focus Pool</span>
+        </button>
+        <button type="button" class="index-row" data-jump-type="other">
+          <span class="index-row-title">Docs &amp; More</span>
+          <span class="index-row-meta tabular" data-count-type="other">30 Titles</span>
+          <span class="index-row-cta">Focus Pool</span>
+        </button>
+      </div>
+    </div>
+
+    <footer class="broadsheet-colophon">
+      <div class="colophon-rule" aria-hidden="true"></div>
+      <div class="colophon-row">
+        <span>CINEMA ROULETTE · REPERTORY PROGRAM EDITION</span>
+        <span>24-HOUR WATCHING WINDOW · PRIVATE SERVER SESSION LEDGER</span>
+      </div>
+    </footer>
+  </section>
+
+  <dialog class="repertory-dialog" id="session-modal" aria-labelledby="session-modal-title">
+    <div class="dialog-sheet">
+      <header class="dialog-header">
+        <h2 class="dialog-title" id="session-modal-title">Private Screening Session</h2>
+        <button type="button" class="btn-outline dialog-close-btn" id="session-close-btn" aria-label="Close session manager">Close</button>
+      </header>
+      <div class="dialog-double-rule" aria-hidden="true"></div>
+
+      <div id="session-auth-view">
+        <p class="dialog-lead">Sign in or create a private Session ID with a password to store your isolated 24-hour watchlist, watched history, and ratings.</p>
+
+        <div class="auth-tabs" role="group" aria-label="Session authentication mode">
+          <button type="button" class="auth-tab is-active" id="auth-tab-login" aria-pressed="true">Sign In</button>
+          <button type="button" class="auth-tab" id="auth-tab-register" aria-pressed="false">Create Session</button>
+        </div>
+
+        <form class="auth-form" id="session-auth-form" novalidate>
+          <div class="auth-field">
+            <label class="auth-label" for="auth-session-id">Session ID</label>
+            <div class="auth-id-row">
+              <input type="text" id="auth-session-id" class="dialog-input" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9_-]{2,31}" placeholder="e.g. friday-noir-reel" required>
+              <button type="button" class="btn-outline" id="generate-session-id-btn" hidden>Generate ID</button>
+            </div>
+            <p class="auth-hint" id="auth-id-hint">3–32 lowercase letters, numbers, hyphens, or underscores. Sessions are never listed publicly.</p>
+          </div>
+
+          <div class="auth-field">
+            <label class="auth-label" for="auth-password">Password</label>
+            <div class="password-field-wrap">
+              <input type="password" id="auth-password" class="dialog-input password-input" autocomplete="current-password" minlength="8" maxlength="128" placeholder="Minimum 8 characters" required>
+              <button type="button" class="password-toggle-btn" id="toggle-password-btn" aria-label="Show password" aria-pressed="false">
+                <svg class="icon-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z"/>
+                  <circle cx="12" cy="12" r="3"/>
+                </svg>
+                <svg class="icon-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                  <path d="M3 3l18 18"/>
+                  <path d="M10.6 10.6a2.5 2.5 0 0 0 3.5 3.5"/>
+                  <path d="M9.4 5.5A10.7 10.7 0 0 1 12 5.2c6.2 0 10 6.8 10 6.8a18.2 18.2 0 0 1-3.3 4.3"/>
+                  <path d="M6.4 7.7A17.7 17.7 0 0 0 2 12s3.8 6.8 10 6.8c1.6 0 3.1-.4 4.4-1"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="auth-field" id="auth-confirm-row" hidden>
+            <label class="auth-label" for="auth-password-confirm">Confirm Password</label>
+            <input type="password" id="auth-password-confirm" class="dialog-input" autocomplete="new-password" minlength="8" maxlength="128" placeholder="Re-enter password">
+          </div>
+
+          <div class="auth-submit-row">
+            <button type="submit" class="btn-vermilion" id="auth-submit-btn">Sign In</button>
+            <button type="button" class="btn-outline" id="auth-back-to-active-btn" hidden>Back to Active Session</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="session-active-view" hidden>
+        <div class="session-active-plate">
+          <span class="session-active-kicker">Active Private Session</span>
+          <div class="session-active-id" id="active-session-id-label"></div>
+          <dl class="session-active-stats">
+            <div class="stat-pair">
+              <dt class="session-stat-label">Watching</dt>
+              <dd class="session-stat-val tabular" id="active-session-watching-count">0</dd>
+            </div>
+            <div class="stat-pair">
+              <dt class="session-stat-label">Watched</dt>
+              <dd class="session-stat-val tabular" id="active-session-watched-count">0</dd>
+            </div>
+            <div class="stat-pair">
+              <dt class="session-stat-label">Avg Rating</dt>
+              <dd class="session-stat-val tabular dossier-avg-val" id="active-session-avg-rating">—</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="session-region-row">
+          <label class="auth-label" for="session-watch-region">Watch Region</label>
+          <select id="session-watch-region" class="repertory-select" aria-label="Select watch region">
+            <option value="US">United States (US)</option>
+            <option value="IN">India (IN)</option>
+            <option value="GB">United Kingdom (GB)</option>
+            <option value="CA">Canada (CA)</option>
+            <option value="AU">Australia (AU)</option>
+            <option value="DE">Germany (DE)</option>
+            <option value="JP">Japan (JP)</option>
+          </select>
+        </div>
+
+        <div class="session-active-actions">
+          <button type="button" class="btn-vermilion" id="session-logout-btn">Sign Out &amp; Lock View</button>
+          <button type="button" class="btn-outline" id="session-switch-btn">Switch / Create Another Session</button>
+        </div>
+      </div>
+
+      <p class="dialog-feedback" id="session-feedback" role="status" aria-live="polite"></p>
+    </div>
+  </dialog>
+
+  <dialog class="repertory-dialog winner-dialog" id="winner-modal" aria-labelledby="winner-modal-title">
+    <div class="dialog-sheet">
+      <header class="dialog-header">
+        <h2 class="dialog-title winner-heading" id="winner-modal-title">Beyond the Infinite Two Minutes (2020)</h2>
+        <button type="button" class="btn-outline dialog-close-btn" id="winner-close-btn" aria-label="Close screening reveal">Close</button>
+      </header>
+      <div class="winner-submeta" id="winner-kicker">SELECTED SCREENING · 001</div>
+      <div class="dialog-double-rule" aria-hidden="true"></div>
+
+      <div class="winner-badges" id="winner-badges"></div>
+      <p class="winner-synopsis" id="winner-synopsis"></p>
+
+      <section class="where-to-watch-panel" id="winner-watch-panel" aria-label="Where to watch options">
+        <div class="watch-panel-header">
+          <span class="watch-panel-title">WHERE TO WATCH</span>
+          <select id="winner-watch-region" class="watch-region-select" aria-label="Watch region">
+            <option value="US">US — United States</option>
+            <option value="IN">IN — India</option>
+            <option value="GB">GB — United Kingdom</option>
+            <option value="CA">CA — Canada</option>
+            <option value="AU">AU — Australia</option>
+            <option value="DE">DE — Germany</option>
+            <option value="JP">JP — Japan</option>
+          </select>
+        </div>
+        <div id="winner-watch-content" class="watch-panel-body"></div>
+      </section>
+
+      <div class="winner-countdown-box" id="winner-countdown-box">
+        <div class="winner-countdown-meta">
+          <span class="winner-countdown-label" id="winner-countdown-label">24-HOUR SCREENING HOLD · AUTO-ARCHIVES ON EXPIRY</span>
+          <span class="winner-timer tabular" id="winner-timer-readout">23:59:59</span>
+        </div>
+        <div class="progress-track winner-track" id="winner-track">
+          <div class="progress-fill" id="winner-progress-fill" style="transform: scaleX(1)"></div>
+        </div>
+      </div>
+
+      <section class="winner-rating-box" id="winner-rating-box" aria-label="Optional rating when marking watched" hidden>
+        <div class="winner-rating-header">
+          <span class="winner-rating-label">RATE SCREENING (OPTIONAL)</span>
+          <div id="winner-rating-stars"></div>
+        </div>
+        <input type="text" id="winner-rating-note" class="dialog-input winner-rating-note" maxlength="240" placeholder="Add a brief screening note (optional)" aria-label="Optional screening note">
+      </section>
+
+      <div class="winner-actions">
+        <button type="button" class="btn-vermilion" id="winner-keep-btn">Keep Currently Watching (24h)</button>
+        <button type="button" class="btn-outline" id="winner-watched-btn">Mark Watched</button>
+        <button type="button" class="btn-outline" id="winner-restore-btn">Restore to Wheel</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="repertory-dialog watch-dialog" id="watch-modal" aria-labelledby="watch-modal-title">
+    <div class="dialog-sheet">
+      <header class="dialog-header">
+        <div class="dialog-heading-group">
+          <div class="watch-kicker" id="watch-modal-kicker">MOVIE · 2020</div>
+          <h2 class="dialog-title" id="watch-modal-title">Beyond the Infinite Two Minutes (2020)</h2>
+        </div>
+        <button type="button" class="btn-outline dialog-close-btn" id="close-watch-modal-btn" aria-label="Close where to watch">Close</button>
+      </header>
+      <div class="dialog-double-rule" aria-hidden="true"></div>
+      <p id="watch-modal-meta" class="watch-modal-meta"></p>
+
+      <section class="where-to-watch-panel" id="watch-modal-panel" aria-label="Where to watch options">
+        <div class="watch-panel-header">
+          <span class="watch-panel-title">WHERE TO WATCH</span>
+          <select id="watch-modal-region" class="watch-region-select" aria-label="Watch region">
+            <option value="US">US — United States</option>
+            <option value="IN">IN — India</option>
+            <option value="GB">GB — United Kingdom</option>
+            <option value="CA">CA — Canada</option>
+            <option value="AU">AU — Australia</option>
+            <option value="DE">DE — Germany</option>
+            <option value="JP">JP — Japan</option>
+          </select>
+        </div>
+        <div id="watch-modal-body" class="watch-panel-body"></div>
+      </section>
+    </div>
+  </dialog>
+
+  <script defer src="vendor/gsap.min.js"></script>
+  <script defer src="vendor/ScrollTrigger.min.js"></script>
+  <script defer src="audio.js"></script>
+  <script defer src="wheel.js"></script>
+  <script defer src="animations.js"></script>
+  <script defer src="app.js"></script>
+</body>
+</html>

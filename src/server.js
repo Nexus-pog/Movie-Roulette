@@ -1,0 +1,526 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { parseRecommendations } from './parser.js';
+import {
+  loadState,
+  saveState,
+  reconcileExpired,
+  addSelection,
+  restoreItem,
+  archiveNow,
+  rateArchivedItem,
+} from './state.js';
+import { createSessionManager } from './sessions.js';
+import {
+  validateRegion,
+  normalizeRegion,
+  createWatchProviderService,
+} from './watchProviders.js';
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+};
+
+const MAX_BODY_BYTES = 64 * 1024;
+
+/**
+ * Filter catalog entries by type, tier, subcategory, and search query.
+ * @param {Array<object>} items
+ * @param {object} [filters]
+ */
+export function filterCatalog(items, filters = {}) {
+  const types = Array.isArray(filters.types) ? filters.types : null;
+  const tiers = Array.isArray(filters.tiers) ? filters.tiers : null;
+  const type = filters.type || 'all';
+  const tier = filters.tier || 'all';
+  const subcategory = filters.subcategory || 'all';
+  const query = typeof filters.search === 'string' ? filters.search.trim().toLowerCase() : '';
+
+  return items.filter((item) => {
+    if (types !== null) {
+      if (!types.includes(item.type)) return false;
+    } else if (type !== 'all') {
+      if (type === 'anime') {
+        if (item.type !== 'anime_series' && item.type !== 'anime_movie') return false;
+      } else if (item.type !== type) {
+        return false;
+      }
+    }
+
+    if (tiers !== null) {
+      if (!tiers.includes(item.tier)) return false;
+    } else if (tier !== 'all' && item.tier !== tier) {
+      return false;
+    }
+
+    if (subcategory !== 'all' && item.subcategory !== subcategory) return false;
+    if (query) {
+      const haystack = `${item.title} ${item.year} ${item.language} ${item.synopsis} ${item.subcategory}`.toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+    return true;
+  });
+}
+
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function sendJson(res, status, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function isSecureRequest(req) {
+  return Boolean(req.socket?.encrypted || req.headers['x-forwarded-proto'] === 'https');
+}
+
+function requireJsonContentType(req) {
+  const contentType = (req.headers['content-type'] || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    const err = new Error('Content-Type must be application/json.');
+    err.statusCode = 415;
+    throw err;
+  }
+}
+
+async function readJsonBody(req) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      const err = new Error('Request body too large');
+      err.statusCode = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const err = new Error('Invalid JSON payload');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!isPlainObject(parsed)) {
+    const err = new Error('JSON body must be an object');
+    err.statusCode = 400;
+    throw err;
+  }
+  return parsed;
+}
+
+function pickRandomEligibleTitle(items, filters, excludedIds) {
+  const eligible = filterCatalog(items, filters || {}).filter(
+    (item) => !excludedIds.has(item.id),
+  );
+  if (eligible.length === 0) {
+    return null;
+  }
+  return eligible[crypto.randomInt(0, eligible.length)];
+}
+
+/**
+ * Create the local HTTP server for Spin The Wheel.
+ * @param {{
+ *   catalogPath: string,
+ *   statePath: string,
+ *   sessionsDir?: string,
+ *   authSecret?: string,
+ *   publicDir: string,
+ *   tmdbApiKey?: string,
+ *   defaultWatchRegion?: string,
+ *   loginRateLimit?: { maxAttempts?: number, windowMs?: number },
+ *   watchProviderService?: { resolveWhereToWatch: (item: object, region?: string) => Promise<object> },
+ * }} options
+ */
+export function createAppServer({
+  catalogPath,
+  statePath,
+  sessionsDir,
+  authSecret,
+  publicDir,
+  tmdbApiKey,
+  defaultWatchRegion,
+  loginRateLimit,
+  watchProviderService,
+}) {
+  const catalog = parseRecommendations(catalogPath);
+  const itemById = new Map(catalog.items.map((i) => [i.id, i]));
+  const resolvedPublicDir = path.resolve(publicDir);
+  const resolvedSessionsDir =
+    sessionsDir || path.join(path.dirname(path.resolve(statePath)), 'sessions');
+  const sessionManager = createSessionManager({
+    sessionsDir: resolvedSessionsDir,
+    authSecret,
+    loginRateLimit,
+  });
+  const providerService =
+    watchProviderService || createWatchProviderService({ apiKey: tmdbApiKey || '' });
+  const fallbackRegion = normalizeRegion(defaultWatchRegion, 'US');
+
+  function getFreshState(nowMs = Date.now()) {
+    const current = loadState(statePath);
+    const { state, changed } = reconcileExpired(current, nowMs);
+    if (changed) saveState(statePath, state);
+    return state;
+  }
+
+  async function requireAuthSession(req, res, now) {
+    const session = await sessionManager.authenticateRequest(req, now);
+    if (!session) {
+      sendJson(res, 401, { error: 'Authentication required.' });
+      return null;
+    }
+    return session;
+  }
+
+  async function handleSessionItemMutation(req, res, buildMutator) {
+    requireJsonContentType(req);
+    const now = Date.now();
+    const session = await requireAuthSession(req, res, now);
+    if (!session) return;
+
+    const body = await readJsonBody(req);
+    if (typeof body.id !== 'string' || !itemById.has(body.id)) {
+      return sendJson(res, 400, { error: 'Invalid title id.' });
+    }
+
+    const updatedSession = await sessionManager.mutateSessionState(
+      session.id,
+      buildMutator(body, now),
+      now,
+    );
+    return sendJson(res, 200, { session: updatedSession, serverNow: now });
+  }
+
+  return http.createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      let pathname;
+      try {
+        pathname = decodeURIComponent(reqUrl.pathname);
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid URL encoding.' });
+      }
+      if (pathname.includes('\0')) {
+        res.writeHead(404);
+        return res.end('Not Found');
+      }
+
+      if (req.method === 'GET' && (pathname === '/healthz' || pathname === '/api/health')) {
+        return sendJson(res, 200, {
+          ok: true,
+          catalogCount: catalog.items.length,
+          serverNow: Date.now(),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/catalog') {
+        return sendJson(res, 200, catalog);
+      }
+
+      if (req.method === 'GET' && pathname === '/api/state') {
+        const now = Date.now();
+        const state = getFreshState(now);
+        return sendJson(res, 200, { ...state, serverNow: now });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/spin') {
+        const body = await readJsonBody(req);
+        if (body.filters !== undefined && !isPlainObject(body.filters)) {
+          return sendJson(res, 400, { error: 'Invalid filters object.' });
+        }
+        if (body.stateless !== undefined && typeof body.stateless !== 'boolean') {
+          return sendJson(res, 400, { error: 'Invalid stateless flag.' });
+        }
+        if (
+          body.excludeIds !== undefined
+          && (!Array.isArray(body.excludeIds) || body.excludeIds.some((id) => typeof id !== 'string'))
+        ) {
+          return sendJson(res, 400, { error: 'Invalid excludeIds array.' });
+        }
+
+        const now = Date.now();
+        const isStateless = body.stateless === true;
+        const callerExcluded = Array.isArray(body.excludeIds) ? body.excludeIds : [];
+        const currentState = isStateless ? null : getFreshState(now);
+        const excluded = new Set([
+          ...(currentState
+            ? [
+                ...currentState.activeQueue.map((e) => e.id),
+                ...currentState.archived.map((e) => e.id),
+              ]
+            : []),
+          ...callerExcluded,
+        ]);
+
+        const selected = pickRandomEligibleTitle(catalog.items, body.filters, excluded);
+        if (!selected) {
+          return sendJson(res, 400, { error: 'No eligible titles match the current filters.' });
+        }
+
+        if (isStateless) {
+          return sendJson(res, 200, {
+            selected,
+            stateless: true,
+            serverNow: now,
+          });
+        }
+
+        const nextState = addSelection(currentState, selected.id, now);
+        saveState(statePath, nextState);
+        return sendJson(res, 200, {
+          selected,
+          state: { ...nextState, serverNow: now },
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/restore') {
+        const body = await readJsonBody(req);
+        if (typeof body.id !== 'string' || !itemById.has(body.id)) {
+          return sendJson(res, 400, { error: 'Invalid title id.' });
+        }
+        const now = Date.now();
+        const nextState = restoreItem(getFreshState(now), body.id);
+        saveState(statePath, nextState);
+        return sendJson(res, 200, { ...nextState, serverNow: now });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/archive-now') {
+        const body = await readJsonBody(req);
+        if (typeof body.id !== 'string' || !itemById.has(body.id)) {
+          return sendJson(res, 400, { error: 'Invalid title id.' });
+        }
+        const now = Date.now();
+        const nextState = archiveNow(getFreshState(now), body.id, now);
+        saveState(statePath, nextState);
+        return sendJson(res, 200, { ...nextState, serverNow: now });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/sessions/me') {
+        const now = Date.now();
+        const session = await sessionManager.authenticateRequest(req, now);
+        return sendJson(res, 200, {
+          authenticated: Boolean(session),
+          session: session || null,
+          serverNow: now,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sessions/register') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const now = Date.now();
+        const { session, cookieHeader } = await sessionManager.registerSession(
+          body.sessionId,
+          body.password,
+          now,
+          isSecureRequest(req),
+        );
+        return sendJson(
+          res,
+          201,
+          { authenticated: true, session, serverNow: now },
+          { 'Set-Cookie': cookieHeader },
+        );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sessions/login') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const now = Date.now();
+        const clientKey = req.socket?.remoteAddress || '127.0.0.1';
+        const { session, cookieHeader } = await sessionManager.loginSession(
+          body.sessionId,
+          body.password,
+          clientKey,
+          now,
+          isSecureRequest(req),
+        );
+        return sendJson(
+          res,
+          200,
+          { authenticated: true, session, serverNow: now },
+          { 'Set-Cookie': cookieHeader },
+        );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sessions/logout') {
+        requireJsonContentType(req);
+        await readJsonBody(req);
+        const now = Date.now();
+        return sendJson(
+          res,
+          200,
+          { authenticated: false, session: null, serverNow: now },
+          { 'Set-Cookie': sessionManager.buildLogoutCookieHeader(isSecureRequest(req)) },
+        );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sessions/spin') {
+        requireJsonContentType(req);
+        const now = Date.now();
+        const session = await requireAuthSession(req, res, now);
+        if (!session) return;
+
+        const body = await readJsonBody(req);
+        if (body.filters !== undefined && !isPlainObject(body.filters)) {
+          return sendJson(res, 400, { error: 'Invalid filters object.' });
+        }
+
+        let selected = null;
+        const updatedSession = await sessionManager.mutateSessionState(
+          session.id,
+          (currentState) => {
+            const excluded = new Set([
+              ...currentState.activeQueue.map((e) => e.id),
+              ...currentState.archived.map((e) => e.id),
+            ]);
+            const picked = pickRandomEligibleTitle(catalog.items, body.filters, excluded);
+            if (!picked) {
+              const err = new Error('No eligible titles match the current filters.');
+              err.statusCode = 400;
+              throw err;
+            }
+            selected = picked;
+            return addSelection(currentState, picked.id, now);
+          },
+          now,
+        );
+        return sendJson(res, 200, { selected, session: updatedSession, serverNow: now });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sessions/select') {
+        return await handleSessionItemMutation(req, res, (body, now) => (st) => addSelection(st, body.id, now));
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sessions/archive-now') {
+        return await handleSessionItemMutation(req, res, (body, now) => {
+          const hasRatingPayload = body.rating !== undefined || body.note !== undefined;
+          const ratingPayload = hasRatingPayload ? { rating: body.rating, note: body.note } : null;
+          return (st) => archiveNow(st, body.id, now, ratingPayload);
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sessions/restore') {
+        return await handleSessionItemMutation(req, res, (body) => (st) => restoreItem(st, body.id));
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sessions/rate') {
+        return await handleSessionItemMutation(
+          req,
+          res,
+          (body, now) => (st) => rateArchivedItem(st, body.id, { rating: body.rating, note: body.note }, now),
+        );
+      }
+
+      if (req.method === 'GET' && pathname === '/api/where-to-watch') {
+        const id = reqUrl.searchParams.get('id');
+        if (!id || !itemById.has(id)) {
+          return sendJson(res, 400, { error: 'Invalid title id.' });
+        }
+
+        const rawRegion = reqUrl.searchParams.get('region');
+        const trimmedRegion = rawRegion === null ? '' : rawRegion.trim();
+        if (trimmedRegion && validateRegion(trimmedRegion) === null) {
+          return sendJson(res, 400, { error: 'Invalid watch region.' });
+        }
+        const targetRegion = trimmedRegion ? validateRegion(trimmedRegion) : fallbackRegion;
+
+        const result = await providerService.resolveWhereToWatch(itemById.get(id), targetRegion);
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'GET' && !pathname.startsWith('/api/')) {
+        const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+        const filePath = path.resolve(resolvedPublicDir, relative);
+        if (
+          filePath !== resolvedPublicDir &&
+          !filePath.startsWith(resolvedPublicDir + path.sep)
+        ) {
+          res.writeHead(404);
+          return res.end('Not Found');
+        }
+
+        if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          const ext = path.extname(filePath).toLowerCase();
+          res.writeHead(200, {
+            'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          const stream = fs.createReadStream(filePath);
+          stream.on('error', () => {
+            if (!res.headersSent) res.writeHead(500);
+            res.end();
+          });
+          return stream.pipe(res);
+        }
+      }
+
+      res.writeHead(404);
+      return res.end('Not Found');
+    } catch (err) {
+      const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 ? err.statusCode : 500;
+      const message = status >= 500 ? 'Internal Server Error' : err.message || 'Request failed.';
+      return sendJson(res, status, { error: message });
+    }
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  const port = Number(process.env.PORT) || 3000;
+  const host = process.env.HOST || '0.0.0.0';
+  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : process.cwd();
+  const statePath = process.env.STATE_PATH
+    ? path.resolve(process.env.STATE_PATH)
+    : path.join(dataDir, 'state.json');
+  const sessionsDir = process.env.SESSIONS_DIR
+    ? path.resolve(process.env.SESSIONS_DIR)
+    : path.join(dataDir, 'sessions');
+
+  const server = createAppServer({
+    catalogPath: path.resolve('underrated_recommendations.txt'),
+    statePath,
+    sessionsDir,
+    authSecret: process.env.SESSION_SECRET || undefined,
+    publicDir: path.resolve('public'),
+    tmdbApiKey: process.env.TMDB_API_KEY || '',
+    defaultWatchRegion: process.env.WATCH_REGION || 'US',
+  });
+
+  server.listen(port, host, () => {
+    console.log(`Spin The Wheel server running at http://${host}:${port}`);
+  });
+
+  const shutdown = () => {
+    server.close(() => {
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}

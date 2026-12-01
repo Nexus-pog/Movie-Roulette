@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+node_modules
+sessions
+state.json
+tests
+docs
+.impeccable
+assets
+*.tmp

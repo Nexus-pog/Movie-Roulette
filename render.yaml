@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: cinema-roulette
+    runtime: node
+    plan: starter
+    buildCommand: ""
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+      - key: WATCH_REGION
+        value: US
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: TMDB_API_KEY
+        sync: false
+    disk:
+      name: cinema-roulette-data
+      mountPath: /var/data
+      sizeGB: 1
