@@ -2572,6 +2572,18 @@
       renderMuteButton();
     });
 
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab' || e.key.startsWith('Arrow')) {
+        document.documentElement.classList.add('keyboard-nav');
+      }
+    }, { passive: true });
+    document.addEventListener('pointerdown', () => {
+      document.documentElement.classList.remove('keyboard-nav');
+    }, { passive: true });
+    document.addEventListener('touchstart', () => {
+      document.documentElement.classList.remove('keyboard-nav');
+    }, { passive: true });
+
     setupTabs();
   }
 

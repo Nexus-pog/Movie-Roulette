@@ -11,7 +11,7 @@
     return 1 - Math.pow(1 - t, 3);
   }
 
-  function truncateLabel(text, maxLen = 26) {
+  function truncateLabel(text, maxLen = 24) {
     if (text.length <= maxLen) return text;
     return `${text.slice(0, maxLen - 1).trimEnd()}…`;
   }
@@ -20,19 +20,23 @@
     const isDark = document.documentElement?.dataset?.theme === 'dark';
     if (isDark) {
       return {
-        slices: ['#1c1c1e', '#262629'],
-        bezelFill: '#2c2c2e',
-        bezelStroke: 'rgba(255, 255, 255, 0.14)',
+        slices: ['#1c1c1f', '#252529'],
+        bezelOuter: '#2f2f34',
+        bezelInner: '#18181b',
+        bezelStroke: 'rgba(255, 255, 255, 0.16)',
         innerRimStroke: 'rgba(255, 255, 255, 0.1)',
-        dividerSparse: 'rgba(255, 255, 255, 0.09)',
-        dividerDense: 'rgba(255, 255, 255, 0.06)',
-        tickStroke: 'rgba(255, 255, 255, 0.32)',
+        innerRimShadow: 'rgba(0, 0, 0, 0.45)',
+        dividerSparse: 'rgba(255, 255, 255, 0.1)',
+        dividerDense: 'rgba(255, 255, 255, 0.065)',
+        tickStroke: 'rgba(255, 255, 255, 0.36)',
         labelText: '#f5f5f7',
         mutedText: '#98989d',
-        hubOuterFill: '#2c2c2e',
-        hubOuterStroke: 'rgba(255, 255, 255, 0.18)',
-        hubCapFill: '#121214',
-        hubInnerRing: 'rgba(255, 255, 255, 0.2)',
+        hubOuterTop: '#3a3a40',
+        hubOuterBottom: '#232327',
+        hubOuterStroke: 'rgba(255, 255, 255, 0.2)',
+        hubCapTop: '#242428',
+        hubCapBottom: '#0e0e10',
+        hubInnerRing: 'rgba(255, 255, 255, 0.22)',
         hubPin: '#f5f5f7',
         accent: '#ff375f',
         accentRgbaBase: '255, 55, 95',
@@ -40,18 +44,22 @@
     }
     return {
       slices: ['#ffffff', '#f2f2f7'],
-      bezelFill: '#ffffff',
-      bezelStroke: 'rgba(0, 0, 0, 0.1)',
+      bezelOuter: '#ffffff',
+      bezelInner: '#eaeaef',
+      bezelStroke: 'rgba(0, 0, 0, 0.11)',
       innerRimStroke: 'rgba(0, 0, 0, 0.08)',
-      dividerSparse: 'rgba(0, 0, 0, 0.08)',
+      innerRimShadow: 'rgba(0, 0, 0, 0.06)',
+      dividerSparse: 'rgba(0, 0, 0, 0.085)',
       dividerDense: 'rgba(0, 0, 0, 0.055)',
-      tickStroke: 'rgba(0, 0, 0, 0.25)',
+      tickStroke: 'rgba(0, 0, 0, 0.28)',
       labelText: '#1d1d1f',
       mutedText: '#6e6e73',
-      hubOuterFill: '#f5f5f7',
+      hubOuterTop: '#ffffff',
+      hubOuterBottom: '#e5e5ea',
       hubOuterStroke: 'rgba(0, 0, 0, 0.14)',
-      hubCapFill: '#1d1d1f',
-      hubInnerRing: 'rgba(255, 255, 255, 0.22)',
+      hubCapTop: '#2c2c2e',
+      hubCapBottom: '#121214',
+      hubInnerRing: 'rgba(255, 255, 255, 0.24)',
       hubPin: '#ffffff',
       accent: '#fa2d48',
       accentRgbaBase: '250, 45, 72',
@@ -63,7 +71,7 @@
    * Always executes full physics and clapper motion regardless of reduced-motion settings.
    */
   function createWheel(canvas, options = {}) {
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: true });
     const onTick = typeof options.onTick === 'function' ? options.onTick : () => {};
     const onHover = typeof options.onHover === 'function' ? options.onHover : () => {};
     const onClapper = typeof options.onClapper === 'function' ? options.onClapper : () => {};
@@ -71,7 +79,7 @@
       typeof options.onSpinStateChange === 'function' ? options.onSpinStateChange : () => {};
 
     const bufferCanvas = document.createElement('canvas');
-    const bufferCtx = bufferCanvas.getContext('2d');
+    const bufferCtx = bufferCanvas.getContext('2d', { alpha: true });
 
     let slices = [];
     let rotation = 0;
@@ -79,12 +87,21 @@
     let highlightedIndex = -1;
     let settleBoost = 0;
     let cssSize = 440;
-    let dpr = 1;
+    let dpr = 2.5;
     let clapperAngle = 0;
     let clapperVelocity = 0;
     let clapperFrame = null;
     let winnerLockFrame = null;
     let nudgeFrame = null;
+
+    function getMetrics(size) {
+      const cx = size / 2;
+      const cy = size / 2;
+      const bezelPad = Math.max(8, Math.round(size * 0.025));
+      const outerRadius = size / 2 - bezelPad - 4;
+      const hubRadius = Math.max(28, Math.round(size * 0.102));
+      return { cx, cy, bezelPad, outerRadius, hubRadius };
+    }
 
     function currentSliceIndex() {
       if (slices.length === 0) return -1;
@@ -96,46 +113,54 @@
     function drawCenterLensHub(targetCtx, cx, cy, hubR, currentRotation = 0, palette = getWheelPalette()) {
       targetCtx.save();
 
-      // Precision outer collar ring separating the dial cap from slices
+      // Machined aluminum/ceramic outer collar with subtle vertical sheen
+      const collarGrad = targetCtx.createLinearGradient(cx, cy - hubR, cx, cy + hubR);
+      collarGrad.addColorStop(0, palette.hubOuterTop);
+      collarGrad.addColorStop(1, palette.hubOuterBottom);
+
       targetCtx.beginPath();
       targetCtx.arc(cx, cy, hubR, 0, TAU);
-      targetCtx.fillStyle = palette.hubOuterFill;
+      targetCtx.fillStyle = collarGrad;
       targetCtx.fill();
-      targetCtx.lineWidth = 1.5;
+      targetCtx.lineWidth = 1.25;
       targetCtx.strokeStyle = palette.hubOuterStroke;
       targetCtx.stroke();
 
-      // Precision center dial cap
-      const capR = Math.max(18, hubR - 7);
+      // Precision anodized center dial cap
+      const capR = Math.max(16, hubR - Math.max(5, Math.round(hubR * 0.18)));
+      const capGrad = targetCtx.createLinearGradient(cx, cy - capR, cx, cy + capR);
+      capGrad.addColorStop(0, palette.hubCapTop);
+      capGrad.addColorStop(1, palette.hubCapBottom);
+
       targetCtx.beginPath();
       targetCtx.arc(cx, cy, capR, 0, TAU);
-      targetCtx.fillStyle = palette.hubCapFill;
+      targetCtx.fillStyle = capGrad;
       targetCtx.fill();
 
-      // Subtle inner hairline ring
+      // Subtle inner specular hairline ring
       targetCtx.beginPath();
-      targetCtx.arc(cx, cy, Math.max(12, capR - 5), 0, TAU);
+      targetCtx.arc(cx, cy, Math.max(11, capR - 4), 0, TAU);
       targetCtx.lineWidth = 1;
       targetCtx.strokeStyle = palette.hubInnerRing;
       targetCtx.stroke();
 
-      // Rotation-linked crimson index dot so angular velocity reads cleanly
+      // Rotation-linked crimson index dot so spin velocity reads clearly
       const dotR = capR - 2.5;
       const dotAngle = POINTER_ANGLE + currentRotation;
       targetCtx.beginPath();
       targetCtx.arc(
         cx + Math.cos(dotAngle) * dotR,
         cy + Math.sin(dotAngle) * dotR,
-        2,
+        Math.max(1.8, hubR * 0.052),
         0,
         TAU,
       );
       targetCtx.fillStyle = palette.accent;
       targetCtx.fill();
 
-      // Center pivot pin
+      // Polished center pivot pin
       targetCtx.beginPath();
-      targetCtx.arc(cx, cy, 3.2, 0, TAU);
+      targetCtx.arc(cx, cy, Math.max(2.6, hubR * 0.075), 0, TAU);
       targetCtx.fillStyle = palette.hubPin;
       targetCtx.fill();
 
@@ -145,35 +170,41 @@
     function renderWheelBuffer() {
       const palette = getWheelPalette();
       const size = cssSize;
-      const cx = size / 2;
-      const cy = size / 2;
-      const outerRadius = size / 2 - 14;
-      const hubRadius = Math.max(36, Math.round(size * 0.105));
+      const { cx, cy, outerRadius, hubRadius } = getMetrics(size);
+      const scale = size / 440;
 
-      bufferCanvas.width = size * dpr;
-      bufferCanvas.height = size * dpr;
+      bufferCanvas.width = Math.round(size * dpr);
+      bufferCanvas.height = Math.round(size * dpr);
       bufferCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
       bufferCtx.clearRect(0, 0, size, size);
+      bufferCtx.imageSmoothingEnabled = true;
+      bufferCtx.imageSmoothingQuality = 'high';
 
       if (slices.length === 0) return;
 
       const n = slices.length;
       const sliceAngle = TAU / n;
+      const bezelRadius = outerRadius + Math.max(6, Math.round(8 * scale));
 
-      // Outer precision bezel
+      // Precision machined outer bezel with subtle depth gradient
       bufferCtx.save();
+      const bezelGrad = bufferCtx.createLinearGradient(cx, cy - bezelRadius, cx, cy + bezelRadius);
+      bezelGrad.addColorStop(0, palette.bezelOuter);
+      bezelGrad.addColorStop(1, palette.bezelInner);
+
       bufferCtx.beginPath();
-      bufferCtx.arc(cx, cy, outerRadius + 8, 0, TAU);
-      bufferCtx.fillStyle = palette.bezelFill;
+      bufferCtx.arc(cx, cy, bezelRadius, 0, TAU);
+      bufferCtx.fillStyle = bezelGrad;
       bufferCtx.fill();
-      bufferCtx.lineWidth = 1.5;
+      bufferCtx.lineWidth = 1.25;
       bufferCtx.strokeStyle = palette.bezelStroke;
       bufferCtx.stroke();
 
+      // Subtle recessed inner rim shadow
       bufferCtx.beginPath();
-      bufferCtx.arc(cx, cy, outerRadius, 0, TAU);
-      bufferCtx.lineWidth = 1;
-      bufferCtx.strokeStyle = palette.innerRimStroke;
+      bufferCtx.arc(cx, cy, outerRadius + 1, 0, TAU);
+      bufferCtx.lineWidth = 2;
+      bufferCtx.strokeStyle = palette.innerRimShadow;
       bufferCtx.stroke();
       bufferCtx.restore();
 
@@ -191,7 +222,7 @@
         bufferCtx.fill();
 
         if (n <= 240 || i % 2 === 0) {
-          bufferCtx.lineWidth = n > 100 ? 0.6 : 1;
+          bufferCtx.lineWidth = n > 100 ? 0.6 : 0.95;
           bufferCtx.strokeStyle = n > 100 ? palette.dividerDense : palette.dividerSparse;
           bufferCtx.stroke();
         }
@@ -205,44 +236,56 @@
           bufferCtx.textBaseline = 'middle';
           bufferCtx.textAlign = 'center';
 
-          const fontSize = n <= 14 ? 13.5 : n <= 24 ? 11 : n <= 36 ? 9 : 7.5;
+          const baseFont = n <= 14 ? 13 : n <= 24 ? 10.75 : n <= 36 ? 8.75 : 7.25;
+          const fontSize = Math.max(6.8, Number((baseFont * Math.max(0.84, scale)).toFixed(2)));
           bufferCtx.font = `600 ${fontSize}px ${WHEEL_FONT_STACK}`;
           bufferCtx.fillStyle = palette.labelText;
 
-          const innerPad = hubRadius + 16;
-          const outerPad = outerRadius - 16;
+          const innerPad = hubRadius + Math.round(13 * scale);
+          const outerPad = outerRadius - Math.round(13 * scale);
           const centerR = (innerPad + outerPad) / 2;
-          const maxLabelWidth = Math.max(40, outerPad - innerPad);
+          const maxLabelWidth = Math.max(36, outerPad - innerPad);
           const rawTitle = slices[i].title;
           const rx = flip ? -centerR : centerR;
+          const maxChars = Math.max(12, Math.round((n <= 16 ? 21 : 17) * Math.max(0.84, scale)));
 
-          if (n <= 16 && rawTitle.length > 20) {
+          if (n <= 16 && rawTitle.length > maxChars) {
             const words = rawTitle.split(' ');
             const midWord = Math.ceil(words.length / 2);
-            const line1 = words.slice(0, midWord).join(' ');
-            const line2 = truncateLabel(words.slice(midWord).join(' '), 16);
-            bufferCtx.fillText(line1, rx, -8, maxLabelWidth);
-            bufferCtx.fillText(line2, rx, 8, maxLabelWidth);
+            const line1 = truncateLabel(words.slice(0, midWord).join(' '), maxChars);
+            const line2 = truncateLabel(words.slice(midWord).join(' '), Math.max(10, maxChars - 3));
+            const lineOffset = Math.round(7.5 * Math.max(0.85, scale));
+            bufferCtx.fillText(line1, rx, -lineOffset, maxLabelWidth);
+            bufferCtx.fillText(line2, rx, lineOffset, maxLabelWidth);
           } else {
-            const label = truncateLabel(rawTitle, n <= 16 ? 22 : 18);
+            const label = truncateLabel(rawTitle, maxChars);
             bufferCtx.fillText(label, rx, 0, maxLabelWidth);
           }
         }
         bufferCtx.restore();
       }
 
-      // Outer bezel tick marks
+      // Crisp inner track ring
+      bufferCtx.save();
+      bufferCtx.beginPath();
+      bufferCtx.arc(cx, cy, outerRadius, 0, TAU);
+      bufferCtx.lineWidth = 1;
+      bufferCtx.strokeStyle = palette.innerRimStroke;
+      bufferCtx.stroke();
+
+      // Precision outer bezel tick marks
       const tickCount = n <= 48 ? n : 48;
       const tickStep = TAU / tickCount;
       for (let i = 0; i < tickCount; i += 1) {
         const a = i * tickStep;
         bufferCtx.beginPath();
         bufferCtx.moveTo(cx + Math.cos(a) * (outerRadius + 1.5), cy + Math.sin(a) * (outerRadius + 1.5));
-        bufferCtx.lineTo(cx + Math.cos(a) * (outerRadius + 5.5), cy + Math.sin(a) * (outerRadius + 5.5));
-        bufferCtx.lineWidth = 1.1;
+        bufferCtx.lineTo(cx + Math.cos(a) * (outerRadius + Math.max(4, 5 * scale)), cy + Math.sin(a) * (outerRadius + Math.max(4, 5 * scale)));
+        bufferCtx.lineWidth = 1.05;
         bufferCtx.strokeStyle = palette.tickStroke;
         bufferCtx.stroke();
       }
+      bufferCtx.restore();
     }
 
     function drawEmptyWheel(cx, cy, radius, palette) {
@@ -251,27 +294,26 @@
       ctx.arc(cx, cy, radius, 0, TAU);
       ctx.fillStyle = palette.slices[0];
       ctx.fill();
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.25;
       ctx.strokeStyle = palette.bezelStroke;
       ctx.stroke();
 
       ctx.fillStyle = palette.mutedText;
-      ctx.font = `600 15px ${WHEEL_FONT_STACK}`;
+      ctx.font = `600 14px ${WHEEL_FONT_STACK}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('No matching titles', cx, cy - 64);
+      ctx.fillText('No matching titles', cx, cy - Math.round(radius * 0.36));
       ctx.restore();
     }
 
     function draw() {
       const palette = getWheelPalette();
       const size = cssSize;
-      const cx = size / 2;
-      const cy = size / 2;
-      const outerRadius = size / 2 - 14;
-      const hubRadius = Math.max(36, Math.round(size * 0.105));
+      const { cx, cy, outerRadius, hubRadius } = getMetrics(size);
 
       ctx.clearRect(0, 0, size, size);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
 
       if (slices.length === 0) {
         drawEmptyWheel(cx, cy, outerRadius, palette);
@@ -352,9 +394,10 @@
       const parentWidth = canvas.parentElement?.clientWidth || canvas.getBoundingClientRect().width || 440;
       const parentHeight = canvas.parentElement?.clientHeight || canvas.getBoundingClientRect().height || 440;
       cssSize = Math.max(220, Math.round(Math.min(parentWidth, parentHeight)));
-      dpr = Math.min(global.devicePixelRatio || 1, 2);
-      canvas.width = cssSize * dpr;
-      canvas.height = cssSize * dpr;
+      // Supersample at least 2.5x (up to 3x on high-DPI mobile screens) for razor-sharp text & arcs
+      dpr = Math.min(Math.max(global.devicePixelRatio || 1, 2.5), 3);
+      canvas.width = Math.round(cssSize * dpr);
+      canvas.height = Math.round(cssSize * dpr);
       canvas.style.width = `${cssSize}px`;
       canvas.style.height = `${cssSize}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -509,13 +552,12 @@
     function sliceAtPointerEvent(e) {
       if (slices.length === 0 || spinning) return -1;
       const rect = canvas.getBoundingClientRect();
+      const { outerRadius, hubRadius } = getMetrics(rect.width);
       const cx = rect.width / 2;
       const cy = rect.height / 2;
       const dx = e.clientX - rect.left - cx;
       const dy = e.clientY - rect.top - cy;
       const dist = Math.hypot(dx, dy);
-      const outerRadius = rect.width / 2 - 14;
-      const hubRadius = Math.max(36, Math.round(rect.width * 0.105));
       if (dist < hubRadius || dist > outerRadius) return -1;
 
       const angle = Math.atan2(dy, dx);

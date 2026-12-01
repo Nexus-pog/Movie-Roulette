@@ -72,16 +72,16 @@
       const appendixBlocks = gsap.utils.toArray('.appendix-block');
       if (appendixBlocks.length > 0) {
         gsap.from(appendixBlocks, {
-          y: 18,
-          opacity: 0.2,
-          duration: 0.48,
-          stagger: 0.07,
+          y: 14,
+          scale: 0.988,
+          duration: 0.44,
+          stagger: 0.06,
           ease: 'power3.out',
           immediateRender: false,
-          clearProps: 'transform,opacity',
+          clearProps: 'transform',
           scrollTrigger: {
             trigger: '#appendix-controls',
-            start: 'top 92%',
+            start: 'top 94%',
             once: true,
           },
         });
@@ -90,17 +90,16 @@
       const indexRows = gsap.utils.toArray('.index-row');
       if (indexRows.length > 0) {
         gsap.from(indexRows, {
-          y: 16,
-          opacity: 0.25,
-          scale: 0.97,
-          duration: 0.42,
-          stagger: 0.045,
+          y: 12,
+          scale: 0.985,
+          duration: 0.38,
+          stagger: 0.04,
           ease: 'power3.out',
           immediateRender: false,
-          clearProps: 'transform,opacity',
+          clearProps: 'transform',
           scrollTrigger: {
             trigger: '#catalog-index',
-            start: 'top 92%',
+            start: 'top 94%',
             once: true,
           },
         });
@@ -109,15 +108,14 @@
       const colophon = document.querySelector('.broadsheet-colophon');
       if (colophon) {
         gsap.from(colophon, {
-          y: 10,
-          opacity: 0.25,
-          duration: 0.36,
+          y: 8,
+          duration: 0.32,
           ease: 'power2.out',
           immediateRender: false,
-          clearProps: 'transform,opacity',
+          clearProps: 'transform',
           scrollTrigger: {
             trigger: colophon,
-            start: 'top 97%',
+            start: 'top 98%',
             once: true,
           },
         });
