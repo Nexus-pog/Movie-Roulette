@@ -377,7 +377,12 @@ describe('HTTP API', () => {
     const badPassBody = await badPassRes.json();
     assert.deepEqual(missingUserBody, badPassBody);
 
-    // 3rd failure hits threshold; 4th attempt returns 429
+    // 2nd & 3rd failures against session-alpha hit threshold (maxAttempts=3); 4th returns 429
+    await fetch(`${base}/api/sessions/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'session-alpha', password: 'wrong-password-123' }),
+    });
     await fetch(`${base}/api/sessions/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -650,5 +655,50 @@ describe('HTTP API', () => {
       if (prevVercel === undefined) delete process.env.VERCEL;
       else process.env.VERCEL = prevVercel;
     }
+  });
+
+  it('enforces security headers, legacy POST CSRF guards, and server-side logout token revocation', async () => {
+    const { base } = await startTestServer();
+
+    const indexRes = await fetch(`${base}/`);
+    assert.equal(indexRes.status, 200);
+    assert.equal(indexRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(indexRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(indexRes.headers.get('content-security-policy'), /default-src 'self'/);
+
+    const legacyCsrfRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'stateless=true',
+    });
+    assert.equal(legacyCsrfRes.status, 415);
+
+    const regRes = await fetch(`${base}/api/sessions/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'revoke-check', password: 'strong-password-1' }),
+    });
+    assert.equal(regRes.status, 201);
+    const cookie = regRes.headers.get('set-cookie').split(';')[0];
+
+    const logoutRes = await fetch(`${base}/api/sessions/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: '{}',
+    });
+    assert.equal(logoutRes.status, 200);
+
+    // Replaying the old cookie after logout must fail because tokenVersion was incremented
+    const replayMeRes = await fetch(`${base}/api/sessions/me`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal((await replayMeRes.json()).authenticated, false);
+
+    const replaySpinRes = await fetch(`${base}/api/sessions/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: '{}',
+    });
+    assert.equal(replaySpinRes.status, 401);
   });
 });

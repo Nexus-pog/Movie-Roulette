@@ -79,19 +79,53 @@ function isPlainObject(val) {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
 
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+};
+
+const STATIC_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
+    ...SECURITY_HEADERS,
     ...extraHeaders,
   });
   res.end(body);
 }
 
+function shouldTrustProxy() {
+  return Boolean(
+    process.env.TRUST_PROXY === 'true' ||
+      process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.RENDER,
+  );
+}
+
 function isSecureRequest(req) {
-  return Boolean(req.socket?.encrypted || req.headers['x-forwarded-proto'] === 'https');
+  if (req.socket?.encrypted) return true;
+  if (!shouldTrustProxy()) return false;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function getClientIp(req) {
+  if (shouldTrustProxy()) {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim().length > 0) {
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length > 0) {
+        return parts[parts.length - 1];
+      }
+    }
+  }
+  return req.socket?.remoteAddress || '127.0.0.1';
 }
 
 function requireJsonContentType(req) {
@@ -207,6 +241,16 @@ export function createAppHandler({
     watchProviderService || createWatchProviderService({ apiKey: tmdbApiKey || '' });
   const fallbackRegion = normalizeRegion(defaultWatchRegion, 'US');
 
+  let legacyStateLock = Promise.resolve();
+  function serializeLegacyState(fn) {
+    const run = legacyStateLock.then(fn, fn);
+    legacyStateLock = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
   function getFreshState(nowMs = Date.now()) {
     const current = loadState(statePath);
     const { state, changed } = reconcileExpired(current, nowMs);
@@ -275,6 +319,7 @@ export function createAppHandler({
       }
 
       if (req.method === 'POST' && pathname === '/api/spin') {
+        requireJsonContentType(req);
         const body = await readJsonBody(req);
         if (body.filters !== undefined && !isPlainObject(body.filters)) {
           return sendJson(res, 400, { error: 'Invalid filters object.' });
@@ -292,23 +337,11 @@ export function createAppHandler({
         const now = Date.now();
         const isStateless = body.stateless === true;
         const callerExcluded = Array.isArray(body.excludeIds) ? body.excludeIds : [];
-        const currentState = isStateless ? null : getFreshState(now);
-        const excluded = new Set([
-          ...(currentState
-            ? [
-                ...currentState.activeQueue.map((e) => e.id),
-                ...currentState.archived.map((e) => e.id),
-              ]
-            : []),
-          ...callerExcluded,
-        ]);
-
-        const selected = pickRandomEligibleTitle(catalog.items, body.filters, excluded);
-        if (!selected) {
-          return sendJson(res, 400, { error: 'No eligible titles match the current filters.' });
-        }
-
         if (isStateless) {
+          const selected = pickRandomEligibleTitle(catalog.items, body.filters, new Set(callerExcluded));
+          if (!selected) {
+            return sendJson(res, 400, { error: 'No eligible titles match the current filters.' });
+          }
           return sendJson(res, 200, {
             selected,
             stateless: true,
@@ -316,33 +349,53 @@ export function createAppHandler({
           });
         }
 
-        const nextState = addSelection(currentState, selected.id, now);
-        saveState(statePath, nextState);
-        return sendJson(res, 200, {
-          selected,
-          state: { ...nextState, serverNow: now },
+        const result = await serializeLegacyState(() => {
+          const currentState = getFreshState(now);
+          const excluded = new Set([
+            ...currentState.activeQueue.map((e) => e.id),
+            ...currentState.archived.map((e) => e.id),
+            ...callerExcluded,
+          ]);
+          const selected = pickRandomEligibleTitle(catalog.items, body.filters, excluded);
+          if (!selected) return null;
+          const nextState = addSelection(currentState, selected.id, now);
+          saveState(statePath, nextState);
+          return { selected, state: { ...nextState, serverNow: now } };
         });
+
+        if (!result) {
+          return sendJson(res, 400, { error: 'No eligible titles match the current filters.' });
+        }
+        return sendJson(res, 200, result);
       }
 
       if (req.method === 'POST' && pathname === '/api/restore') {
+        requireJsonContentType(req);
         const body = await readJsonBody(req);
         if (typeof body.id !== 'string' || !itemById.has(body.id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
         const now = Date.now();
-        const nextState = restoreItem(getFreshState(now), body.id);
-        saveState(statePath, nextState);
+        const nextState = await serializeLegacyState(() => {
+          const updated = restoreItem(getFreshState(now), body.id);
+          saveState(statePath, updated);
+          return updated;
+        });
         return sendJson(res, 200, { ...nextState, serverNow: now });
       }
 
       if (req.method === 'POST' && pathname === '/api/archive-now') {
+        requireJsonContentType(req);
         const body = await readJsonBody(req);
         if (typeof body.id !== 'string' || !itemById.has(body.id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
         const now = Date.now();
-        const nextState = archiveNow(getFreshState(now), body.id, now);
-        saveState(statePath, nextState);
+        const nextState = await serializeLegacyState(() => {
+          const updated = archiveNow(getFreshState(now), body.id, now);
+          saveState(statePath, updated);
+          return updated;
+        });
         return sendJson(res, 200, { ...nextState, serverNow: now });
       }
 
@@ -365,6 +418,7 @@ export function createAppHandler({
           body.password,
           now,
           isSecureRequest(req),
+          getClientIp(req),
         );
         return sendJson(
           res,
@@ -378,7 +432,7 @@ export function createAppHandler({
         requireJsonContentType(req);
         const body = await readJsonBody(req);
         const now = Date.now();
-        const clientKey = req.socket?.remoteAddress || '127.0.0.1';
+        const clientKey = getClientIp(req);
         const { session, cookieHeader } = await sessionManager.loginSession(
           body.sessionId,
           body.password,
@@ -398,6 +452,10 @@ export function createAppHandler({
         requireJsonContentType(req);
         await readJsonBody(req);
         const now = Date.now();
+        const active = await sessionManager.authenticateRequest(req, now);
+        if (active) {
+          await sessionManager.revokeSessionTokens(active.id);
+        }
         return sendJson(
           res,
           200,
@@ -491,14 +549,33 @@ export function createAppHandler({
           return res.end('Not Found');
         }
 
-        if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-          const ext = path.extname(filePath).toLowerCase();
+        let realPublicDir;
+        let realFilePath;
+        try {
+          realPublicDir = fs.realpathSync(resolvedPublicDir);
+          realFilePath = fs.realpathSync(filePath);
+        } catch {
+          res.writeHead(404);
+          return res.end('Not Found');
+        }
+
+        if (
+          realFilePath !== realPublicDir &&
+          !realFilePath.startsWith(realPublicDir + path.sep)
+        ) {
+          res.writeHead(404);
+          return res.end('Not Found');
+        }
+
+        if (fs.statSync(realFilePath).isFile()) {
+          const ext = path.extname(realFilePath).toLowerCase();
           res.writeHead(200, {
             'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
             'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
+            ...SECURITY_HEADERS,
+            'Content-Security-Policy': STATIC_CSP,
           });
-          const stream = fs.createReadStream(filePath);
+          const stream = fs.createReadStream(realFilePath);
           stream.on('error', () => {
             if (!res.headersSent) res.writeHead(500);
             res.end();

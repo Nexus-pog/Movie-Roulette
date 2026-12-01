@@ -286,7 +286,13 @@ export function createWatchProviderService({
     if (typeof regional.link === 'string' && regional.link.trim()) {
       try {
         const parsed = new URL(regional.link.trim());
-        if (parsed.protocol === 'https:') {
+        const host = parsed.hostname.toLowerCase();
+        const allowedHost =
+          host === 'justwatch.com' ||
+          host.endsWith('.justwatch.com') ||
+          host === 'themoviedb.org' ||
+          host.endsWith('.themoviedb.org');
+        if (parsed.protocol === 'https:' && allowedHost) {
           justWatchUrl = parsed.toString();
         }
       } catch {

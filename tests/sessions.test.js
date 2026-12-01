@@ -322,4 +322,48 @@ describe('private session store, scrypt auth & signed cookies', () => {
     assert.equal(authedAfterExpiry?.archived[0].id, '007');
     assert.equal(authedAfterExpiry?.archived[0].archivedReason, 'expired_24h');
   });
+
+  it('prevents cross-session rate-limit reset bypass, throttles registrations, and revokes tokens', async () => {
+    const sessionsDir = makeTempSessionsDir();
+    const manager = createSessionManager({
+      sessionsDir,
+      loginRateLimit: { maxAttempts: 2, maxRegistrations: 3, windowMs: 60_000 },
+    });
+    const now = 1_700_000_000_000;
+
+    await manager.registerSession('victim-acct', 'victim-secret-11', now, false, '10.0.0.1');
+    const { cookieHeader } = await manager.registerSession('attacker-acct', 'attacker-secret-22', now, false, '10.0.0.1');
+    const attackerCookie = extractCookiePair(cookieHeader);
+
+    // 1st failed attempt against victim
+    await assert.rejects(
+      () => manager.loginSession('victim-acct', 'wrong-1', '10.0.0.1', now + 10),
+      (err) => err.statusCode === 401,
+    );
+
+    // Attacker logs into their own account successfully; MUST NOT reset victim's pair bucket
+    await manager.loginSession('attacker-acct', 'attacker-secret-22', '10.0.0.1', now + 20);
+
+    // 2nd failed attempt against victim -> 3rd attempt hits 429
+    await assert.rejects(
+      () => manager.loginSession('victim-acct', 'wrong-2', '10.0.0.1', now + 30),
+      (err) => err.statusCode === 401,
+    );
+    await assert.rejects(
+      () => manager.loginSession('victim-acct', 'victim-secret-11', '10.0.0.1', now + 40),
+      (err) => err.statusCode === 429,
+    );
+
+    // Revoking tokens invalidates previously issued cookie immediately
+    assert.equal((await manager.authenticateRequest({ headers: { cookie: attackerCookie } }, now + 50))?.id, 'attacker-acct');
+    await manager.revokeSessionTokens('attacker-acct');
+    assert.equal(await manager.authenticateRequest({ headers: { cookie: attackerCookie } }, now + 60), null);
+
+    // Registration rate limit (3rd registration from same IP succeeds, 4th hits 429)
+    await manager.registerSession('third-acct', 'third-secret-33', now + 70, false, '10.0.0.1');
+    await assert.rejects(
+      () => manager.registerSession('fourth-acct', 'fourth-secret-44', now + 80, false, '10.0.0.1'),
+      (err) => err.statusCode === 429,
+    );
+  });
 });

@@ -286,6 +286,30 @@
     }
   }
 
+  function isSafeWatchProviderUrl(url) {
+    if (!isSafeHttpsUrl(url)) return false;
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      return (
+        host === 'justwatch.com' ||
+        host.endsWith('.justwatch.com') ||
+        host === 'themoviedb.org' ||
+        host.endsWith('.themoviedb.org')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function reportActionError(message) {
+    if (els.sessionModal?.open && els.sessionFeedback) {
+      els.sessionFeedback.textContent = message;
+      return;
+    }
+    if (els.noteTitle) els.noteTitle.textContent = 'Action Notice';
+    if (els.noteSynopsis) els.noteSynopsis.textContent = message;
+  }
+
   function buildClientWatchLinks(item, region = getWatchRegion()) {
     const resolvedRegion = normalizeWatchRegion(region);
     const title = String(item?.title ?? '').trim();
@@ -492,7 +516,7 @@
       const attribution = document.createElement('p');
       attribution.className = 'watch-attribution';
       attribution.append(document.createTextNode('Data via TMDB & JustWatch'));
-      if (isSafeHttpsUrl(payload.tmdb.justWatchUrl)) {
+      if (isSafeWatchProviderUrl(payload.tmdb.justWatchUrl)) {
         attribution.append(document.createTextNode(' · '));
         const jwLink = document.createElement('a');
         jwLink.className = 'watch-attribution-link';
@@ -1569,8 +1593,8 @@
       renderArchiveList();
       renderPoolAndWheel(false);
     } catch (err) {
-      if (!err.handledAuth && els.sessionFeedback) {
-        els.sessionFeedback.textContent = err.message || 'Unable to restore title.';
+      if (!err.handledAuth) {
+        reportActionError(err.message || 'Unable to restore title.');
       }
     } finally {
       mutationInFlight = false;
@@ -1635,8 +1659,8 @@
       renderArchiveList();
       renderPoolAndWheel(false);
     } catch (err) {
-      if (!err.handledAuth && els.sessionFeedback) {
-        els.sessionFeedback.textContent = err.message || 'Unable to mark title watched.';
+      if (!err.handledAuth) {
+        reportActionError(err.message || 'Unable to mark title watched.');
       }
     } finally {
       mutationInFlight = false;
@@ -1743,13 +1767,13 @@
       noteDraftById.clear();
       ratingErrorById.clear();
       savingRatingIds.clear();
-      renderArchiveList();
-      renderPoolAndWheel(false);
     } catch (err) {
-      if (!err.handledAuth && els.sessionFeedback) {
-        els.sessionFeedback.textContent = err.message || 'Unable to restore watched titles.';
+      if (!err.handledAuth) {
+        reportActionError(err.message || 'Unable to restore watched titles.');
       }
     } finally {
+      renderArchiveList();
+      renderPoolAndWheel(false);
       mutationInFlight = false;
       renderSecondaryDossier(getFilteredEligible().length);
     }

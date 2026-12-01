@@ -77,7 +77,12 @@ export function loadState(stateFilePath) {
     if (!parsed || typeof parsed !== 'object') return emptyState();
     const activeQueue = Array.isArray(parsed.activeQueue)
       ? parsed.activeQueue.filter(
-          (e) => e && typeof e === 'object' && typeof e.id === 'string' && Number.isFinite(e.expiresAt),
+          (e) =>
+            e &&
+            typeof e === 'object' &&
+            typeof e.id === 'string' &&
+            Number.isFinite(e.selectedAt) &&
+            Number.isFinite(e.expiresAt),
         )
       : [];
     const archived = Array.isArray(parsed.archived)

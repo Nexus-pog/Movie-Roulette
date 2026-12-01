@@ -206,15 +206,17 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
 
   const signingSecret = loadOrCreateAuthSecret(sessionsDir, authSecret);
   const maxAttempts = loginRateLimit?.maxAttempts ?? 10;
+  const maxRegisterAttempts = loginRateLimit?.maxRegistrations ?? 15;
   const windowMs = loginRateLimit?.windowMs ?? 5 * 60 * 1000;
 
   // Precompute dummy credentials once so missing-ID login attempts execute a real scrypt check.
   const dummySalt = crypto.randomBytes(16).toString('hex');
   const dummyHashPromise = hashPassword('__spin_the_wheel_dummy_password__', dummySalt);
 
-  // Per-session async mutex queue & per-client sliding-window login failure tracker.
+  // Per-session async mutex queue & per-client sliding-window trackers.
   const sessionLocks = new Map();
   const failedAttempts = new Map();
+  const registerAttempts = new Map();
 
   function serializeSessionMutation(sessionId, fn) {
     const prev = sessionLocks.get(sessionId) || Promise.resolve();
@@ -239,27 +241,27 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     return typeof clientKey === 'string' && clientKey.trim().length > 0 ? clientKey.trim() : '127.0.0.1';
   }
 
-  function pruneAttempts(key, nowMs) {
-    const timestamps = failedAttempts.get(key);
+  function pruneAttemptsIn(store, key, nowMs) {
+    const timestamps = store.get(key);
     if (!timestamps) return [];
     const active = timestamps.filter((ts) => (nowMs - ts) < windowMs);
     if (active.length === 0) {
-      failedAttempts.delete(key);
+      store.delete(key);
     } else {
-      failedAttempts.set(key, active);
+      store.set(key, active);
     }
     return active;
   }
 
-  function recordFailedAttempt(key, nowMs) {
-    if (failedAttempts.size > 1000) {
-      for (const existingKey of failedAttempts.keys()) {
-        pruneAttempts(existingKey, nowMs);
+  function recordAttemptIn(store, key, nowMs) {
+    if (store.size > 1000) {
+      for (const existingKey of store.keys()) {
+        pruneAttemptsIn(store, existingKey, nowMs);
       }
     }
-    const active = pruneAttempts(key, nowMs);
+    const active = pruneAttemptsIn(store, key, nowMs);
     active.push(nowMs);
-    failedAttempts.set(key, active);
+    store.set(key, active);
   }
 
   function signSessionToken(record, nowMs) {
@@ -343,7 +345,13 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     return { record: updated, changed: true };
   }
 
-  async function registerSession(rawId, rawPassword, nowMs = Date.now(), isSecure = false) {
+  async function registerSession(rawId, rawPassword, nowMs = Date.now(), isSecure = false, clientKey = '127.0.0.1') {
+    const ipKey = `reg:${normalizeClientKey(clientKey)}`;
+    const recentRegs = pruneAttemptsIn(registerAttempts, ipKey, nowMs);
+    if (recentRegs.length >= maxRegisterAttempts) {
+      throw createHttpError(429, 'Too many session registrations. Please wait a few minutes.');
+    }
+
     const idCheck = validateSessionId(rawId);
     if (!idCheck.ok) {
       throw createHttpError(400, idCheck.error);
@@ -352,6 +360,8 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     if (!pwCheck.ok) {
       throw createHttpError(400, pwCheck.error);
     }
+
+    recordAttemptIn(registerAttempts, ipKey, nowMs);
 
     const id = idCheck.id;
     const filePath = sessionFilePath(sessionsDir, id);
@@ -383,9 +393,10 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
   }
 
   async function loginSession(rawId, rawPassword, clientKey = '127.0.0.1', nowMs = Date.now(), isSecure = false) {
-    const key = normalizeClientKey(clientKey);
-    const recentFailures = pruneAttempts(key, nowMs);
-    if (recentFailures.length >= maxAttempts) {
+    const ip = normalizeClientKey(clientKey);
+    const ipBucketKey = `ip:${ip}`;
+    const recentIpFailures = pruneAttemptsIn(failedAttempts, ipBucketKey, nowMs);
+    if (recentIpFailures.length >= maxAttempts * 3) {
       throw createHttpError(429, 'Too many login attempts. Please wait a few minutes.');
     }
 
@@ -401,26 +412,37 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     }
 
     const id = idCheck.id;
+    const pairBucketKey = `pair:${ip}::${id}`;
+    const recentPairFailures = pruneAttemptsIn(failedAttempts, pairBucketKey, nowMs);
+    if (recentPairFailures.length >= maxAttempts) {
+      throw createHttpError(429, 'Too many login attempts. Please wait a few minutes.');
+    }
+
     const filePath = sessionFilePath(sessionsDir, id);
     const record = loadSessionRecord(filePath);
 
     if (!record) {
       const dummyHash = await dummyHashPromise;
       await verifyPassword(rawPassword, dummySalt, dummyHash);
-      recordFailedAttempt(key, nowMs);
+      recordAttemptIn(failedAttempts, pairBucketKey, nowMs);
+      recordAttemptIn(failedAttempts, ipBucketKey, nowMs);
       throw createHttpError(401, INVALID_CREDENTIALS_MESSAGE);
     }
 
     const matches = await verifyPassword(rawPassword, record.passwordSalt, record.passwordHash);
     if (!matches) {
-      recordFailedAttempt(key, nowMs);
+      recordAttemptIn(failedAttempts, pairBucketKey, nowMs);
+      recordAttemptIn(failedAttempts, ipBucketKey, nowMs);
       throw createHttpError(401, INVALID_CREDENTIALS_MESSAGE);
     }
 
-    failedAttempts.delete(key);
+    failedAttempts.delete(pairBucketKey);
 
     const activeRecord = await serializeSessionMutation(id, async () => {
-      const latest = loadSessionRecord(filePath) || record;
+      const latest = loadSessionRecord(filePath);
+      if (!latest) {
+        throw createHttpError(401, INVALID_CREDENTIALS_MESSAGE);
+      }
       const { record: reconciledRecord } = reconcileRecordIfNeeded(latest, filePath, nowMs);
       return reconciledRecord;
     });
@@ -466,6 +488,22 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     return `${COOKIE_NAME}=; ${buildCookieAttributes(0, isSecure)}`;
   }
 
+  async function revokeSessionTokens(sessionId) {
+    const idCheck = validateSessionId(sessionId);
+    if (!idCheck.ok) return;
+    const id = idCheck.id;
+    const filePath = sessionFilePath(sessionsDir, id);
+
+    await serializeSessionMutation(id, async () => {
+      const record = loadSessionRecord(filePath);
+      if (!record) return;
+      saveSessionRecord(filePath, {
+        ...record,
+        tokenVersion: record.tokenVersion + 1,
+      });
+    });
+  }
+
   async function mutateSessionState(sessionId, mutatorFn, nowMs = Date.now()) {
     const idCheck = validateSessionId(sessionId);
     if (!idCheck.ok) {
@@ -508,6 +546,7 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     loginSession,
     authenticateRequest,
     buildLogoutCookieHeader,
+    revokeSessionTokens,
     mutateSessionState,
   };
 }

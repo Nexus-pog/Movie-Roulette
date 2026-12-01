@@ -41,6 +41,8 @@
     let clapperAngle = 0;
     let clapperVelocity = 0;
     let clapperFrame = null;
+    let winnerLockFrame = null;
+    let nudgeFrame = null;
 
     function currentSliceIndex() {
       if (slices.length === 0) return -1;
@@ -303,6 +305,10 @@
     }
 
     function animateWinnerLock() {
+      if (winnerLockFrame) {
+        cancelAnimationFrame(winnerLockFrame);
+        winnerLockFrame = null;
+      }
       const start = performance.now();
       const duration = 360;
       function frame(now) {
@@ -310,13 +316,14 @@
         settleBoost = Math.sin(p * Math.PI);
         draw();
         if (p < 1) {
-          requestAnimationFrame(frame);
+          winnerLockFrame = requestAnimationFrame(frame);
         } else {
+          winnerLockFrame = null;
           settleBoost = 0;
           draw();
         }
       }
-      requestAnimationFrame(frame);
+      winnerLockFrame = requestAnimationFrame(frame);
     }
 
     function resize() {
@@ -349,6 +356,10 @@
 
     function nudgeSettle() {
       if (spinning || slices.length === 0) return;
+      if (nudgeFrame) {
+        cancelAnimationFrame(nudgeFrame);
+        nudgeFrame = null;
+      }
       const startRot = rotation;
       const offset = 0.24;
       const start = performance.now();
@@ -356,7 +367,10 @@
       let lastSlice = currentSliceIndex();
 
       function frame(now) {
-        if (spinning) return;
+        if (spinning) {
+          nudgeFrame = null;
+          return;
+        }
         const p = Math.min(1, (now - start) / duration);
         rotation = startRot + offset * easeOutCubic(p);
         draw();
@@ -365,9 +379,13 @@
           lastSlice = active;
           onTick(slices[active] || null, active);
         }
-        if (p < 1) requestAnimationFrame(frame);
+        if (p < 1) {
+          nudgeFrame = requestAnimationFrame(frame);
+        } else {
+          nudgeFrame = null;
+        }
       }
-      requestAnimationFrame(frame);
+      nudgeFrame = requestAnimationFrame(frame);
     }
 
     function spinToIndex(targetIndex) {
