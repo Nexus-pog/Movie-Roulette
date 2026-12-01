@@ -564,15 +564,34 @@ export function createRuntimeHandler() {
   });
 }
 
-let lazyDefaultHandler;
-export default function defaultRequestHandler(req, res) {
-  if (!lazyDefaultHandler) {
-    lazyDefaultHandler = createRuntimeHandler();
+function isDirectExecution() {
+  if (!process.argv[1] || process.env.VERCEL || process.env.VERCEL_ENV) {
+    return false;
   }
-  return lazyDefaultHandler(req, res);
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+let lazyDefaultHandler;
+export default async function defaultRequestHandler(req, res) {
+  try {
+    if (!lazyDefaultHandler) {
+      lazyDefaultHandler = createRuntimeHandler();
+    }
+    return await lazyDefaultHandler(req, res);
+  } catch (err) {
+    console.error('Serverless handler error:', err);
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Server initialization error.' }));
+    }
+  }
+}
+
+if (isDirectExecution()) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
   const server = http.createServer(createRuntimeHandler());
