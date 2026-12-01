@@ -3,10 +3,14 @@
   "outputDirectory": "public",
   "functions": {
     "api/index.js": {
-      "includeFiles": "underrated_recommendations.txt"
+      "includeFiles": "{underrated_recommendations.txt,public/**}"
+    },
+    "src/server.js": {
+      "includeFiles": "{underrated_recommendations.txt,public/**}"
     }
   },
   "rewrites": [
+    { "source": "/", "destination": "/index.html" },
     { "source": "/api/(.*)", "destination": "/api/index.js" },
     { "source": "/healthz", "destination": "/api/index.js" }
   ]

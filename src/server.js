@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseRecommendations } from './parser.js';
 import {
   loadState,
@@ -525,11 +525,24 @@ export function createAppServer(options) {
   return http.createServer(createAppHandler(options));
 }
 
+const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function resolveBundledPath(relativePath) {
+  const candidates = [
+    path.join(MODULE_ROOT, relativePath),
+    path.resolve(process.cwd(), relativePath),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
 /**
  * Build a runtime request handler from environment variables (suitable for Node server & Vercel).
  */
 export function createRuntimeHandler() {
-  const defaultDataDir = process.env.VERCEL
+  const isServerless = Boolean(
+    process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME,
+  );
+  const defaultDataDir = isServerless
     ? path.join(os.tmpdir(), 'cinema-roulette')
     : process.cwd();
   const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : defaultDataDir;
@@ -541,14 +554,22 @@ export function createRuntimeHandler() {
     : path.join(dataDir, 'sessions');
 
   return createAppHandler({
-    catalogPath: path.resolve(process.cwd(), 'underrated_recommendations.txt'),
+    catalogPath: resolveBundledPath('underrated_recommendations.txt'),
     statePath,
     sessionsDir,
     authSecret: process.env.SESSION_SECRET || undefined,
-    publicDir: path.resolve(process.cwd(), 'public'),
+    publicDir: resolveBundledPath('public'),
     tmdbApiKey: process.env.TMDB_API_KEY || '',
     defaultWatchRegion: process.env.WATCH_REGION || 'US',
   });
+}
+
+let lazyDefaultHandler;
+export default function defaultRequestHandler(req, res) {
+  if (!lazyDefaultHandler) {
+    lazyDefaultHandler = createRuntimeHandler();
+  }
+  return lazyDefaultHandler(req, res);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
