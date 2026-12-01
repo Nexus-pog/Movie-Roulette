@@ -2238,29 +2238,8 @@ button:disabled {
 }
 
 /* ==========================================================================
-   Tactile Motion & Rotor Ring Effects (Always Active)
+   Tactile Button Press Feedback (Always Active)
    ========================================================================== */
-.wheel-shell.spinning::before {
-  content: '';
-  position: absolute;
-  inset: 2px;
-  border-radius: 50%;
-  border: 2px solid rgba(197, 57, 30, 0.42);
-  pointer-events: none;
-  animation: rotor-pulse 0.7s ease-in-out infinite alternate;
-}
-
-@keyframes rotor-pulse {
-  from {
-    transform: scale(0.992);
-    opacity: 0.45;
-  }
-  to {
-    transform: scale(1.012);
-    opacity: 0.9;
-  }
-}
-
 .btn-outline:active:not(:disabled),
 .btn-vermilion:active:not(:disabled),
 .btn-ledger:active:not(:disabled),
