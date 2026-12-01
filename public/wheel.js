@@ -51,16 +51,17 @@
       return Math.floor(rel / sliceAngle) % slices.length;
     }
 
-    function drawCenterLensHub(targetCtx, cx, cy, hubR) {
+    function drawCenterLensHub(targetCtx, cx, cy, hubR, currentRotation = 0) {
       targetCtx.save();
 
-      const teeth = 56;
+      // Precision 60-tooth knurled camera focus ring
+      const teeth = 60;
       targetCtx.beginPath();
       for (let i = 0; i < teeth; i += 1) {
-        const a1 = (i / teeth) * TAU;
-        const a2 = ((i + 0.5) / teeth) * TAU;
-        const rOuter = hubR + 2.5;
-        const rInner = hubR;
+        const a1 = (i / teeth) * TAU + currentRotation * 0.35;
+        const a2 = ((i + 0.5) / teeth) * TAU + currentRotation * 0.35;
+        const rOuter = hubR + 2.8;
+        const rInner = hubR - 0.3;
         if (i === 0) {
           targetCtx.moveTo(cx + Math.cos(a1) * rOuter, cy + Math.sin(a1) * rOuter);
         } else {
@@ -69,56 +70,92 @@
         targetCtx.lineTo(cx + Math.cos(a2) * rInner, cy + Math.sin(a2) * rInner);
       }
       targetCtx.closePath();
-      targetCtx.fillStyle = '#181615';
+      targetCtx.fillStyle = '#141211';
       targetCtx.fill();
 
+      // Outer warm-bone bezel ring
       targetCtx.beginPath();
       targetCtx.arc(cx, cy, hubR - 3, 0, TAU);
-      targetCtx.fillStyle = '#f2ede2';
+      targetCtx.fillStyle = '#f6ebe3';
       targetCtx.fill();
-      targetCtx.lineWidth = 1.5;
+      targetCtx.lineWidth = 1.6;
       targetCtx.strokeStyle = '#141211';
       targetCtx.stroke();
 
+      // Machined linen shoulder + 4 diagonal brass/ink micro-screws
       targetCtx.beginPath();
       targetCtx.arc(cx, cy, hubR - 8, 0, TAU);
+      targetCtx.fillStyle = '#ede3cc';
+      targetCtx.fill();
       targetCtx.lineWidth = 1.25;
       targetCtx.strokeStyle = '#141211';
       targetCtx.stroke();
 
+      const screwR = hubR - 5.5;
+      for (let q = 0; q < 4; q += 1) {
+        const sa = (q * Math.PI) / 2 + Math.PI / 4 + currentRotation * 0.35;
+        const sx = cx + Math.cos(sa) * screwR;
+        const sy = cy + Math.sin(sa) * screwR;
+        targetCtx.beginPath();
+        targetCtx.arc(sx, sy, 1.35, 0, TAU);
+        targetCtx.fillStyle = '#141211';
+        targetCtx.fill();
+      }
+
+      // Stepped pewter & charcoal lens barrel
       targetCtx.beginPath();
       targetCtx.arc(cx, cy, hubR - 13, 0, TAU);
-      targetCtx.fillStyle = '#ddd6c6';
+      targetCtx.fillStyle = '#ddd3bf';
       targetCtx.fill();
       targetCtx.lineWidth = 1;
-      targetCtx.strokeStyle = 'rgba(20, 18, 17, 0.65)';
+      targetCtx.strokeStyle = 'rgba(20, 18, 17, 0.72)';
       targetCtx.stroke();
 
       targetCtx.beginPath();
-      targetCtx.arc(cx, cy, hubR - 18, 0, TAU);
-      targetCtx.fillStyle = '#c8c0af';
+      targetCtx.arc(cx, cy, hubR - 17.5, 0, TAU);
+      targetCtx.fillStyle = '#c5baa5';
       targetCtx.fill();
-      targetCtx.lineWidth = 1.1;
+      targetCtx.lineWidth = 1.15;
       targetCtx.strokeStyle = '#141211';
       targetCtx.stroke();
 
       targetCtx.beginPath();
-      targetCtx.arc(cx, cy, hubR - 23, 0, TAU);
-      targetCtx.fillStyle = '#312e2b';
+      targetCtx.arc(cx, cy, hubR - 22, 0, TAU);
+      targetCtx.fillStyle = '#252220';
       targetCtx.fill();
       targetCtx.lineWidth = 1.25;
-      targetCtx.strokeStyle = '#ebe5d8';
+      targetCtx.strokeStyle = '#f6ebe3';
+      targetCtx.stroke();
+
+      // Coated repertory cobalt-charcoal optical glass
+      const glassR = Math.max(9, hubR - 26);
+      const lensGrad = targetCtx.createRadialGradient(
+        cx - glassR * 0.28,
+        cy - glassR * 0.28,
+        glassR * 0.1,
+        cx,
+        cy,
+        glassR,
+      );
+      lensGrad.addColorStop(0, '#273a75');
+      lensGrad.addColorStop(0.55, '#182756');
+      lensGrad.addColorStop(1, '#121111');
+      targetCtx.beginPath();
+      targetCtx.arc(cx, cy, glassR, 0, TAU);
+      targetCtx.fillStyle = lensGrad;
+      targetCtx.fill();
+
+      // Primary specular crescent + secondary vermilion multi-coating glint
+      targetCtx.beginPath();
+      targetCtx.arc(cx, cy, Math.max(5, glassR - 3.5), -Math.PI * 0.82, -Math.PI * 0.18);
+      targetCtx.lineWidth = 1.7;
+      targetCtx.strokeStyle = 'rgba(246, 235, 227, 0.78)';
       targetCtx.stroke();
 
       targetCtx.beginPath();
-      targetCtx.arc(cx, cy, Math.max(8, hubR - 28), 0, TAU);
-      targetCtx.fillStyle = '#151312';
-      targetCtx.fill();
-
-      targetCtx.beginPath();
-      targetCtx.arc(cx, cy, Math.max(5, hubR - 31), -Math.PI * 0.78, -Math.PI * 0.15);
-      targetCtx.lineWidth = 1.6;
-      targetCtx.strokeStyle = 'rgba(247, 239, 230, 0.68)';
+      targetCtx.arc(cx, cy, Math.max(4, glassR - 4.5), Math.PI * 0.22, Math.PI * 0.58);
+      targetCtx.lineWidth = 1.15;
+      targetCtx.strokeStyle = 'rgba(197, 57, 30, 0.55)';
       targetCtx.stroke();
 
       targetCtx.restore();
@@ -143,7 +180,7 @@
 
       bufferCtx.save();
       bufferCtx.beginPath();
-      bufferCtx.arc(cx, cy, outerRadius + 9, 0, TAU);
+      bufferCtx.arc(cx, cy, outerRadius + 10, 0, TAU);
       bufferCtx.fillStyle = '#f6ebe3';
       bufferCtx.fill();
       bufferCtx.lineWidth = 2.5;
@@ -151,8 +188,14 @@
       bufferCtx.stroke();
 
       bufferCtx.beginPath();
-      bufferCtx.arc(cx, cy, outerRadius + 2, 0, TAU);
-      bufferCtx.lineWidth = 2.5;
+      bufferCtx.arc(cx, cy, outerRadius + 6.5, 0, TAU);
+      bufferCtx.lineWidth = 0.85;
+      bufferCtx.strokeStyle = 'rgba(20, 18, 17, 0.35)';
+      bufferCtx.stroke();
+
+      bufferCtx.beginPath();
+      bufferCtx.arc(cx, cy, outerRadius + 1.5, 0, TAU);
+      bufferCtx.lineWidth = 2.25;
       bufferCtx.strokeStyle = '#141211';
       bufferCtx.stroke();
       bufferCtx.restore();
@@ -171,7 +214,7 @@
         bufferCtx.fill();
 
         if (n <= 240 || i % 2 === 0) {
-          bufferCtx.lineWidth = n > 100 ? 0.65 : 1.75;
+          bufferCtx.lineWidth = n > 100 ? 0.65 : 1.65;
           bufferCtx.strokeStyle = n > 100 ? 'rgba(20, 18, 17, 0.35)' : '#141211';
           bufferCtx.stroke();
         }
@@ -211,15 +254,57 @@
         bufferCtx.restore();
       }
 
+      // Subtle archival inner & outer framing hairlines + edge depth vignette
+      bufferCtx.save();
+      const edgeVig = bufferCtx.createRadialGradient(cx, cy, outerRadius * 0.72, cx, cy, outerRadius);
+      edgeVig.addColorStop(0, 'rgba(20, 18, 17, 0)');
+      edgeVig.addColorStop(1, 'rgba(20, 18, 17, 0.06)');
+      bufferCtx.beginPath();
+      bufferCtx.arc(cx, cy, outerRadius, 0, TAU);
+      bufferCtx.fillStyle = edgeVig;
+      bufferCtx.fill();
+
+      bufferCtx.beginPath();
+      bufferCtx.arc(cx, cy, outerRadius - 5, 0, TAU);
+      bufferCtx.lineWidth = 0.85;
+      bufferCtx.strokeStyle = 'rgba(20, 18, 17, 0.22)';
+      bufferCtx.stroke();
+
+      bufferCtx.beginPath();
+      bufferCtx.arc(cx, cy, hubRadius + 7, 0, TAU);
+      bufferCtx.lineWidth = 0.85;
+      bufferCtx.strokeStyle = 'rgba(20, 18, 17, 0.24)';
+      bufferCtx.stroke();
+      bufferCtx.restore();
+
+      // Graduated mechanical bezel ticks + clapper pinhead rivets
       const tickCount = n <= 48 ? n : 48;
       const tickStep = TAU / tickCount;
       for (let i = 0; i < tickCount; i += 1) {
         const a = i * tickStep;
         bufferCtx.beginPath();
-        bufferCtx.moveTo(cx + Math.cos(a) * (outerRadius + 2), cy + Math.sin(a) * (outerRadius + 2));
-        bufferCtx.lineTo(cx + Math.cos(a) * (outerRadius + 8), cy + Math.sin(a) * (outerRadius + 8));
-        bufferCtx.lineWidth = 1.5;
+        bufferCtx.moveTo(cx + Math.cos(a) * (outerRadius + 1.5), cy + Math.sin(a) * (outerRadius + 1.5));
+        bufferCtx.lineTo(cx + Math.cos(a) * (outerRadius + 9), cy + Math.sin(a) * (outerRadius + 9));
+        bufferCtx.lineWidth = 1.65;
         bufferCtx.strokeStyle = '#141211';
+        bufferCtx.stroke();
+
+        // Brass/cobalt sector pin at major boundary
+        if (tickCount <= 24 || i % 2 === 0) {
+          const pinR = outerRadius + 4.8;
+          bufferCtx.beginPath();
+          bufferCtx.arc(cx + Math.cos(a) * pinR, cy + Math.sin(a) * pinR, 1.4, 0, TAU);
+          bufferCtx.fillStyle = i % 4 === 0 ? '#c5391e' : '#182756';
+          bufferCtx.fill();
+        }
+
+        // Half-step vernier hairline tick
+        const halfA = a + tickStep * 0.5;
+        bufferCtx.beginPath();
+        bufferCtx.moveTo(cx + Math.cos(halfA) * (outerRadius + 2), cy + Math.sin(halfA) * (outerRadius + 2));
+        bufferCtx.lineTo(cx + Math.cos(halfA) * (outerRadius + 6), cy + Math.sin(halfA) * (outerRadius + 6));
+        bufferCtx.lineWidth = 0.9;
+        bufferCtx.strokeStyle = 'rgba(20, 18, 17, 0.45)';
         bufferCtx.stroke();
       }
     }
@@ -274,15 +359,21 @@
         ctx.moveTo(cx, cy);
         ctx.arc(cx, cy, outerRadius, start, end);
         ctx.closePath();
-        ctx.fillStyle = `rgba(197, 57, 30, ${(0.12 + settleBoost * 0.18).toFixed(3)})`;
+        ctx.fillStyle = `rgba(197, 57, 30, ${(0.14 + settleBoost * 0.18).toFixed(3)})`;
         ctx.fill();
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 2.1;
         ctx.strokeStyle = '#c5391e';
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, outerRadius + 1.5, start, end);
+        ctx.lineWidth = 3.2;
+        ctx.strokeStyle = '#182756';
         ctx.stroke();
         ctx.restore();
       }
 
-      drawCenterLensHub(ctx, cx, cy, hubRadius);
+      drawCenterLensHub(ctx, cx, cy, hubRadius, rotation);
     }
 
     function settleClapperToRest() {

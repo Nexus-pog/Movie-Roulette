@@ -604,7 +604,13 @@ button:disabled {
   border-radius: 50%;
   border: 0;
   background: transparent;
+  cursor: pointer;
   z-index: 6;
+}
+
+.wheel-hub-btn:focus-visible {
+  outline: 2px solid var(--cobalt);
+  outline-offset: 3px;
 }
 
 .spin-cta {
