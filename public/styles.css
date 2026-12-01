@@ -584,13 +584,13 @@ button:disabled {
 
 .wheel-pointer {
   position: absolute;
-  top: calc(-4 * var(--px));
+  top: calc(-6 * var(--px));
   left: 50%;
   transform: translateX(-50%) rotate(var(--clapper-angle, 0deg));
-  width: calc(38 * var(--px));
-  height: calc(42 * var(--px));
+  width: calc(26 * var(--px));
+  height: calc(34 * var(--px));
   z-index: 5;
-  transform-origin: 50% 14%;
+  transform-origin: 50% 24%;
   pointer-events: none;
 }
 
