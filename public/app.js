@@ -98,6 +98,12 @@
     noteSynopsis: document.getElementById('note-synopsis'),
     programWatchBtn: document.getElementById('program-watch-btn'),
     filterSubcategory: document.getElementById('filter-subcategory'),
+    subcategoryPicker: document.getElementById('subcategory-picker'),
+    subcategoryTriggerBtn: document.getElementById('subcategory-trigger-btn'),
+    subcategoryTriggerLabel: document.getElementById('subcategory-trigger-label'),
+    subcategoryPopover: document.getElementById('subcategory-popover'),
+    subcategoryFilterInput: document.getElementById('subcategory-filter-input'),
+    subcategoryOptionsList: document.getElementById('subcategory-options-list'),
     modeSampleBtn: document.getElementById('mode-sample-btn'),
     modeFullBtn: document.getElementById('mode-full-btn'),
     resetFiltersBtn: document.getElementById('reset-filters-btn'),
@@ -1510,6 +1516,94 @@
     }
   }
 
+  function syncSubcategoryTriggerLabel() {
+    if (!els.subcategoryTriggerLabel || !els.filterSubcategory) return;
+    const selectedOpt = els.filterSubcategory.selectedOptions?.[0];
+    els.subcategoryTriggerLabel.textContent = selectedOpt ? selectedOpt.textContent : 'All Subcategories';
+  }
+
+  function renderSubcategoryMenu(filterText = '') {
+    if (!els.subcategoryOptionsList || !els.filterSubcategory) return;
+    const query = filterText.trim().toLowerCase();
+    const options = Array.from(els.filterSubcategory.options);
+    const current = els.filterSubcategory.value || 'all';
+    els.subcategoryOptionsList.innerHTML = '';
+
+    const matched = query
+      ? options.filter((opt) => opt.textContent.toLowerCase().includes(query))
+      : options;
+
+    if (matched.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'subcategory-empty';
+      empty.textContent = 'No matching genres';
+      els.subcategoryOptionsList.append(empty);
+      return;
+    }
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    for (const opt of matched) {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = opt.value === current ? 'subcategory-option is-selected' : 'subcategory-option';
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(opt.value === current));
+      btn.dataset.value = opt.value;
+
+      const label = document.createElement('span');
+      label.textContent = opt.textContent;
+
+      const check = document.createElementNS(svgNS, 'svg');
+      check.setAttribute('class', 'subcategory-option-check');
+      check.setAttribute('viewBox', '0 0 16 16');
+      check.setAttribute('fill', 'none');
+      check.setAttribute('stroke', 'currentColor');
+      check.setAttribute('stroke-width', '2');
+      check.setAttribute('stroke-linecap', 'round');
+      check.setAttribute('stroke-linejoin', 'round');
+      check.setAttribute('aria-hidden', 'true');
+      const path = document.createElementNS(svgNS, 'path');
+      path.setAttribute('d', 'M3.5 8.5L6.5 11.5L12.5 4.5');
+      check.append(path);
+
+      btn.append(label, check);
+      btn.addEventListener('click', () => {
+        if (spinInFlight || wheel.isSpinning()) return;
+        els.filterSubcategory.value = opt.value;
+        activeFilters.subcategory = opt.value || 'all';
+        syncSubcategoryTriggerLabel();
+        closeSubcategoryPopover();
+        renderPoolAndWheel(false);
+        motion.animateFilterChange(els.wheelShell);
+      });
+      li.append(btn);
+      els.subcategoryOptionsList.append(li);
+    }
+  }
+
+  function openSubcategoryPopover() {
+    if (!els.subcategoryPopover || !els.subcategoryTriggerBtn) return;
+    if (els.subcategoryFilterInput) els.subcategoryFilterInput.value = '';
+    renderSubcategoryMenu('');
+    els.subcategoryPopover.hidden = false;
+    els.subcategoryTriggerBtn.setAttribute('aria-expanded', 'true');
+    if (global.gsap) {
+      global.gsap.fromTo(
+        els.subcategoryPopover,
+        { opacity: 0, y: -6, scale: 0.98 },
+        { opacity: 1, y: 0, scale: 1, duration: 0.2, ease: 'power3.out', clearProps: 'transform' },
+      );
+    }
+    els.subcategoryFilterInput?.focus();
+  }
+
+  function closeSubcategoryPopover() {
+    if (!els.subcategoryPopover || !els.subcategoryTriggerBtn || els.subcategoryPopover.hidden) return;
+    els.subcategoryPopover.hidden = true;
+    els.subcategoryTriggerBtn.setAttribute('aria-expanded', 'false');
+  }
+
   function populateSubcategories() {
     if (!els.filterSubcategory) return;
     const subs = Array.isArray(catalog.subcategories) ? catalog.subcategories : [];
@@ -1526,6 +1620,8 @@
       els.filterSubcategory.append(opt);
     }
     els.filterSubcategory.value = subs.includes(current) ? current : 'all';
+    syncSubcategoryTriggerLabel();
+    renderSubcategoryMenu(els.subcategoryFilterInput?.value || '');
   }
 
   function renderSecondaryDossier(eligibleCount) {
@@ -2398,7 +2494,34 @@
     els.filterSubcategory?.addEventListener('change', () => {
       if (spinInFlight || wheel.isSpinning()) return;
       activeFilters.subcategory = els.filterSubcategory.value || 'all';
+      syncSubcategoryTriggerLabel();
       renderPoolAndWheel(false);
+    });
+
+    els.subcategoryTriggerBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (els.subcategoryPopover?.hidden) {
+        openSubcategoryPopover();
+      } else {
+        closeSubcategoryPopover();
+      }
+    });
+
+    els.subcategoryFilterInput?.addEventListener('input', () => {
+      renderSubcategoryMenu(els.subcategoryFilterInput.value);
+    });
+
+    document.addEventListener('click', (e) => {
+      if (els.subcategoryPopover && !els.subcategoryPopover.hidden && !els.subcategoryPicker?.contains(e.target)) {
+        closeSubcategoryPopover();
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && els.subcategoryPopover && !els.subcategoryPopover.hidden) {
+        closeSubcategoryPopover();
+        els.subcategoryTriggerBtn?.focus();
+      }
     });
 
     const setWheelMode = (nextMode) => {
@@ -2420,6 +2543,7 @@
       };
       if (els.filterSearch) els.filterSearch.value = '';
       if (els.filterSubcategory) els.filterSubcategory.value = 'all';
+      syncSubcategoryTriggerLabel();
       syncSearchClearButton();
       renderPoolFilterButtons();
       renderPoolAndWheel(false);
@@ -2431,6 +2555,7 @@
       activeFilters.types = [card.dataset.jumpType];
       activeFilters.subcategory = 'all';
       if (els.filterSubcategory) els.filterSubcategory.value = 'all';
+      syncSubcategoryTriggerLabel();
       renderPoolFilterButtons();
       renderPoolAndWheel(false);
       document.getElementById('broadsheet-hero')?.scrollIntoView({ behavior: 'smooth' });

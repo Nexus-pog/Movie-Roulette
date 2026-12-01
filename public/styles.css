@@ -581,6 +581,157 @@ html.keyboard-nav :focus-visible {
   pointer-events: none;
 }
 
+/* Custom Apple-Style Subcategory Popover */
+.subcategory-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+}
+
+.subcategory-trigger-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subcategory-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+  transition: transform 200ms var(--ease-apple);
+}
+
+.subcategory-trigger[aria-expanded='true'] .subcategory-chevron {
+  transform: rotate(180deg);
+}
+
+.subcategory-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 50;
+  width: min(340px, calc(100vw - 32px));
+  border: 1px solid var(--separator-strong);
+  border-radius: 16px;
+  background-color: var(--bg-glass-strong);
+  backdrop-filter: saturate(180%) blur(24px);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
+  box-shadow: var(--shadow-modal);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subcategory-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.subcategory-search-icon {
+  position: absolute;
+  left: 10px;
+  width: 14px;
+  height: 14px;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
+.subcategory-search-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px 0 30px;
+  border: 1px solid var(--separator);
+  border-radius: 10px;
+  background-color: var(--bg-card-subtle);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.subcategory-search-input:focus {
+  outline: none;
+  border-color: var(--blue);
+  background-color: var(--bg-elevated);
+}
+
+.subcategory-options-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 280px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  scrollbar-color: var(--separator-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.subcategory-option {
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.subcategory-option:hover {
+  background-color: var(--bg-hover);
+}
+
+.subcategory-option.is-selected {
+  background-color: var(--blue-soft);
+  color: var(--blue);
+  font-weight: 600;
+}
+
+.subcategory-option-check {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0;
+}
+
+.subcategory-option.is-selected .subcategory-option-check {
+  opacity: 1;
+}
+
+.subcategory-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+@media (max-width: 760px) {
+  .subcategory-popover {
+    left: 0;
+    right: 0;
+    width: 100%;
+  }
+
+  .subcategory-option {
+    min-height: 40px;
+    font-size: 13.5px;
+  }
+}
+
 /* ==========================================================================
    Two-Column Studio Workspace Grid
    ========================================================================== */

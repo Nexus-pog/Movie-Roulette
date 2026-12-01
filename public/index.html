@@ -95,10 +95,26 @@
           <button type="button" class="tier-half active" data-tier="essential" aria-pressed="true">Essentials</button>
         </div>
 
-        <div class="select-wrap toolbar-select-wrap">
-          <select id="filter-subcategory" class="repertory-select" aria-label="Filter catalog by subcategory">
+        <div class="select-wrap toolbar-select-wrap" id="subcategory-picker">
+          <select id="filter-subcategory" class="sr-only" aria-label="Filter catalog by subcategory" tabindex="-1">
             <option value="all">All Subcategories (51)</option>
           </select>
+          <button type="button" class="repertory-select subcategory-trigger" id="subcategory-trigger-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="subcategory-popover">
+            <span class="subcategory-trigger-label" id="subcategory-trigger-label">All Subcategories (51)</span>
+            <svg class="subcategory-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6l4 4 4-4"/>
+            </svg>
+          </button>
+          <div class="subcategory-popover" id="subcategory-popover" role="dialog" aria-label="Choose subcategory" hidden>
+            <div class="subcategory-search-wrap">
+              <svg class="subcategory-search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8.75" cy="8.75" r="5.5"/>
+                <path d="M13 13l4.25 4.25"/>
+              </svg>
+              <input type="search" id="subcategory-filter-input" class="subcategory-search-input" placeholder="Filter genres…" aria-label="Filter subcategories" autocomplete="off">
+            </div>
+            <ul class="subcategory-options-list" id="subcategory-options-list" role="listbox" aria-label="Subcategories"></ul>
+          </div>
         </div>
       </div>
     </section>
@@ -558,5 +574,6 @@
   <script defer src="wheel.js"></script>
   <script defer src="animations.js"></script>
   <script defer src="app.js"></script>
+  <script defer src="/_vercel/insights/script.js"></script>
 </body>
 </html>
