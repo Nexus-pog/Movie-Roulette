@@ -43,6 +43,10 @@ docker build -t cinema-roulette .
 docker run -d -p 3000:3000 -v cinema_data:/app/data -e SESSION_SECRET="your-random-hex" cinema-roulette
 ```
 
+### Vercel
+
+Includes [`vercel.json`](vercel.json) and [`api/index.js`](api/index.js) serving static assets from `public/` and routing `/api/*` + `/healthz` to the Node serverless function. Note that Vercel's `/tmp` storage is ephemeral across cold starts, so set `SESSION_SECRET` and use Render/Docker with a persistent disk when you need multi-day private session persistence.
+
 ### Render (1-Click Blueprint)
 
 Includes [`render.yaml`](render.yaml) configured with `/healthz`, auto-generated `SESSION_SECRET`, and a persistent disk at `/var/data` (`DATA_DIR=/var/data`).

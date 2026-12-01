@@ -1,5 +1,6 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -103,6 +104,31 @@ function requireJsonContentType(req) {
 }
 
 async function readJsonBody(req) {
+  if (req.body !== undefined && req.readableEnded) {
+    if (isPlainObject(req.body)) return req.body;
+    if (typeof req.body === 'string') {
+      const trimmed = req.body.trim();
+      if (!trimmed) return {};
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        const err = new Error('Invalid JSON payload');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (!isPlainObject(parsed)) {
+        const err = new Error('JSON body must be an object');
+        err.statusCode = 400;
+        throw err;
+      }
+      return parsed;
+    }
+    const err = new Error('JSON body must be an object');
+    err.statusCode = 400;
+    throw err;
+  }
+
   let size = 0;
   const chunks = [];
   for await (const chunk of req) {
@@ -156,7 +182,7 @@ function pickRandomEligibleTitle(items, filters, excludedIds) {
  *   watchProviderService?: { resolveWhereToWatch: (item: object, region?: string) => Promise<object> },
  * }} options
  */
-export function createAppServer({
+export function createAppHandler({
   catalogPath,
   statePath,
   sessionsDir,
@@ -216,7 +242,7 @@ export function createAppServer({
     return sendJson(res, 200, { session: updatedSession, serverNow: now });
   }
 
-  return http.createServer(async (req, res) => {
+  return async (req, res) => {
     try {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       let pathname;
@@ -488,13 +514,25 @@ export function createAppServer({
       const message = status >= 500 ? 'Internal Server Error' : err.message || 'Request failed.';
       return sendJson(res, status, { error: message });
     }
-  });
+  };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
-  const port = Number(process.env.PORT) || 3000;
-  const host = process.env.HOST || '0.0.0.0';
-  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : process.cwd();
+/**
+ * Create the local HTTP server for Spin The Wheel.
+ * @param {object} options
+ */
+export function createAppServer(options) {
+  return http.createServer(createAppHandler(options));
+}
+
+/**
+ * Build a runtime request handler from environment variables (suitable for Node server & Vercel).
+ */
+export function createRuntimeHandler() {
+  const defaultDataDir = process.env.VERCEL
+    ? path.join(os.tmpdir(), 'cinema-roulette')
+    : process.cwd();
+  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : defaultDataDir;
   const statePath = process.env.STATE_PATH
     ? path.resolve(process.env.STATE_PATH)
     : path.join(dataDir, 'state.json');
@@ -502,15 +540,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process
     ? path.resolve(process.env.SESSIONS_DIR)
     : path.join(dataDir, 'sessions');
 
-  const server = createAppServer({
-    catalogPath: path.resolve('underrated_recommendations.txt'),
+  return createAppHandler({
+    catalogPath: path.resolve(process.cwd(), 'underrated_recommendations.txt'),
     statePath,
     sessionsDir,
     authSecret: process.env.SESSION_SECRET || undefined,
-    publicDir: path.resolve('public'),
+    publicDir: path.resolve(process.cwd(), 'public'),
     tmdbApiKey: process.env.TMDB_API_KEY || '',
     defaultWatchRegion: process.env.WATCH_REGION || 'US',
   });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  const port = Number(process.env.PORT) || 3000;
+  const host = process.env.HOST || '0.0.0.0';
+  const server = http.createServer(createRuntimeHandler());
 
   server.listen(port, host, () => {
     console.log(`Spin The Wheel server running at http://${host}:${port}`);

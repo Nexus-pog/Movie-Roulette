@@ -607,4 +607,48 @@ describe('HTTP API', () => {
       assert.equal(typeof data.serverNow, 'number');
     }
   });
+
+  it('supports Vercel serverless api/index.js with VERCEL=1 and pre-parsed req.body', async () => {
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    try {
+      const { default: vercelHandler } = await import('../api/index.js');
+      const invoke = (req) =>
+        new Promise((resolve) => {
+          let status = 200;
+          let headers = {};
+          const res = {
+            headersSent: false,
+            writeHead(code, hdrs = {}) {
+              status = code;
+              headers = hdrs;
+              res.headersSent = true;
+            },
+            end(body = '') {
+              resolve({ status, headers, body: String(body) });
+            },
+          };
+          vercelHandler(req, res);
+        });
+
+      const healthRes = await invoke({ method: 'GET', url: '/healthz', headers: {} });
+      assert.equal(healthRes.status, 200);
+      assert.equal(JSON.parse(healthRes.body).ok, true);
+
+      const spinRes = await invoke({
+        method: 'POST',
+        url: '/api/spin',
+        headers: { 'content-type': 'application/json' },
+        readableEnded: true,
+        body: { stateless: true, filters: { type: 'movie' } },
+      });
+      assert.equal(spinRes.status, 200);
+      const spinData = JSON.parse(spinRes.body);
+      assert.equal(spinData.stateless, true);
+      assert.equal(spinData.selected.type, 'movie');
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+    }
+  });
 });
