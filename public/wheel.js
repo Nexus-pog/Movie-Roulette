@@ -1,7 +1,7 @@
 (function (global) {
-  const PAPER_TONES = ['#ede3cc', '#f7efe6'];
   const TAU = Math.PI * 2;
   const POINTER_ANGLE = -Math.PI / 2;
+  const WHEEL_FONT_STACK = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif';
 
   function easeOutQuint(t) {
     return 1 - Math.pow(1 - t, 5);
@@ -11,13 +11,55 @@
     return 1 - Math.pow(1 - t, 3);
   }
 
-  function truncateLabel(text, maxLen = 28) {
+  function truncateLabel(text, maxLen = 26) {
     if (text.length <= maxLen) return text;
     return `${text.slice(0, maxLen - 1).trimEnd()}…`;
   }
 
+  function getWheelPalette() {
+    const isDark = document.documentElement?.dataset?.theme === 'dark';
+    if (isDark) {
+      return {
+        slices: ['#1c1c1e', '#262629'],
+        bezelFill: '#2c2c2e',
+        bezelStroke: 'rgba(255, 255, 255, 0.14)',
+        innerRimStroke: 'rgba(255, 255, 255, 0.1)',
+        dividerSparse: 'rgba(255, 255, 255, 0.09)',
+        dividerDense: 'rgba(255, 255, 255, 0.06)',
+        tickStroke: 'rgba(255, 255, 255, 0.32)',
+        labelText: '#f5f5f7',
+        mutedText: '#98989d',
+        hubOuterFill: '#2c2c2e',
+        hubOuterStroke: 'rgba(255, 255, 255, 0.18)',
+        hubCapFill: '#121214',
+        hubInnerRing: 'rgba(255, 255, 255, 0.2)',
+        hubPin: '#f5f5f7',
+        accent: '#ff375f',
+        accentRgbaBase: '255, 55, 95',
+      };
+    }
+    return {
+      slices: ['#ffffff', '#f2f2f7'],
+      bezelFill: '#ffffff',
+      bezelStroke: 'rgba(0, 0, 0, 0.1)',
+      innerRimStroke: 'rgba(0, 0, 0, 0.08)',
+      dividerSparse: 'rgba(0, 0, 0, 0.08)',
+      dividerDense: 'rgba(0, 0, 0, 0.055)',
+      tickStroke: 'rgba(0, 0, 0, 0.25)',
+      labelText: '#1d1d1f',
+      mutedText: '#6e6e73',
+      hubOuterFill: '#f5f5f7',
+      hubOuterStroke: 'rgba(0, 0, 0, 0.14)',
+      hubCapFill: '#1d1d1f',
+      hubInnerRing: 'rgba(255, 255, 255, 0.22)',
+      hubPin: '#ffffff',
+      accent: '#fa2d48',
+      accentRgbaBase: '250, 45, 72',
+    };
+  }
+
   /**
-   * Create an interactive paper-and-ink repertory rotor wheel supporting up to 500 slices.
+   * Create an interactive Apple-precision rotor wheel supporting up to 500 slices.
    * Always executes full physics and clapper motion regardless of reduced-motion settings.
    */
   function createWheel(canvas, options = {}) {
@@ -36,7 +78,7 @@
     let spinning = false;
     let highlightedIndex = -1;
     let settleBoost = 0;
-    let cssSize = 442;
+    let cssSize = 440;
     let dpr = 1;
     let clapperAngle = 0;
     let clapperVelocity = 0;
@@ -51,56 +93,57 @@
       return Math.floor(rel / sliceAngle) % slices.length;
     }
 
-    function drawCenterLensHub(targetCtx, cx, cy, hubR, currentRotation = 0) {
+    function drawCenterLensHub(targetCtx, cx, cy, hubR, currentRotation = 0, palette = getWheelPalette()) {
       targetCtx.save();
 
-      // Quiet warm-bone collar ring separating the cap from paper wedges
+      // Precision outer collar ring separating the dial cap from slices
       targetCtx.beginPath();
       targetCtx.arc(cx, cy, hubR, 0, TAU);
-      targetCtx.fillStyle = '#f6ebe3';
+      targetCtx.fillStyle = palette.hubOuterFill;
       targetCtx.fill();
       targetCtx.lineWidth = 1.5;
-      targetCtx.strokeStyle = '#141211';
+      targetCtx.strokeStyle = palette.hubOuterStroke;
       targetCtx.stroke();
 
-      // Matte charcoal precision center cap
+      // Precision center dial cap
       const capR = Math.max(18, hubR - 7);
       targetCtx.beginPath();
       targetCtx.arc(cx, cy, capR, 0, TAU);
-      targetCtx.fillStyle = '#141211';
+      targetCtx.fillStyle = palette.hubCapFill;
       targetCtx.fill();
 
       // Subtle inner hairline ring
       targetCtx.beginPath();
       targetCtx.arc(cx, cy, Math.max(12, capR - 5), 0, TAU);
       targetCtx.lineWidth = 1;
-      targetCtx.strokeStyle = 'rgba(246, 235, 227, 0.28)';
+      targetCtx.strokeStyle = palette.hubInnerRing;
       targetCtx.stroke();
 
-      // Minimal rotation-linked index tick on the collar so motion reads cleanly
+      // Rotation-linked crimson index dot so angular velocity reads cleanly
       const dotR = capR - 2.5;
       const dotAngle = POINTER_ANGLE + currentRotation;
       targetCtx.beginPath();
       targetCtx.arc(
         cx + Math.cos(dotAngle) * dotR,
         cy + Math.sin(dotAngle) * dotR,
-        1.7,
+        2,
         0,
         TAU,
       );
-      targetCtx.fillStyle = '#c5391e';
+      targetCtx.fillStyle = palette.accent;
       targetCtx.fill();
 
-      // Crisp center pivot pin
+      // Center pivot pin
       targetCtx.beginPath();
       targetCtx.arc(cx, cy, 3.2, 0, TAU);
-      targetCtx.fillStyle = '#f6ebe3';
+      targetCtx.fillStyle = palette.hubPin;
       targetCtx.fill();
 
       targetCtx.restore();
     }
 
     function renderWheelBuffer() {
+      const palette = getWheelPalette();
       const size = cssSize;
       const cx = size / 2;
       const cy = size / 2;
@@ -117,19 +160,20 @@
       const n = slices.length;
       const sliceAngle = TAU / n;
 
+      // Outer precision bezel
       bufferCtx.save();
       bufferCtx.beginPath();
       bufferCtx.arc(cx, cy, outerRadius + 8, 0, TAU);
-      bufferCtx.fillStyle = '#f6ebe3';
+      bufferCtx.fillStyle = palette.bezelFill;
       bufferCtx.fill();
-      bufferCtx.lineWidth = 2;
-      bufferCtx.strokeStyle = '#141211';
+      bufferCtx.lineWidth = 1.5;
+      bufferCtx.strokeStyle = palette.bezelStroke;
       bufferCtx.stroke();
 
       bufferCtx.beginPath();
       bufferCtx.arc(cx, cy, outerRadius, 0, TAU);
-      bufferCtx.lineWidth = 1.25;
-      bufferCtx.strokeStyle = 'rgba(20, 18, 17, 0.36)';
+      bufferCtx.lineWidth = 1;
+      bufferCtx.strokeStyle = palette.innerRimStroke;
       bufferCtx.stroke();
       bufferCtx.restore();
 
@@ -143,27 +187,27 @@
         bufferCtx.arc(cx, cy, outerRadius, start, end);
         bufferCtx.closePath();
 
-        bufferCtx.fillStyle = PAPER_TONES[i % PAPER_TONES.length];
+        bufferCtx.fillStyle = palette.slices[i % palette.slices.length];
         bufferCtx.fill();
 
         if (n <= 240 || i % 2 === 0) {
-          bufferCtx.lineWidth = n > 100 ? 0.55 : 1;
-          bufferCtx.strokeStyle = n > 100 ? 'rgba(20, 18, 17, 0.22)' : 'rgba(20, 18, 17, 0.26)';
+          bufferCtx.lineWidth = n > 100 ? 0.6 : 1;
+          bufferCtx.strokeStyle = n > 100 ? palette.dividerDense : palette.dividerSparse;
           bufferCtx.stroke();
         }
 
         if (n <= 48) {
           const mid = start + sliceAngle / 2;
           const worldAngle = mid + (POINTER_ANGLE - 0.5 * sliceAngle);
-          const flip = Math.cos(worldAngle) < 0 || Math.abs(Math.cos(worldAngle)) < 0.08 && Math.sin(worldAngle) > 0;
+          const flip = Math.cos(worldAngle) < 0 || (Math.abs(Math.cos(worldAngle)) < 0.08 && Math.sin(worldAngle) > 0);
           bufferCtx.translate(cx, cy);
           bufferCtx.rotate(flip ? mid + Math.PI : mid);
           bufferCtx.textBaseline = 'middle';
           bufferCtx.textAlign = 'center';
 
-          const fontSize = n <= 14 ? 18 : n <= 24 ? 14 : n <= 36 ? 11 : 8.5;
-          bufferCtx.font = `500 ${fontSize}px "Archivo Narrow", "Barlow Condensed", sans-serif`;
-          bufferCtx.fillStyle = '#141211';
+          const fontSize = n <= 14 ? 13.5 : n <= 24 ? 11 : n <= 36 ? 9 : 7.5;
+          bufferCtx.font = `600 ${fontSize}px ${WHEEL_FONT_STACK}`;
+          bufferCtx.fillStyle = palette.labelText;
 
           const innerPad = hubRadius + 16;
           const outerPad = outerRadius - 16;
@@ -177,8 +221,8 @@
             const midWord = Math.ceil(words.length / 2);
             const line1 = words.slice(0, midWord).join(' ');
             const line2 = truncateLabel(words.slice(midWord).join(' '), 16);
-            bufferCtx.fillText(line1, rx, -9, maxLabelWidth);
-            bufferCtx.fillText(line2, rx, 9, maxLabelWidth);
+            bufferCtx.fillText(line1, rx, -8, maxLabelWidth);
+            bufferCtx.fillText(line2, rx, 8, maxLabelWidth);
           } else {
             const label = truncateLabel(rawTitle, n <= 16 ? 22 : 18);
             bufferCtx.fillText(label, rx, 0, maxLabelWidth);
@@ -187,32 +231,32 @@
         bufferCtx.restore();
       }
 
-      // Clean minimal index ticks on the outer bezel at slice boundaries
+      // Outer bezel tick marks
       const tickCount = n <= 48 ? n : 48;
       const tickStep = TAU / tickCount;
       for (let i = 0; i < tickCount; i += 1) {
         const a = i * tickStep;
         bufferCtx.beginPath();
-        bufferCtx.moveTo(cx + Math.cos(a) * (outerRadius + 1), cy + Math.sin(a) * (outerRadius + 1));
+        bufferCtx.moveTo(cx + Math.cos(a) * (outerRadius + 1.5), cy + Math.sin(a) * (outerRadius + 1.5));
         bufferCtx.lineTo(cx + Math.cos(a) * (outerRadius + 5.5), cy + Math.sin(a) * (outerRadius + 5.5));
         bufferCtx.lineWidth = 1.1;
-        bufferCtx.strokeStyle = 'rgba(20, 18, 17, 0.55)';
+        bufferCtx.strokeStyle = palette.tickStroke;
         bufferCtx.stroke();
       }
     }
 
-    function drawEmptyWheel(cx, cy, radius) {
+    function drawEmptyWheel(cx, cy, radius, palette) {
       ctx.save();
       ctx.beginPath();
       ctx.arc(cx, cy, radius, 0, TAU);
-      ctx.fillStyle = '#f6ebe3';
+      ctx.fillStyle = palette.slices[0];
       ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = '#141211';
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = palette.bezelStroke;
       ctx.stroke();
 
-      ctx.fillStyle = '#5a5751';
-      ctx.font = '600 18px "Archivo Narrow", sans-serif';
+      ctx.fillStyle = palette.mutedText;
+      ctx.font = `600 15px ${WHEEL_FONT_STACK}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('No matching titles', cx, cy - 64);
@@ -220,6 +264,7 @@
     }
 
     function draw() {
+      const palette = getWheelPalette();
       const size = cssSize;
       const cx = size / 2;
       const cy = size / 2;
@@ -229,8 +274,8 @@
       ctx.clearRect(0, 0, size, size);
 
       if (slices.length === 0) {
-        drawEmptyWheel(cx, cy, outerRadius);
-        drawCenterLensHub(ctx, cx, cy, hubRadius);
+        drawEmptyWheel(cx, cy, outerRadius, palette);
+        drawCenterLensHub(ctx, cx, cy, hubRadius, 0, palette);
         return;
       }
 
@@ -251,15 +296,15 @@
         ctx.moveTo(cx, cy);
         ctx.arc(cx, cy, outerRadius, start, end);
         ctx.closePath();
-        ctx.fillStyle = `rgba(197, 57, 30, ${(0.12 + settleBoost * 0.16).toFixed(3)})`;
+        ctx.fillStyle = `rgba(${palette.accentRgbaBase}, ${(0.13 + settleBoost * 0.18).toFixed(3)})`;
         ctx.fill();
         ctx.lineWidth = 1.75;
-        ctx.strokeStyle = '#c5391e';
+        ctx.strokeStyle = palette.accent;
         ctx.stroke();
         ctx.restore();
       }
 
-      drawCenterLensHub(ctx, cx, cy, hubRadius, rotation);
+      drawCenterLensHub(ctx, cx, cy, hubRadius, rotation, palette);
     }
 
     function settleClapperToRest() {
@@ -287,7 +332,7 @@
         winnerLockFrame = null;
       }
       const start = performance.now();
-      const duration = 360;
+      const duration = 380;
       function frame(now) {
         const p = Math.min(1, (now - start) / duration);
         settleBoost = Math.sin(p * Math.PI);
@@ -304,8 +349,8 @@
     }
 
     function resize() {
-      const parentWidth = canvas.parentElement?.clientWidth || canvas.getBoundingClientRect().width || 442;
-      const parentHeight = canvas.parentElement?.clientHeight || canvas.getBoundingClientRect().height || 442;
+      const parentWidth = canvas.parentElement?.clientWidth || canvas.getBoundingClientRect().width || 440;
+      const parentHeight = canvas.parentElement?.clientHeight || canvas.getBoundingClientRect().height || 440;
       cssSize = Math.max(220, Math.round(Math.min(parentWidth, parentHeight)));
       dpr = Math.min(global.devicePixelRatio || 1, 2);
       canvas.width = cssSize * dpr;
@@ -313,6 +358,11 @@
       canvas.style.width = `${cssSize}px`;
       canvas.style.height = `${cssSize}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      renderWheelBuffer();
+      draw();
+    }
+
+    function refreshTheme() {
       renderWheelBuffer();
       draw();
     }
@@ -506,7 +556,7 @@
     }
     resize();
 
-    return { setSlices, spinToIndex, nudgeSettle, isSpinning, getActiveSlice, resize };
+    return { setSlices, spinToIndex, nudgeSettle, isSpinning, getActiveSlice, resize, refreshTheme };
   }
 
   global.CR = global.CR || {};

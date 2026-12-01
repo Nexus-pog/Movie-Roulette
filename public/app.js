@@ -62,6 +62,8 @@
     poolAllBtn: document.getElementById('pool-all-btn'),
     filterTiers: document.getElementById('filter-tiers'),
     filterSearch: document.getElementById('filter-search'),
+    searchClearBtn: document.getElementById('search-clear-btn'),
+    themeToggleBtn: document.getElementById('theme-toggle-btn'),
     eligibleCount: document.getElementById('eligible-count'),
     sessionBtn: document.getElementById('session-btn'),
     wheelShell: document.getElementById('wheel-shell'),
@@ -76,6 +78,8 @@
     tabQueue: document.getElementById('tab-queue'),
     tabArchive: document.getElementById('tab-archive'),
     tabBrowse: document.getElementById('tab-browse'),
+    ledgerTabIndicator: document.getElementById('ledger-tab-indicator'),
+    toastBanner: document.getElementById('toast-banner'),
     panelQueue: document.getElementById('panel-queue'),
     panelArchive: document.getElementById('panel-archive'),
     panelBrowse: document.getElementById('panel-browse'),
@@ -167,7 +171,8 @@
   let catalogById = new Map();
   let sessionState = { authenticated: false, session: null };
   let offlinePreviewSession = null;
-  let prefs = { muted: sound.isMuted(), watchRegion: 'US' };
+  let prefs = { muted: sound.isMuted(), watchRegion: 'US', theme: 'light' };
+  let toastTimer = null;
   let serverTimeOffsetMs = 0;
   let guestExcludedIds = new Set();
   let pendingSaveId = null;
@@ -226,8 +231,12 @@
     return SUPPORTED_WATCH_REGIONS.includes(upper) ? upper : 'US';
   }
 
+  function normalizeTheme(theme) {
+    return theme === 'dark' ? 'dark' : 'light';
+  }
+
   function loadPrefs() {
-    const defaults = { muted: sound.isMuted(), watchRegion: 'US' };
+    const defaults = { muted: sound.isMuted(), watchRegion: 'US', theme: 'light' };
     try {
       const raw = global.localStorage.getItem(PREFS_STORAGE_KEY);
       if (!raw) return defaults;
@@ -235,7 +244,8 @@
       if (!parsed || typeof parsed !== 'object') return defaults;
       const watchRegion = normalizeWatchRegion(parsed.watchRegion);
       const muted = typeof parsed.muted === 'boolean' ? parsed.muted : defaults.muted;
-      return { muted, watchRegion };
+      const theme = normalizeTheme(parsed.theme);
+      return { muted, watchRegion, theme };
     } catch {
       return defaults;
     }
@@ -245,11 +255,78 @@
     try {
       global.localStorage.setItem(
         PREFS_STORAGE_KEY,
-        JSON.stringify({ muted: Boolean(prefs.muted), watchRegion: prefs.watchRegion }),
+        JSON.stringify({
+          muted: Boolean(prefs.muted),
+          watchRegion: prefs.watchRegion,
+          theme: normalizeTheme(prefs.theme),
+        }),
       );
     } catch {
       // Ignore storage errors
     }
+  }
+
+  function applyTheme(nextTheme, { persist = false, refreshCanvas = true } = {}) {
+    const resolved = normalizeTheme(nextTheme);
+    prefs.theme = resolved;
+    document.documentElement.dataset.theme = resolved;
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', resolved === 'dark' ? '#000000' : '#f5f5f7');
+    }
+    if (els.themeToggleBtn) {
+      const isDark = resolved === 'dark';
+      els.themeToggleBtn.setAttribute('aria-pressed', String(isDark));
+      els.themeToggleBtn.setAttribute(
+        'aria-label',
+        isDark ? 'Switch to Light Appearance' : 'Switch to Dark Appearance',
+      );
+    }
+    if (persist) savePrefs();
+    if (refreshCanvas && typeof wheel?.refreshTheme === 'function') {
+      wheel.refreshTheme();
+    }
+  }
+
+  function syncSearchClearButton() {
+    if (!els.searchClearBtn || !els.filterSearch) return;
+    els.searchClearBtn.hidden = els.filterSearch.value.length === 0;
+  }
+
+  function showToast(message) {
+    if (!els.toastBanner || !message) return;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    els.toastBanner.textContent = message;
+    els.toastBanner.hidden = false;
+    if (global.gsap) {
+      global.gsap.fromTo(
+        els.toastBanner,
+        { opacity: 0, y: 12, scale: 0.96 },
+        { opacity: 1, y: 0, scale: 1, duration: 0.24, ease: 'power3.out', clearProps: 'transform' },
+      );
+    }
+    toastTimer = setTimeout(() => {
+      if (global.gsap) {
+        global.gsap.to(els.toastBanner, {
+          opacity: 0,
+          y: 8,
+          duration: 0.18,
+          ease: 'power2.in',
+          onComplete: () => {
+            if (els.toastBanner) {
+              els.toastBanner.hidden = true;
+              global.gsap.set(els.toastBanner, { clearProps: 'opacity,transform' });
+            }
+          },
+        });
+      } else {
+        els.toastBanner.hidden = true;
+      }
+      toastTimer = null;
+    }, 3400);
   }
 
   function getWatchRegion() {
@@ -306,8 +383,7 @@
       els.sessionFeedback.textContent = message;
       return;
     }
-    if (els.noteTitle) els.noteTitle.textContent = 'Action Notice';
-    if (els.noteSynopsis) els.noteSynopsis.textContent = message;
+    showToast(message);
   }
 
   function buildClientWatchLinks(item, region = getWatchRegion()) {
@@ -2242,7 +2318,15 @@
       { btn: els.tabBrowse, panel: els.panelBrowse },
     ].filter((t) => t.btn && t.panel);
 
-    tabs.forEach(({ btn, panel }) => {
+    const updateTabIndicator = (activeIndex) => {
+      if (!els.ledgerTabIndicator) return;
+      els.ledgerTabIndicator.style.transform = `translateX(${activeIndex * 100}%)`;
+    };
+
+    const initialIdx = Math.max(0, tabs.findIndex((t) => t.btn.classList.contains('active')));
+    updateTabIndicator(initialIdx);
+
+    tabs.forEach(({ btn, panel }, idx) => {
       btn.addEventListener('click', () => {
         if (btn.classList.contains('active')) return;
         tabs.forEach((t) => {
@@ -2254,6 +2338,7 @@
           t.panel.setAttribute('aria-hidden', String(!isTarget));
           t.panel.inert = !isTarget;
         });
+        updateTabIndicator(idx);
         motion.animateTabSwitch(panel);
       });
     });
@@ -2291,7 +2376,23 @@
 
     els.filterSearch?.addEventListener('input', () => {
       activeFilters.search = els.filterSearch.value;
+      syncSearchClearButton();
       renderPoolAndWheel(false);
+    });
+
+    els.searchClearBtn?.addEventListener('click', () => {
+      if (els.filterSearch) {
+        els.filterSearch.value = '';
+        els.filterSearch.focus();
+      }
+      activeFilters.search = '';
+      syncSearchClearButton();
+      renderPoolAndWheel(false);
+    });
+
+    els.themeToggleBtn?.addEventListener('click', () => {
+      const nextTheme = prefs.theme === 'dark' ? 'light' : 'dark';
+      applyTheme(nextTheme, { persist: true, refreshCanvas: true });
     });
 
     els.filterSubcategory?.addEventListener('change', () => {
@@ -2319,6 +2420,7 @@
       };
       if (els.filterSearch) els.filterSearch.value = '';
       if (els.filterSubcategory) els.filterSubcategory.value = 'all';
+      syncSearchClearButton();
       renderPoolFilterButtons();
       renderPoolAndWheel(false);
     });
@@ -2584,10 +2686,12 @@
   async function init() {
     purgeLegacySessionsStorage();
     prefs = loadPrefs();
+    applyTheme(prefs.theme, { persist: false, refreshCanvas: true });
     if (typeof prefs.muted === 'boolean' && prefs.muted !== sound.isMuted()) {
       sound.setMuted(prefs.muted);
     }
     syncRegionSelects(prefs.watchRegion);
+    syncSearchClearButton();
 
     renderMuteButton();
     renderSessionButton();

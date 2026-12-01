@@ -2,7 +2,7 @@
   /**
    * GSAP + ScrollTrigger Motion Controller for Cinema Roulette.
    * Intentionally bypasses prefers-reduced-motion: reduce per product specification
-   * so tactile analog choreography and full physics run unconditionally.
+   * so fluid Apple-style choreography and full physics run unconditionally.
    */
   function createMotionController() {
     const gsap = global.gsap;
@@ -23,42 +23,42 @@
       const wheelShellEl = document.getElementById('wheel-shell');
       const spinBtnEl = document.getElementById('spin-btn');
       const pills = gsap.utils.toArray('.filter-strip > *');
-      const rows = gsap.utils.toArray('#queue-list .ledger-row');
+      const cards = gsap.utils.toArray('.workspace-grid .studio-card');
 
+      if (cards.length > 0) {
+        gsap.from(cards, {
+          y: 12,
+          scale: 0.99,
+          duration: 0.48,
+          stagger: 0.06,
+          ease: 'power3.out',
+          clearProps: 'transform',
+        });
+      }
       if (wheelShellEl) {
         gsap.from(wheelShellEl, {
-          scale: 0.965,
-          rotate: -8,
-          duration: 0.55,
+          scale: 0.95,
+          rotate: -6,
+          duration: 0.56,
           ease: 'power3.out',
           clearProps: 'transform',
         });
       }
       if (pills.length > 0) {
         gsap.from(pills, {
-          y: 6,
-          duration: 0.36,
-          stagger: 0.025,
+          y: 5,
+          duration: 0.34,
+          stagger: 0.022,
           ease: 'power2.out',
           clearProps: 'transform',
         });
       }
       if (spinBtnEl) {
         gsap.from(spinBtnEl, {
-          y: 8,
+          y: 6,
           scale: 0.985,
           duration: 0.38,
-          delay: 0.08,
-          ease: 'power2.out',
-          clearProps: 'transform',
-        });
-      }
-      if (rows.length > 0) {
-        gsap.from(rows, {
-          y: 8,
-          duration: 0.35,
-          stagger: 0.05,
-          delay: 0.05,
+          delay: 0.06,
           ease: 'power2.out',
           clearProps: 'transform',
         });
@@ -72,10 +72,10 @@
       const appendixBlocks = gsap.utils.toArray('.appendix-block');
       if (appendixBlocks.length > 0) {
         gsap.from(appendixBlocks, {
-          y: 22,
-          opacity: 0.15,
-          duration: 0.52,
-          stagger: 0.08,
+          y: 18,
+          opacity: 0.2,
+          duration: 0.48,
+          stagger: 0.07,
           ease: 'power3.out',
           immediateRender: false,
           clearProps: 'transform,opacity',
@@ -90,11 +90,12 @@
       const indexRows = gsap.utils.toArray('.index-row');
       if (indexRows.length > 0) {
         gsap.from(indexRows, {
-          y: 14,
-          opacity: 0.2,
+          y: 16,
+          opacity: 0.25,
+          scale: 0.97,
           duration: 0.42,
-          stagger: 0.05,
-          ease: 'power2.out',
+          stagger: 0.045,
+          ease: 'power3.out',
           immediateRender: false,
           clearProps: 'transform,opacity',
           scrollTrigger: {
@@ -108,15 +109,15 @@
       const colophon = document.querySelector('.broadsheet-colophon');
       if (colophon) {
         gsap.from(colophon, {
-          y: 14,
-          opacity: 0.2,
-          duration: 0.4,
+          y: 10,
+          opacity: 0.25,
+          duration: 0.36,
           ease: 'power2.out',
           immediateRender: false,
           clearProps: 'transform,opacity',
           scrollTrigger: {
             trigger: colophon,
-            start: 'top 96%',
+            start: 'top 97%',
             once: true,
           },
         });
@@ -134,13 +135,13 @@
       if (rows.length > 0) {
         gsap.fromTo(
           rows,
-          { opacity: 0.15, y: 10 },
+          { opacity: 0.15, y: 8 },
           {
             opacity: 1,
             y: 0,
-            duration: 0.28,
-            stagger: 0.032,
-            ease: 'power2.out',
+            duration: 0.26,
+            stagger: 0.028,
+            ease: 'power3.out',
             clearProps: 'transform,opacity',
           },
         );
@@ -153,13 +154,13 @@
       if (targets.length === 0) return;
       gsap.fromTo(
         targets,
-        { opacity: 0.15, y: 12 },
+        { opacity: 0.15, y: 10 },
         {
           opacity: 1,
           y: 0,
           duration: 0.32,
-          stagger: 0.04,
-          ease: 'power2.out',
+          stagger: 0.035,
+          ease: 'power3.out',
           clearProps: 'transform,opacity',
         },
       );
@@ -169,12 +170,12 @@
       if (!wheelShellEl || !hasGsap) return;
       gsap.fromTo(
         wheelShellEl,
-        { scale: 0.985, rotate: -1.8 },
+        { scale: 0.985, rotate: -1.6 },
         {
           scale: 1,
           rotate: 0,
-          duration: 0.34,
-          ease: 'back.out(1.8)',
+          duration: 0.32,
+          ease: 'back.out(1.6)',
           clearProps: 'transform',
         },
       );
@@ -185,22 +186,22 @@
       if (spinBtnEl) {
         gsap.fromTo(
           spinBtnEl,
-          { scale: 0.965 },
-          { scale: 1, duration: 0.3, ease: 'back.out(2.2)', clearProps: 'transform' },
+          { scale: 0.96 },
+          { scale: 1, duration: 0.28, ease: 'back.out(2)', clearProps: 'transform' },
         );
       }
       if (wheelShellEl) {
         gsap.fromTo(
           wheelShellEl,
           { scale: 1 },
-          { scale: 1.024, duration: 0.24, yoyo: true, repeat: 1, ease: 'power2.out', clearProps: 'transform' },
+          { scale: 1.022, duration: 0.22, yoyo: true, repeat: 1, ease: 'power2.out', clearProps: 'transform' },
         );
       }
       if (hubBtnEl) {
         gsap.fromTo(
           hubBtnEl,
-          { scale: 0.88, rotate: -22 },
-          { scale: 1, rotate: 0, duration: 0.38, ease: 'back.out(2.4)', clearProps: 'transform' },
+          { scale: 0.9, rotate: -18 },
+          { scale: 1, rotate: 0, duration: 0.36, ease: 'back.out(2.2)', clearProps: 'transform' },
         );
       }
     }
@@ -210,8 +211,8 @@
       if (needleReadoutEl) {
         gsap.fromTo(
           needleReadoutEl,
-          { scale: 0.975, y: 2 },
-          { scale: 1.02, y: 0, duration: 0.2, yoyo: true, repeat: 1, ease: 'power2.out', clearProps: 'transform' },
+          { scale: 0.98, y: 2 },
+          { scale: 1.015, y: 0, duration: 0.2, yoyo: true, repeat: 1, ease: 'power2.out', clearProps: 'transform' },
         );
       }
       if (programNoteEl) {
@@ -219,13 +220,13 @@
         if (items.length > 0) {
           gsap.fromTo(
             items,
-            { opacity: 0.25, y: 7 },
+            { opacity: 0.25, y: 6 },
             {
               opacity: 1,
               y: 0,
               duration: 0.28,
-              stagger: 0.045,
-              ease: 'power2.out',
+              stagger: 0.04,
+              ease: 'power3.out',
               clearProps: 'transform,opacity',
             },
           );
@@ -238,8 +239,8 @@
       const sheet = dialogEl.querySelector('.dialog-sheet');
       gsap.fromTo(
         dialogEl,
-        { opacity: 0, y: 20, scale: 0.94 },
-        { opacity: 1, y: 0, scale: 1, duration: 0.38, ease: 'power3.out', clearProps: 'transform' },
+        { opacity: 0, y: 18, scale: 0.96 },
+        { opacity: 1, y: 0, scale: 1, duration: 0.34, ease: 'power3.out', clearProps: 'transform' },
       );
       if (sheet) {
         const candidates = sheet.querySelectorAll(
@@ -251,14 +252,14 @@
         if (revealTargets.length > 0) {
           gsap.fromTo(
             revealTargets,
-            { opacity: 0, y: 12 },
+            { opacity: 0, y: 10 },
             {
               opacity: 1,
               y: 0,
-              duration: 0.34,
-              delay: 0.06,
-              stagger: 0.045,
-              ease: 'power2.out',
+              duration: 0.3,
+              delay: 0.04,
+              stagger: 0.035,
+              ease: 'power3.out',
               clearProps: 'transform,opacity',
             },
           );
@@ -272,8 +273,8 @@
         gsap.to(dialogEl, {
           opacity: 0,
           y: 10,
-          scale: 0.975,
-          duration: 0.19,
+          scale: 0.97,
+          duration: 0.18,
           ease: 'power2.in',
           onComplete: () => {
             gsap.set(dialogEl, { clearProps: 'opacity,transform' });
@@ -287,8 +288,8 @@
       if (!rowEl || !hasGsap) return;
       gsap.fromTo(
         rowEl,
-        { opacity: 0, y: -10, scale: 0.985 },
-        { opacity: 1, y: 0, scale: 1, duration: 0.32, ease: 'power3.out', clearProps: 'transform' },
+        { opacity: 0, y: -8, scale: 0.985 },
+        { opacity: 1, y: 0, scale: 1, duration: 0.3, ease: 'power3.out', clearProps: 'transform' },
       );
     }
 
@@ -316,7 +317,7 @@
       const counter = { val: current };
       gsap.to(counter, {
         val: target,
-        duration: 0.16,
+        duration: 0.18,
         ease: 'power2.out',
         overwrite: 'auto',
         onUpdate: () => {
@@ -334,13 +335,13 @@
       if (targets.length === 0) return;
       gsap.fromTo(
         targets,
-        { opacity: 0, y: 8 },
+        { opacity: 0, y: 6 },
         {
           opacity: 1,
           y: 0,
           duration: 0.24,
-          stagger: 0.025,
-          ease: 'power2.out',
+          stagger: 0.02,
+          ease: 'power3.out',
           clearProps: 'transform,opacity',
         },
       );
@@ -356,11 +357,11 @@
       if (targets.length === 0) return;
       gsap.fromTo(
         targets,
-        { scale: 0.78 },
+        { scale: 0.75 },
         {
           keyframes: [
-            { scale: 1.18, duration: 0.14, ease: 'power2.out' },
-            { scale: 1, duration: 0.14, ease: 'power2.inOut' },
+            { scale: 1.2, duration: 0.14, ease: 'power2.out' },
+            { scale: 1, duration: 0.15, ease: 'power2.inOut' },
           ],
           stagger: 0.03,
           clearProps: 'transform',
