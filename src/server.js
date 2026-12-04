@@ -20,6 +20,23 @@ import {
   normalizeRegion,
   createWatchProviderService,
 } from './watchProviders.js';
+import {
+  clampBatchQuota,
+  loadRecommendationsState,
+  saveRecommendationsState,
+  checkRecommendationDuplicate,
+  addPendingRecommendation,
+  applyBatchSync,
+  reconcileRecommendations,
+  removeRecommendation,
+  buildEffectiveCatalog,
+  buildRecommendationsMeta,
+  VALID_TYPES,
+} from './recommendations.js';
+import {
+  createAutofillRateLimiter,
+  createGeminiAutofillService,
+} from './geminiAutofill.js';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -68,7 +85,7 @@ export function filterCatalog(items, filters = {}) {
 
     if (subcategory !== 'all' && item.subcategory !== subcategory) return false;
     if (query) {
-      const haystack = `${item.title} ${item.year} ${item.language} ${item.synopsis} ${item.subcategory}`.toLowerCase();
+      const haystack = `${item.title} ${item.year} ${item.language} ${item.synopsis} ${item.subcategory} ${item.recommendedBy || ''}`.toLowerCase();
       if (!haystack.includes(query)) return false;
     }
     return true;
@@ -192,8 +209,19 @@ async function readJsonBody(req) {
   return parsed;
 }
 
-function pickRandomEligibleTitle(items, filters, excludedIds) {
-  const eligible = filterCatalog(items, filters || {}).filter(
+function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
+  const mode = filters?.mode;
+  if (mode !== undefined && mode !== 'all' && mode !== 'recommended') {
+    const err = new Error('Invalid filter mode.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const sourceItems =
+    mode === 'recommended' ? effectiveCatalog.recommendedItems : effectiveCatalog.items;
+  if (mode === 'recommended' && sourceItems.length === 0) {
+    return null;
+  }
+  const eligible = filterCatalog(sourceItems, filters || {}).filter(
     (item) => !excludedIds.has(item.id),
   );
   if (eligible.length === 0) {
@@ -207,29 +235,43 @@ function pickRandomEligibleTitle(items, filters, excludedIds) {
  * @param {{
  *   catalogPath: string,
  *   statePath: string,
+ *   recommendationsPath?: string,
  *   sessionsDir?: string,
  *   authSecret?: string,
  *   publicDir: string,
  *   tmdbApiKey?: string,
  *   defaultWatchRegion?: string,
+ *   geminiApiKey?: string,
+ *   geminiModel?: string,
+ *   recommendationBatchQuota?: number | string,
  *   loginRateLimit?: { maxAttempts?: number, windowMs?: number },
+ *   autofillRateLimit?: { maxAttempts?: number, windowMs?: number },
  *   watchProviderService?: { resolveWhereToWatch: (item: object, region?: string) => Promise<object> },
+ *   geminiAutofillService?: { isConfigured: () => boolean, autofillTitle: (input: object) => Promise<object> },
  * }} options
  */
 export function createAppHandler({
   catalogPath,
   statePath,
+  recommendationsPath,
   sessionsDir,
   authSecret,
   publicDir,
   tmdbApiKey,
   defaultWatchRegion,
+  geminiApiKey,
+  geminiModel,
+  recommendationBatchQuota,
   loginRateLimit,
+  autofillRateLimit,
   watchProviderService,
+  geminiAutofillService,
 }) {
   const catalog = parseRecommendations(catalogPath);
-  const itemById = new Map(catalog.items.map((i) => [i.id, i]));
   const resolvedPublicDir = path.resolve(publicDir);
+  const resolvedRecommendationsPath =
+    recommendationsPath ||
+    path.join(path.dirname(path.resolve(statePath)), 'recommendations.json');
   const resolvedSessionsDir =
     sessionsDir || path.join(path.dirname(path.resolve(statePath)), 'sessions');
   const sessionManager = createSessionManager({
@@ -240,6 +282,15 @@ export function createAppHandler({
   const providerService =
     watchProviderService || createWatchProviderService({ apiKey: tmdbApiKey || '' });
   const fallbackRegion = normalizeRegion(defaultWatchRegion, 'US');
+  const batchQuota = clampBatchQuota(recommendationBatchQuota);
+  const autofillService =
+    geminiAutofillService ||
+    createGeminiAutofillService({
+      apiKey: geminiApiKey || '',
+      model: geminiModel || 'gemini-4-hydrogen',
+      subcategories: catalog.subcategories,
+    });
+  const autofillLimiter = createAutofillRateLimiter(autofillRateLimit);
 
   let legacyStateLock = Promise.resolve();
   function serializeLegacyState(fn) {
@@ -249,6 +300,34 @@ export function createAppHandler({
       () => {},
     );
     return run;
+  }
+
+  let recStateLock = Promise.resolve();
+  function serializeRecommendationsState(fn) {
+    const run = recStateLock.then(fn, fn);
+    recStateLock = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
+  function loadAndReconcileRecSync(nowMs = Date.now()) {
+    const loaded = loadRecommendationsState(resolvedRecommendationsPath);
+    const { state, changed } = reconcileRecommendations(loaded, catalog, nowMs, batchQuota);
+    if (changed) {
+      saveRecommendationsState(resolvedRecommendationsPath, state);
+    }
+    return state;
+  }
+
+  function getFreshRecommendationsContext(nowMs = Date.now()) {
+    return serializeRecommendationsState(() => {
+      const recState = loadAndReconcileRecSync(nowMs);
+      const effectiveCatalog = buildEffectiveCatalog(catalog, recState);
+      const meta = buildRecommendationsMeta(recState, batchQuota, nowMs);
+      return { recState, effectiveCatalog, meta };
+    });
   }
 
   function getFreshState(nowMs = Date.now()) {
@@ -274,7 +353,8 @@ export function createAppHandler({
     if (!session) return;
 
     const body = await readJsonBody(req);
-    if (typeof body.id !== 'string' || !itemById.has(body.id)) {
+    const { effectiveCatalog } = await getFreshRecommendationsContext(now);
+    if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
       return sendJson(res, 400, { error: 'Invalid title id.' });
     }
 
@@ -309,7 +389,144 @@ export function createAppHandler({
       }
 
       if (req.method === 'GET' && pathname === '/api/catalog') {
-        return sendJson(res, 200, catalog);
+        const now = Date.now();
+        const { effectiveCatalog, meta } = await getFreshRecommendationsContext(now);
+        return sendJson(res, 200, {
+          items: effectiveCatalog.items,
+          recommendedItems: effectiveCatalog.recommendedItems,
+          parts: effectiveCatalog.parts,
+          subcategories: effectiveCatalog.subcategories,
+          recommendationsMeta: meta,
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/recommendations') {
+        const now = Date.now();
+        const { recState, meta } = await getFreshRecommendationsContext(now);
+        return sendJson(res, 200, {
+          ...recState,
+          quota: meta.quota,
+          nextSyncAt: meta.nextSyncAt,
+          geminiConfigured: autofillService.isConfigured(),
+          serverNow: now,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/recommendations/autofill') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+        if (!rawTitle || rawTitle.length > 120) {
+          return sendJson(res, 400, { error: 'Title is required (1–120 characters).' });
+        }
+        const yearHint = typeof body.yearHint === 'string' ? body.yearHint.trim().slice(0, 24) : '';
+        const typeHint =
+          typeof body.typeHint === 'string' && VALID_TYPES.includes(body.typeHint)
+            ? body.typeHint
+            : 'movie';
+
+        const now = Date.now();
+        const limitCheck = autofillLimiter.checkAndRecord(getClientIp(req), now);
+        if (!limitCheck.allowed) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Too many auto-fill requests. Please wait a moment and try again.' },
+            { 'Retry-After': String(Math.ceil(limitCheck.retryAfterMs / 1000)) },
+          );
+        }
+
+        const result = await autofillService.autofillTitle({
+          title: rawTitle,
+          yearHint,
+          typeHint,
+        });
+        const { recState } = await getFreshRecommendationsContext(now);
+        const duplicateStatus = checkRecommendationDuplicate(
+          result.draft || { title: rawTitle, year: yearHint },
+          recState,
+          catalog,
+        );
+        return sendJson(res, 200, { ...result, duplicateStatus, serverNow: now });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/recommendations/check-duplicate') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        if (typeof body.title !== 'string') {
+          return sendJson(res, 400, { error: 'Title must be a string.' });
+        }
+        const now = Date.now();
+        const { recState } = await getFreshRecommendationsContext(now);
+        const duplicateStatus = checkRecommendationDuplicate(
+          { title: body.title, year: typeof body.year === 'string' ? body.year : '' },
+          recState,
+          catalog,
+        );
+        return sendJson(res, 200, { duplicateStatus, serverNow: now });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/recommendations') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const now = Date.now();
+        const outcome = await serializeRecommendationsState(() => {
+          const recState = loadAndReconcileRecSync(now);
+          const added = addPendingRecommendation(recState, body, catalog, now, batchQuota);
+          saveRecommendationsState(resolvedRecommendationsPath, added.state);
+          const meta = buildRecommendationsMeta(added.state, batchQuota, now);
+          return {
+            accepted: added.accepted,
+            autoSynced: added.autoSynced,
+            duplicateOfCatalog: added.duplicateOfCatalog,
+            state: added.state,
+            catalogMeta: meta,
+          };
+        });
+        return sendJson(res, 201, { ...outcome, serverNow: now });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/recommendations/sync') {
+        requireJsonContentType(req);
+        await readJsonBody(req);
+        const now = Date.now();
+        const outcome = await serializeRecommendationsState(() => {
+          const recState = loadAndReconcileRecSync(now);
+          const synced = applyBatchSync(recState, catalog, now);
+          if (synced.changed) {
+            saveRecommendationsState(resolvedRecommendationsPath, synced.state);
+          }
+          const meta = buildRecommendationsMeta(synced.state, batchQuota, now);
+          return {
+            syncedCount: synced.syncedCount,
+            state: synced.state,
+            catalogMeta: meta,
+          };
+        });
+        return sendJson(res, 200, { ...outcome, serverNow: now });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/recommendations/remove') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const hasPendingId = typeof body.pendingId === 'string' && body.pendingId.trim().length > 0;
+        const hasId = typeof body.id === 'string' && body.id.trim().length > 0;
+        if (!hasPendingId && !hasId) {
+          return sendJson(res, 400, { error: 'Provide pendingId or id to remove.' });
+        }
+        const now = Date.now();
+        const outcome = await serializeRecommendationsState(() => {
+          const recState = loadAndReconcileRecSync(now);
+          const rem = removeRecommendation(recState, { pendingId: body.pendingId, id: body.id });
+          if (!rem.removed) return null;
+          saveRecommendationsState(resolvedRecommendationsPath, rem.state);
+          const meta = buildRecommendationsMeta(rem.state, batchQuota, now);
+          return { removed: true, state: rem.state, catalogMeta: meta };
+        });
+        if (!outcome) {
+          return sendJson(res, 404, { error: 'Recommendation not found.' });
+        }
+        return sendJson(res, 200, { ...outcome, serverNow: now });
       }
 
       if (req.method === 'GET' && pathname === '/api/state') {
@@ -337,10 +554,15 @@ export function createAppHandler({
         const now = Date.now();
         const isStateless = body.stateless === true;
         const callerExcluded = Array.isArray(body.excludeIds) ? body.excludeIds : [];
+        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         if (isStateless) {
-          const selected = pickRandomEligibleTitle(catalog.items, body.filters, new Set(callerExcluded));
+          const selected = pickRandomEligibleTitle(effectiveCatalog, body.filters, new Set(callerExcluded));
           if (!selected) {
-            return sendJson(res, 400, { error: 'No eligible titles match the current filters.' });
+            const msg =
+              body.filters?.mode === 'recommended' && effectiveCatalog.recommendedItems.length === 0
+                ? 'No active friend recommendations are unlocked yet.'
+                : 'No eligible titles match the current filters.';
+            return sendJson(res, 400, { error: msg });
           }
           return sendJson(res, 200, {
             selected,
@@ -356,7 +578,7 @@ export function createAppHandler({
             ...currentState.archived.map((e) => e.id),
             ...callerExcluded,
           ]);
-          const selected = pickRandomEligibleTitle(catalog.items, body.filters, excluded);
+          const selected = pickRandomEligibleTitle(effectiveCatalog, body.filters, excluded);
           if (!selected) return null;
           const nextState = addSelection(currentState, selected.id, now);
           saveState(statePath, nextState);
@@ -372,10 +594,11 @@ export function createAppHandler({
       if (req.method === 'POST' && pathname === '/api/restore') {
         requireJsonContentType(req);
         const body = await readJsonBody(req);
-        if (typeof body.id !== 'string' || !itemById.has(body.id)) {
+        const now = Date.now();
+        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
+        if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
-        const now = Date.now();
         const nextState = await serializeLegacyState(() => {
           const updated = restoreItem(getFreshState(now), body.id);
           saveState(statePath, updated);
@@ -387,10 +610,11 @@ export function createAppHandler({
       if (req.method === 'POST' && pathname === '/api/archive-now') {
         requireJsonContentType(req);
         const body = await readJsonBody(req);
-        if (typeof body.id !== 'string' || !itemById.has(body.id)) {
+        const now = Date.now();
+        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
+        if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
-        const now = Date.now();
         const nextState = await serializeLegacyState(() => {
           const updated = archiveNow(getFreshState(now), body.id, now);
           saveState(statePath, updated);
@@ -475,6 +699,7 @@ export function createAppHandler({
           return sendJson(res, 400, { error: 'Invalid filters object.' });
         }
 
+        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         let selected = null;
         const updatedSession = await sessionManager.mutateSessionState(
           session.id,
@@ -483,9 +708,13 @@ export function createAppHandler({
               ...currentState.activeQueue.map((e) => e.id),
               ...currentState.archived.map((e) => e.id),
             ]);
-            const picked = pickRandomEligibleTitle(catalog.items, body.filters, excluded);
+            const picked = pickRandomEligibleTitle(effectiveCatalog, body.filters, excluded);
             if (!picked) {
-              const err = new Error('No eligible titles match the current filters.');
+              const msg =
+                body.filters?.mode === 'recommended' && effectiveCatalog.recommendedItems.length === 0
+                  ? 'No active friend recommendations are unlocked yet.'
+                  : 'No eligible titles match the current filters.';
+              const err = new Error(msg);
               err.statusCode = 400;
               throw err;
             }
@@ -523,7 +752,8 @@ export function createAppHandler({
 
       if (req.method === 'GET' && pathname === '/api/where-to-watch') {
         const id = reqUrl.searchParams.get('id');
-        if (!id || !itemById.has(id)) {
+        const { effectiveCatalog } = await getFreshRecommendationsContext(Date.now());
+        if (!id || !effectiveCatalog.allItemsById.has(id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
 
@@ -534,7 +764,10 @@ export function createAppHandler({
         }
         const targetRegion = trimmedRegion ? validateRegion(trimmedRegion) : fallbackRegion;
 
-        const result = await providerService.resolveWhereToWatch(itemById.get(id), targetRegion);
+        const result = await providerService.resolveWhereToWatch(
+          effectiveCatalog.allItemsById.get(id),
+          targetRegion,
+        );
         return sendJson(res, 200, result);
       }
 
@@ -626,6 +859,9 @@ export function createRuntimeHandler() {
   const statePath = process.env.STATE_PATH
     ? path.resolve(process.env.STATE_PATH)
     : path.join(dataDir, 'state.json');
+  const recommendationsPath = process.env.RECOMMENDATIONS_PATH
+    ? path.resolve(process.env.RECOMMENDATIONS_PATH)
+    : path.join(dataDir, 'recommendations.json');
   const sessionsDir = process.env.SESSIONS_DIR
     ? path.resolve(process.env.SESSIONS_DIR)
     : path.join(dataDir, 'sessions');
@@ -633,11 +869,15 @@ export function createRuntimeHandler() {
   return createAppHandler({
     catalogPath: resolveBundledPath('underrated_recommendations.txt'),
     statePath,
+    recommendationsPath,
     sessionsDir,
     authSecret: process.env.SESSION_SECRET || undefined,
     publicDir: resolveBundledPath('public'),
     tmdbApiKey: process.env.TMDB_API_KEY || '',
     defaultWatchRegion: process.env.WATCH_REGION || 'US',
+    geminiApiKey: process.env.GEMINI_API_KEY || '',
+    geminiModel: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
+    recommendationBatchQuota: process.env.RECOMMENDATION_BATCH_QUOTA,
   });
 }
 

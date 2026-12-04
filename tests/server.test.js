@@ -702,3 +702,248 @@ describe('HTTP API', () => {
     assert.equal(replaySpinRes.status, 401);
   });
 });
+
+describe('Friend Recommendations HTTP API', () => {
+  let server;
+  afterEach(
+    () =>
+      new Promise((resolve) => {
+        if (!server) return resolve();
+        server.closeAllConnections?.();
+        server.close(resolve);
+      }),
+  );
+
+  async function startRecServer(extraOptions = {}) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-rec-api-'));
+    const statePath = path.join(tmpDir, 'state.json');
+    const recommendationsPath = path.join(tmpDir, 'recommendations.json');
+    const publicDir = path.join(tmpDir, 'public');
+    fs.mkdirSync(publicDir, { recursive: true });
+    fs.writeFileSync(path.join(publicDir, 'index.html'), '<!doctype html><title>Test</title>', 'utf8');
+
+    server = createAppServer({
+      catalogPath: path.resolve('underrated_recommendations.txt'),
+      statePath,
+      recommendationsPath,
+      publicDir,
+      ...extraOptions,
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    return { base: `http://127.0.0.1:${port}`, recommendationsPath, tmpDir };
+  }
+
+  it('supports autofill with rate limiting, duplicate checking, batch sync, and Recommended wheel spins', async () => {
+    const mockGemini = {
+      isConfigured: () => true,
+      autofillTitle: async ({ title }) => ({
+        available: true,
+        found: true,
+        failed: false,
+        reason: null,
+        draft: {
+          title,
+          year: title === 'Cure' ? '1997' : '2026',
+          language: title === 'Cure' ? 'Japanese' : 'English',
+          type: 'movie',
+          tier: 'underrated',
+          subcategory: 'Mystery',
+          synopsis: `Verified synopsis for ${title}.`,
+        },
+      }),
+    };
+
+    const { base, recommendationsPath } = await startRecServer({
+      geminiAutofillService: mockGemini,
+      autofillRateLimit: { maxAttempts: 2, windowMs: 60_000 },
+    });
+
+    const initialRecRes = await fetch(`${base}/api/recommendations`);
+    assert.equal(initialRecRes.status, 200);
+    const initialRec = await initialRecRes.json();
+    assert.equal(initialRec.pending.length, 0);
+    assert.equal(initialRec.active.length, 0);
+    assert.equal(initialRec.quota, 5);
+    assert.equal(initialRec.geminiConfigured, true);
+
+    // Spinning recommended mode while locked/empty fails cleanly with 400
+    const emptyRecSpin = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stateless: true, filters: { mode: 'recommended' } }),
+    });
+    assert.equal(emptyRecSpin.status, 400);
+
+    // Autofill returns draft + catalog duplicate detection and honors IP rate limit
+    const af1 = await fetch(`${base}/api/recommendations/autofill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Cure' }),
+    });
+    assert.equal(af1.status, 200);
+    const af1Data = await af1.json();
+    assert.equal(af1Data.duplicateStatus.kind, 'catalog');
+    assert.equal(af1Data.duplicateStatus.match.id, '022');
+
+    const af2 = await fetch(`${base}/api/recommendations/autofill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Skyfall Midnight Test' }),
+    });
+    assert.equal(af2.status, 200);
+    assert.equal((await af2.json()).duplicateStatus.kind, 'none');
+
+    const af3 = await fetch(`${base}/api/recommendations/autofill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Another' }),
+    });
+    assert.equal(af3.status, 429);
+
+    // Accept #022 Cure + brand-new film into Pending
+    const post1 = await fetch(`${base}/api/recommendations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Cure',
+        year: '1997',
+        language: 'Japanese',
+        type: 'movie',
+        tier: 'underrated',
+        subcategory: 'Mystery',
+        synopsis: 'Hypnotic detective thriller.',
+        recommendedBy: 'Maya',
+        autofillSource: 'gemini',
+      }),
+    });
+    assert.equal(post1.status, 201);
+    const p1Data = await post1.json();
+    assert.equal(p1Data.duplicateOfCatalog, true);
+    assert.equal(p1Data.autoSynced, false);
+
+    // Duplicate in Pending returns 409
+    const dupRes = await fetch(`${base}/api/recommendations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Cure', year: '1997', synopsis: 'Duplicate' }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    const post2 = await fetch(`${base}/api/recommendations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Skyfall Midnight Test',
+        year: '2026',
+        synopsis: 'Original friend pick.',
+        recommendedBy: 'Leo',
+      }),
+    });
+    assert.equal(post2.status, 201);
+
+    // Manual Sync Now processes both
+    const syncRes = await fetch(`${base}/api/recommendations/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(syncRes.status, 200);
+    const syncData = await syncRes.json();
+    assert.equal(syncData.syncedCount, 2);
+
+    // Catalog reflects suppression of #022 and dual inclusion of rec-001
+    const catData = await (await fetch(`${base}/api/catalog`)).json();
+    assert.equal(catData.items.some((i) => i.id === '022'), false);
+    assert.equal(catData.items.some((i) => i.id === 'rec-001'), true);
+    assert.equal(catData.recommendedItems.length, 2);
+    assert.equal(catData.recommendedItems.some((i) => i.id === '022'), true);
+    assert.equal(catData.recommendedItems.some((i) => i.id === 'rec-001'), true);
+
+    // Spin in recommended mode picks only from recommendedItems
+    const recSpinRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stateless: true,
+        filters: { mode: 'recommended' },
+        excludeIds: ['022'],
+      }),
+    });
+    assert.equal(recSpinRes.status, 200);
+    assert.equal((await recSpinRes.json()).selected.id, 'rec-001');
+
+    // Private session spin + archive + rate + where-to-watch work with rec-001
+    const reg = await fetch(`${base}/api/sessions/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'friend-picks', password: 'strong-password-1' }),
+    });
+    const cookie = reg.headers.get('set-cookie').split(';')[0];
+
+    const sessSpin = await fetch(`${base}/api/sessions/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ filters: { mode: 'recommended', search: 'Leo' } }),
+    });
+    assert.equal(sessSpin.status, 200);
+    assert.equal((await sessSpin.json()).selected.id, 'rec-001');
+
+    const wtwRes = await fetch(`${base}/api/where-to-watch?id=rec-001&region=US`);
+    assert.equal(wtwRes.status, 200);
+    assert.equal((await wtwRes.json()).id, 'rec-001');
+
+    // Remove #022 restores it to normal catalog; removing rec-001 retires it cleanly
+    const remCatRes = await fetch(`${base}/api/recommendations/remove`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: '022' }),
+    });
+    assert.equal(remCatRes.status, 200);
+
+    const remCustomRes = await fetch(`${base}/api/recommendations/remove`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'rec-001' }),
+    });
+    assert.equal(remCustomRes.status, 200);
+
+    const catAfterRem = await (await fetch(`${base}/api/catalog`)).json();
+    assert.equal(catAfterRem.items.some((i) => i.id === '022'), true);
+    assert.equal(catAfterRem.items.some((i) => i.id === 'rec-001'), false);
+    assert.equal(catAfterRem.recommendedItems.length, 0);
+
+    // Retired rec-001 still resolves for existing session archive/watch lookup
+    const archRes = await fetch(`${base}/api/sessions/archive-now`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ id: 'rec-001', rating: 5, note: 'Great rec!' }),
+    });
+    assert.equal(archRes.status, 200);
+
+    // Verify stale 24h pending batch reconciles automatically on catalog read
+    const oldTs = Date.now() - (25 * 60 * 60 * 1000);
+    const savedRaw = JSON.parse(fs.readFileSync(recommendationsPath, 'utf8'));
+    savedRaw.pending = [
+      {
+        pendingId: 'pend-old',
+        title: 'Delayed 24h Indie',
+        year: '2025',
+        language: 'English',
+        type: 'movie',
+        tier: 'underrated',
+        subcategory: 'Drama',
+        synopsis: 'Waited 24 hours.',
+        recommendedBy: 'Sam',
+        acceptedAt: oldTs,
+        autofillSource: 'manual',
+      },
+    ];
+    savedRaw.batchWindowStartedAt = oldTs;
+    fs.writeFileSync(recommendationsPath, JSON.stringify(savedRaw), 'utf8');
+
+    const catAfter24h = await (await fetch(`${base}/api/catalog`)).json();
+    assert.equal(catAfter24h.recommendedItems.some((i) => i.title === 'Delayed 24h Indie'), true);
+    assert.equal(catAfter24h.recommendationsMeta.pendingCount, 0);
+  });
+});
