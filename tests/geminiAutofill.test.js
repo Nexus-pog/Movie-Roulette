@@ -157,4 +157,52 @@ describe('geminiAutofill service', () => {
     assert.ok(blocked.retryAfterMs > 0);
     assert.equal(limiter.checkAndRecord('5.6.7.8', 3000).allowed, true);
   });
+
+  it('falls back to gemini-3.5-flash-lite when primary model returns transient 503 or 429', async () => {
+    const modelsTried = [];
+    const service = createGeminiAutofillService({
+      apiKey: 'test-key',
+      model: 'gemini-4-hydrogen',
+      fetchImpl: async (_url, options) => {
+        const parsedBody = JSON.parse(options.body);
+        modelsTried.push(parsedBody.model);
+        if (parsedBody.model === 'gemini-4-hydrogen') {
+          return { ok: false, status: 503 };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            steps: [
+              {
+                type: 'model_output',
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      found: true,
+                      title: 'Cure',
+                      year: '1997',
+                      language: 'Japanese (English Subtitles)',
+                      type: 'movie',
+                      tier: 'essential',
+                      subcategory: 'Psychological Thriller',
+                      synopsis: 'A Tokyo detective investigates strange hypnotic crimes.',
+                    }),
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    const res = await service.autofillTitle({ title: 'Cure', yearHint: '1997', typeHint: 'movie' });
+    assert.deepEqual(modelsTried, ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+    assert.equal(res.available, true);
+    assert.equal(res.found, true);
+    assert.equal(res.failed, false);
+    assert.equal(res.draft.title, 'Cure');
+  });
 });

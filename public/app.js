@@ -3210,7 +3210,14 @@
       }
 
       if (res.failed) {
-        openManualReviewPanel('Gemini could not respond right now — fill or edit details manually below.');
+        const busy = res.reason === 'gemini_http_503' || res.reason === 'gemini_http_429';
+        const authErr = res.reason === 'gemini_http_401' || res.reason === 'gemini_http_403';
+        const msg = busy
+          ? 'Gemini is temporarily busy (high demand) — try again in a moment or fill details manually below.'
+          : authErr
+            ? 'Gemini API key was rejected — check GEMINI_API_KEY in .env or fill details manually below.'
+            : 'Gemini could not respond right now — fill or edit details manually below.';
+        openManualReviewPanel(msg);
         return;
       }
 
