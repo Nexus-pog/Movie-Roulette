@@ -301,6 +301,26 @@ export function checkRecommendationDuplicate(candidate, recState, baseCatalog) {
 
   const catalogMatch = (baseCatalog?.items || []).find((entry) => isSameTitleAndYear(probe, entry));
   if (catalogMatch) {
+    const activeByCatalog = (recState?.active || []).find((entry) => entry.id === catalogMatch.id);
+    if (activeByCatalog) {
+      return {
+        kind: 'active',
+        message: `Already active in Friend Recommendations (recommended by ${activeByCatalog.recommendedBy}).`,
+        match: activeByCatalog,
+      };
+    }
+
+    const pendingByCatalog = (recState?.pending || []).find((entry) =>
+      isSameTitleAndYear(entry, catalogMatch),
+    );
+    if (pendingByCatalog) {
+      return {
+        kind: 'pending',
+        message: `Already waiting in Pending batch (recommended by ${pendingByCatalog.recommendedBy}).`,
+        match: pendingByCatalog,
+      };
+    }
+
     return {
       kind: 'catalog',
       message: `Matches catalog #${catalogMatch.id} (${catalogMatch.title}, ${catalogMatch.year}) — on sync, it moves out of All Pools into Recommended only.`,
@@ -344,6 +364,12 @@ export function applyBatchSync(recState, baseCatalog, nowMs = Date.now()) {
 
     const catalogMatch = (baseCatalog?.items || []).find((item) => isSameTitleAndYear(entry, item));
     if (catalogMatch) {
+      if (
+        suppressedSet.has(catalogMatch.id) ||
+        nextActive.some((existing) => existing.id === catalogMatch.id)
+      ) {
+        continue;
+      }
       suppressedSet.add(catalogMatch.id);
       nextActive.push({
         id: catalogMatch.id,

@@ -1768,6 +1768,9 @@
       opt.textContent = sub;
       els.filterSubcategory.append(opt);
     }
+    if (current !== 'all' && !subs.includes(current)) {
+      activeFilters.subcategory = 'all';
+    }
     els.filterSubcategory.value = subs.includes(current) ? current : 'all';
     syncSubcategoryTriggerLabel();
     renderSubcategoryMenu(els.subcategoryFilterInput?.value || '');
@@ -2913,7 +2916,7 @@
     renderMediumBreakdown();
     renderQueueList();
     renderArchiveList();
-    renderPoolAndWheel(preserveSlices);
+    renderPoolAndWheel(preserveSlices || spinInFlight || wheel.isSpinning());
     if (els.recommendModal?.open) {
       renderRecommendModalLists();
     }
@@ -3338,7 +3341,7 @@
   }
 
   async function syncExpiredRecommendationsBatch() {
-    if (!apiAvailable || recSyncPollInFlight) return;
+    if (!apiAvailable || recSyncPollInFlight || spinInFlight || wheel.isSpinning()) return;
     const now = Date.now();
     if (now - lastRecSyncPollAt < 3000) return;
     recSyncPollInFlight = true;

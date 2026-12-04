@@ -946,4 +946,60 @@ describe('Friend Recommendations HTTP API', () => {
     assert.equal(catAfter24h.recommendedItems.some((i) => i.title === 'Delayed 24h Indie'), true);
     assert.equal(catAfter24h.recommendationsMeta.pendingCount, 0);
   });
+
+  it('reports accurate syncedCount on manual sync after 24h expiry and auto-syncs during POST /api/spin', async () => {
+    const { base, recommendationsPath } = await startRecServer();
+    const oldTs = Date.now() - (25 * 60 * 60 * 1000);
+    const seedPending = (title) => ({
+      version: 1,
+      batchWindowStartedAt: oldTs,
+      lastSyncedAt: null,
+      nextCustomSeq: 1,
+      pending: [
+        {
+          pendingId: 'pend-expired-1',
+          title,
+          year: '2026',
+          language: 'English',
+          type: 'movie',
+          tier: 'underrated',
+          subcategory: 'Drama',
+          synopsis: 'Expired batch entry.',
+          recommendedBy: 'Alex',
+          acceptedAt: oldTs,
+          autofillSource: 'manual',
+        },
+      ],
+      active: [],
+      suppressedCatalogIds: [],
+      retired: [],
+    });
+
+    // Manual sync on already-expired 24h queue must report syncedCount === 1 (not 0)
+    fs.writeFileSync(recommendationsPath, JSON.stringify(seedPending('Expired Sync Count Test')), 'utf8');
+    const syncRes = await fetch(`${base}/api/recommendations/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(syncRes.status, 200);
+    const syncData = await syncRes.json();
+    assert.equal(syncData.syncedCount, 1);
+    assert.equal(syncData.state.active.length, 1);
+
+    // Late 24h expiry triggered directly by POST /api/spin in recommended mode
+    const freshSeed = {
+      ...seedPending('Spin Triggered Sync Film'),
+      active: [],
+    };
+    fs.writeFileSync(recommendationsPath, JSON.stringify(freshSeed), 'utf8');
+    const spinRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stateless: true, filters: { mode: 'recommended' } }),
+    });
+    assert.equal(spinRes.status, 200);
+    const spinData = await spinRes.json();
+    assert.equal(spinData.selected.title, 'Spin Triggered Sync Film');
+  });
 });

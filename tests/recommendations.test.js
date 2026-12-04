@@ -193,4 +193,79 @@ describe('recommendations store & batch sync', () => {
     assert.equal(clampBatchQuota(99), 6);
     assert.equal(clampBatchQuota(2), 5);
   });
+
+  it('prevents non-transitive ±1 year matches from duplicating catalog IDs in pending or active', () => {
+    const t0 = 1_700_000_000_000;
+    let state = loadRecommendationsState(path.join(os.tmpdir(), 'missing-transitive.json'));
+
+    // Cure is #022 (1997). Submitting Cure (1996) matches #022 via ±1 year.
+    state = addPendingRecommendation(
+      state,
+      { title: 'Cure', year: '1996', synopsis: 'Off by minus one year.' },
+      baseCatalog,
+      t0,
+      5,
+    ).state;
+
+    // Cure (1998) also matches #022 (1997) even though |1998 - 1996| = 2.
+    const dupPending = checkRecommendationDuplicate(
+      { title: 'Cure', year: '1998' },
+      state,
+      baseCatalog,
+    );
+    assert.equal(dupPending.kind, 'pending');
+    assert.throws(
+      () =>
+        addPendingRecommendation(
+          state,
+          { title: 'Cure', year: '1998', synopsis: 'Off by plus one year.' },
+          baseCatalog,
+          t0 + 1000,
+          5,
+        ),
+      (err) => err.statusCode === 409,
+    );
+
+    // Even if two pending items matched the same catalog ID in a batch file, sync only keeps one active entry
+    const craftedBatch = {
+      ...state,
+      pending: [
+        ...state.pending,
+        {
+          pendingId: 'pend-crafted',
+          title: 'Cure',
+          year: '1998',
+          language: 'Japanese',
+          type: 'movie',
+          tier: 'underrated',
+          subcategory: 'Mystery',
+          synopsis: 'Crafted duplicate.',
+          recommendedBy: 'Sam',
+          acceptedAt: t0 + 2000,
+          autofillSource: 'manual',
+        },
+      ],
+    };
+    const synced = applyBatchSync(craftedBatch, baseCatalog, t0 + 5000);
+    assert.equal(synced.state.active.filter((x) => x.id === '022').length, 1);
+
+    // After #022 is active, Cure (1998) is still blocked as an active duplicate
+    const dupActive = checkRecommendationDuplicate(
+      { title: 'Cure', year: '1998' },
+      synced.state,
+      baseCatalog,
+    );
+    assert.equal(dupActive.kind, 'active');
+    assert.throws(
+      () =>
+        addPendingRecommendation(
+          synced.state,
+          { title: 'Cure', year: '1998', synopsis: 'After sync duplicate.' },
+          baseCatalog,
+          t0 + 6000,
+          5,
+        ),
+      (err) => err.statusCode === 409,
+    );
+  });
 });

@@ -491,8 +491,8 @@ export function createAppHandler({
         await readJsonBody(req);
         const now = Date.now();
         const outcome = await serializeRecommendationsState(() => {
-          const recState = loadAndReconcileRecSync(now);
-          const synced = applyBatchSync(recState, catalog, now);
+          const loaded = loadRecommendationsState(resolvedRecommendationsPath);
+          const synced = applyBatchSync(loaded, catalog, now);
           if (synced.changed) {
             saveRecommendationsState(resolvedRecommendationsPath, synced.state);
           }
