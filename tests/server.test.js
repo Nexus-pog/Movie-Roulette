@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { createAppServer, loadLocalEnvFile } from '../src/server.js';
+import { createAppServer, loadLocalEnvFile, resolveRuntimeDataDir } from '../src/server.js';
 
 function rawGetStatus(baseUrl, rawPath) {
   const url = new URL(baseUrl);
@@ -1030,5 +1030,64 @@ describe('Friend Recommendations HTTP API', () => {
     assert.equal(targetEnv.WATCH_REGION, 'IN');
     assert.equal(targetEnv.EXISTING_KEY, 'from_shell');
     assert.equal(targetEnv.EMPTY_KEY, '');
+  });
+
+  it('falls back to os.tmpdir() on serverless when DATA_DIR is "." and logs/handles runtime POST /api/recommendations', async () => {
+    assert.equal(
+      resolveRuntimeDataDir({ VERCEL: '1', DATA_DIR: '.' }),
+      path.join(os.tmpdir(), 'cinema-roulette'),
+    );
+    assert.equal(
+      resolveRuntimeDataDir({ DATA_DIR: '.' }),
+      path.resolve('.'),
+    );
+
+    const prevVercel = process.env.VERCEL;
+    const prevDataDir = process.env.DATA_DIR;
+    const prevRecPath = process.env.RECOMMENDATIONS_PATH;
+    const tmpRec = path.join(os.tmpdir(), `stw-vercel-rec-${Date.now()}.json`);
+    process.env.VERCEL = '1';
+    process.env.DATA_DIR = '.';
+    process.env.RECOMMENDATIONS_PATH = tmpRec;
+    try {
+      const { createRuntimeHandler } = await import('../src/server.js');
+      const handler = createRuntimeHandler();
+      const invoke = (req) =>
+        new Promise((resolve) => {
+          let status = 200;
+          const res = {
+            headersSent: false,
+            writeHead(code) {
+              status = code;
+              res.headersSent = true;
+            },
+            end(body = '') {
+              resolve({ status, body: String(body) });
+            },
+          };
+          handler(req, res);
+        });
+
+      const postRes = await invoke({
+        method: 'POST',
+        url: '/api/recommendations',
+        headers: { 'content-type': 'application/json' },
+        readableEnded: true,
+        body: {
+          title: 'Serverless Accept Test',
+          year: '2026',
+          synopsis: 'Verifies Vercel DATA_DIR=. fallback.',
+        },
+      });
+      assert.equal(postRes.status, 201);
+    } finally {
+      fs.rmSync(tmpRec, { force: true });
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = prevDataDir;
+      if (prevRecPath === undefined) delete process.env.RECOMMENDATIONS_PATH;
+      else process.env.RECOMMENDATIONS_PATH = prevRecPath;
+    }
   });
 });

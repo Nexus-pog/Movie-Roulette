@@ -821,6 +821,9 @@ export function createAppHandler({
       return res.end('Not Found');
     } catch (err) {
       const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 ? err.statusCode : 500;
+      if (status >= 500) {
+        console.error(`[server] ${req.method} ${req.url} failed:`, err);
+      }
       const message = status >= 500 ? 'Internal Server Error' : err.message || 'Request failed.';
       return sendJson(res, status, { error: message });
     }
@@ -846,16 +849,51 @@ function resolveBundledPath(relativePath) {
 }
 
 /**
+ * Resolve the persistent or serverless data directory safely.
+ * On serverless hosts (Vercel/Lambda), a literal "." DATA_DIR resolves inside the
+ * read-only bundle directory; fall back to os.tmpdir()/cinema-roulette instead.
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string}
+ */
+export function resolveRuntimeDataDir(env = process.env) {
+  const isServerless = Boolean(
+    env.VERCEL || env.VERCEL_ENV || env.AWS_LAMBDA_FUNCTION_NAME,
+  );
+  const tmpDataDir = path.join(os.tmpdir(), 'cinema-roulette');
+  const defaultDataDir = isServerless ? tmpDataDir : process.cwd();
+  const rawDataDir = typeof env.DATA_DIR === 'string' ? env.DATA_DIR.trim() : '';
+  if (!rawDataDir) {
+    return defaultDataDir;
+  }
+
+  const resolvedDataDir = path.resolve(rawDataDir);
+  if (
+    isServerless &&
+    (rawDataDir === '.' ||
+      rawDataDir === './' ||
+      resolvedDataDir === process.cwd() ||
+      resolvedDataDir === MODULE_ROOT)
+  ) {
+    return tmpDataDir;
+  }
+
+  if (isServerless) {
+    try {
+      fs.mkdirSync(resolvedDataDir, { recursive: true });
+      fs.accessSync(resolvedDataDir, fs.constants.W_OK);
+    } catch {
+      return tmpDataDir;
+    }
+  }
+
+  return resolvedDataDir;
+}
+
+/**
  * Build a runtime request handler from environment variables (suitable for Node server & Vercel).
  */
 export function createRuntimeHandler() {
-  const isServerless = Boolean(
-    process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME,
-  );
-  const defaultDataDir = isServerless
-    ? path.join(os.tmpdir(), 'cinema-roulette')
-    : process.cwd();
-  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : defaultDataDir;
+  const dataDir = resolveRuntimeDataDir(process.env);
   const statePath = process.env.STATE_PATH
     ? path.resolve(process.env.STATE_PATH)
     : path.join(dataDir, 'state.json');
