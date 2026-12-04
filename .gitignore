@@ -7,6 +7,7 @@ node_modules/
 # Runtime state, private session store & signing secret
 sessions/
 state.json
+recommendations.json
 *.tmp
 
 # Local design-inspection artifacts
