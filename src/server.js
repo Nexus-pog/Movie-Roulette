@@ -908,7 +908,48 @@ export default async function defaultRequestHandler(req, res) {
   }
 }
 
+/**
+ * Load a local .env file into targetEnv without overwriting variables already set.
+ * @param {string} envPath
+ * @param {Record<string, string | undefined>} [targetEnv]
+ * @returns {boolean}
+ */
+export function loadLocalEnvFile(envPath, targetEnv = process.env) {
+  let raw;
+  try {
+    raw = fs.readFileSync(envPath, 'utf8');
+  } catch {
+    return false;
+  }
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const withoutExport = line.startsWith('export ') ? line.slice(7).trim() : line;
+    const eqIndex = withoutExport.indexOf('=');
+    if (eqIndex <= 0) continue;
+
+    const key = withoutExport.slice(0, eqIndex).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    if (Object.prototype.hasOwnProperty.call(targetEnv, key) && targetEnv[key] !== undefined) {
+      continue;
+    }
+
+    let val = withoutExport.slice(eqIndex + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+    targetEnv[key] = val;
+  }
+
+  return true;
+}
+
 if (isDirectExecution()) {
+  loadLocalEnvFile(resolveBundledPath('.env'));
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
   const server = http.createServer(createRuntimeHandler());

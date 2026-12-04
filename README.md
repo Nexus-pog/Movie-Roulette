@@ -33,6 +33,9 @@ Copy `.env.example` or set these in your hosting provider:
 | `SESSION_SECRET` | Auto-generated | 64-char hex secret for signing `cr_session` cookies |
 | `TMDB_API_KEY` | *(empty)* | Optional TMDB v3 API key for live regional provider badges |
 | `WATCH_REGION` | `US` | Default ISO 3166-1 alpha-2 watch region |
+| `GEMINI_API_KEY` | *(empty)* | Optional Google Gemini API key for Friend Recommendations auto-fill |
+| `GEMINI_MODEL` | `gemini-4-hydrogen` | Gemini model used for metadata auto-fill |
+| `RECOMMENDATION_BATCH_QUOTA` | `5` | Pending friend picks before automatic batch sync (`5` or `6`) |
 
 ## Deployment
 

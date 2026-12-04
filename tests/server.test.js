@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { createAppServer } from '../src/server.js';
+import { createAppServer, loadLocalEnvFile } from '../src/server.js';
 
 function rawGetStatus(baseUrl, rawPath) {
   const url = new URL(baseUrl);
@@ -1001,5 +1001,34 @@ describe('Friend Recommendations HTTP API', () => {
     assert.equal(spinRes.status, 200);
     const spinData = await spinRes.json();
     assert.equal(spinData.selected.title, 'Spin Triggered Sync Film');
+  });
+
+  it('loads local .env key/value pairs without overwriting existing environment variables', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-env-'));
+    const missingPath = path.join(tmpDir, 'missing.env');
+    assert.equal(loadLocalEnvFile(missingPath, {}), false);
+
+    const envPath = path.join(tmpDir, '.env');
+    fs.writeFileSync(
+      envPath,
+      [
+        '# Comment line',
+        '',
+        'GEMINI_API_KEY="my-secret-key"',
+        "GEMINI_MODEL='gemini-4-hydrogen'",
+        'export WATCH_REGION=IN',
+        'EXISTING_KEY=from_file',
+        'EMPTY_KEY=',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const targetEnv = { EXISTING_KEY: 'from_shell' };
+    assert.equal(loadLocalEnvFile(envPath, targetEnv), true);
+    assert.equal(targetEnv.GEMINI_API_KEY, 'my-secret-key');
+    assert.equal(targetEnv.GEMINI_MODEL, 'gemini-4-hydrogen');
+    assert.equal(targetEnv.WATCH_REGION, 'IN');
+    assert.equal(targetEnv.EXISTING_KEY, 'from_shell');
+    assert.equal(targetEnv.EMPTY_KEY, '');
   });
 });
