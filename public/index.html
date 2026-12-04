@@ -67,6 +67,26 @@
           <span class="sound-label">Sound On</span>
         </button>
 
+        <button type="button" class="recommended-btn" id="recommended-mode-btn" disabled aria-pressed="false" title="Add &amp; sync at least 1 friend recommendation to unlock">
+          <svg class="recommended-icon recommended-icon-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4.5" y="10.5" width="15" height="10" rx="2.2"/>
+            <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>
+          </svg>
+          <svg class="recommended-icon recommended-icon-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l2.7 5.5 6 .9-4.35 4.2 1 6-5.35-2.8-5.35 2.8 1-6L3.3 9.4l6-.9L12 3z"/>
+          </svg>
+          <span class="recommended-btn-label">Recommended</span>
+          <span class="nav-count-badge tabular" id="recommended-mode-count">0</span>
+        </button>
+
+        <button type="button" class="add-movie-btn" id="add-movie-btn" aria-haspopup="dialog" title="Add and review friend movie recommendations">
+          <svg class="add-movie-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M10 4.5v11M4.5 10h11"/>
+          </svg>
+          <span class="add-movie-label">Add Movie</span>
+          <span class="nav-count-badge tabular" id="add-movie-pending-badge" hidden>0/5</span>
+        </button>
+
         <button type="button" class="session-btn" id="session-btn" aria-haspopup="dialog">
           <svg class="session-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="8.5" r="3.5"/>
@@ -562,6 +582,153 @@
           </select>
         </div>
         <div id="watch-modal-body" class="watch-panel-body"></div>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- Friend Recommendations Modal -->
+  <dialog class="repertory-dialog recommend-dialog" id="recommend-modal" aria-labelledby="recommend-modal-title">
+    <div class="dialog-sheet">
+      <header class="dialog-header">
+        <div class="dialog-heading-group">
+          <span class="dialog-eyebrow">Friend Recommendations</span>
+          <h2 class="dialog-title" id="recommend-modal-title">Add &amp; Review Recommendations</h2>
+        </div>
+        <button type="button" class="dialog-close-btn" id="recommend-close-btn" aria-label="Close friend recommendations">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </header>
+
+      <section class="rec-lookup-section" aria-label="Lookup movie with Gemini">
+        <p class="dialog-lead">Add a pick from a friend, auto-fill details with Google Gemini, verify everything looks accurate, and accept it into the batch queue.</p>
+        <form id="rec-lookup-form" class="rec-lookup-form" novalidate>
+          <div class="rec-lookup-grid">
+            <div class="auth-field rec-field-span-2">
+              <label class="auth-label" for="rec-title-input">Movie or Show Title</label>
+              <input type="text" id="rec-title-input" class="dialog-input" maxlength="120" placeholder="e.g. Past Lives" autocomplete="off" required>
+            </div>
+            <div class="auth-field">
+              <label class="auth-label" for="rec-friend-input">Recommended By</label>
+              <input type="text" id="rec-friend-input" class="dialog-input" maxlength="40" placeholder="Friend's name (optional)" autocomplete="off">
+            </div>
+            <div class="auth-field">
+              <label class="auth-label" for="rec-type-select">Media Type</label>
+              <select id="rec-type-select" class="repertory-select rec-select" aria-label="Default media type">
+                <option value="movie" selected>Movie</option>
+                <option value="tv">TV Show</option>
+                <option value="anime_series">Anime Series</option>
+                <option value="anime_movie">Anime Movie</option>
+                <option value="other">Docs &amp; More</option>
+              </select>
+            </div>
+            <div class="auth-field rec-field-span-2">
+              <label class="auth-label" for="rec-year-hint-input">Release Year Hint (Optional)</label>
+              <input type="text" id="rec-year-hint-input" class="dialog-input" maxlength="24" placeholder="e.g. 2023 (helps distinguish remakes)" autocomplete="off">
+            </div>
+          </div>
+
+          <div class="rec-lookup-actions">
+            <button type="submit" class="btn-vermilion" id="rec-autofill-btn">Auto-Fill with Gemini</button>
+            <button type="button" class="btn-outline" id="rec-manual-btn">Fill Manually</button>
+          </div>
+          <p class="dialog-feedback rec-status-msg" id="rec-lookup-status" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <section class="rec-review-panel" id="rec-review-panel" aria-label="Verify recommendation details" hidden>
+        <div class="rec-section-head">
+          <h3 class="rec-section-title">Verify &amp; Edit Details</h3>
+          <span class="rec-source-pill" id="rec-autofill-source-pill">Manual Entry</span>
+        </div>
+
+        <div class="rec-edit-grid">
+          <div class="auth-field rec-field-span-2">
+            <label class="auth-label" for="rec-edit-title">Title</label>
+            <input type="text" id="rec-edit-title" class="dialog-input" maxlength="120" required>
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="rec-edit-year">Year</label>
+            <input type="text" id="rec-edit-year" class="dialog-input" maxlength="24" placeholder="2023" required>
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="rec-edit-language">Language</label>
+            <input type="text" id="rec-edit-language" class="dialog-input" maxlength="60" placeholder="English">
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="rec-edit-type">Type</label>
+            <select id="rec-edit-type" class="repertory-select rec-select">
+              <option value="movie">Movie</option>
+              <option value="tv">TV Show</option>
+              <option value="anime_series">Anime Series</option>
+              <option value="anime_movie">Anime Movie</option>
+              <option value="other">Docs &amp; More</option>
+            </select>
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="rec-edit-tier">Tier</label>
+            <select id="rec-edit-tier" class="repertory-select rec-select">
+              <option value="underrated">Underrated</option>
+              <option value="essential">Essential</option>
+            </select>
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="rec-edit-subcategory">Subcategory / Genre</label>
+            <input type="text" id="rec-edit-subcategory" class="dialog-input" list="rec-subcategory-datalist" maxlength="80" placeholder="e.g. Drama">
+            <datalist id="rec-subcategory-datalist"></datalist>
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="rec-edit-friend">Recommended By</label>
+            <input type="text" id="rec-edit-friend" class="dialog-input" maxlength="40" placeholder="Friend">
+          </div>
+          <div class="auth-field rec-field-span-2">
+            <label class="auth-label" for="rec-edit-synopsis">Synopsis (max 300 chars)</label>
+            <textarea id="rec-edit-synopsis" class="dialog-input rec-textarea" maxlength="300" rows="3" placeholder="Brief spoiler-free description"></textarea>
+          </div>
+        </div>
+
+        <p class="rec-duplicate-banner" id="rec-duplicate-banner" role="status" aria-live="polite" hidden></p>
+
+        <div class="rec-review-actions">
+          <button type="button" class="btn-outline cobalt-outline" id="rec-accept-btn">Accept Recommendation</button>
+          <button type="button" class="btn-outline" id="rec-clear-btn">Clear</button>
+        </div>
+        <p class="dialog-feedback rec-status-msg" id="rec-submit-feedback" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="rec-batch-card" aria-label="Pending batch sync and active recommended titles">
+        <div class="rec-batch-head">
+          <div>
+            <span class="rec-batch-kicker" id="rec-batch-progress-label">Pending Batch · 0 / 5</span>
+            <p class="rec-batch-sub">Auto-checks duplicates &amp; updates lists at 5 picks or after 24h.</p>
+          </div>
+          <div class="rec-batch-controls">
+            <span class="rec-batch-timer tabular" id="rec-batch-timer">—</span>
+            <button type="button" class="btn-outline" id="rec-sync-now-btn" disabled>Sync Now</button>
+          </div>
+        </div>
+        <div class="progress-track rec-progress-track">
+          <div class="progress-fill" id="rec-batch-progress-fill"></div>
+        </div>
+
+        <div class="rec-lists-wrap">
+          <div class="rec-list-block">
+            <div class="rec-list-header">
+              <span>Pending Queue</span>
+              <span class="tab-badge tabular" id="rec-pending-count">0</span>
+            </div>
+            <ul class="rec-list" id="rec-pending-list"></ul>
+          </div>
+
+          <div class="rec-list-block">
+            <div class="rec-list-header">
+              <span>Active Recommended</span>
+              <span class="tab-badge tabular" id="rec-active-count">0</span>
+            </div>
+            <ul class="rec-list" id="rec-active-list"></ul>
+          </div>
+        </div>
       </section>
     </div>
   </dialog>

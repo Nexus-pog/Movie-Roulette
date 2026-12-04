@@ -242,7 +242,7 @@
       );
       if (sheet) {
         const candidates = sheet.querySelectorAll(
-          '.dialog-header, .dialog-lead, .auth-tabs, .auth-field, .auth-submit-row, .session-active-plate, .session-region-row, .session-active-actions, .winner-badges, .winner-synopsis, .watch-modal-meta, .where-to-watch-panel, .winner-countdown-box, .winner-rating-box, .winner-actions',
+          '.dialog-header, .dialog-lead, .auth-tabs, .auth-field, .auth-submit-row, .session-active-plate, .session-region-row, .session-active-actions, .winner-badges, .winner-synopsis, .watch-modal-meta, .where-to-watch-panel, .winner-countdown-box, .winner-rating-box, .winner-actions, .rec-lookup-section, .rec-review-panel, .rec-batch-card',
         );
         const revealTargets = Array.from(candidates).filter(
           (el) => !el.hidden && !el.closest('[hidden]'),
