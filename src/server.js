@@ -6,14 +6,13 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseRecommendations } from './parser.js';
 import {
-  loadState,
-  saveState,
   reconcileExpired,
   addSelection,
   restoreItem,
   archiveNow,
   rateArchivedItem,
 } from './state.js';
+import { createStorageAdapter } from './storage.js';
 import { createSessionManager } from './sessions.js';
 import {
   validateRegion,
@@ -23,8 +22,6 @@ import {
 } from './watchProviders.js';
 import {
   clampBatchQuota,
-  loadRecommendationsState,
-  saveRecommendationsState,
   checkRecommendationDuplicate,
   addPendingRecommendation,
   applyBatchSync,
@@ -348,6 +345,10 @@ function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
  *   geminiModel?: string,
  *   recommendationBatchQuota?: number | string,
  *   adminPin?: string,
+ *   upstashUrl?: string,
+ *   upstashToken?: string,
+ *   keyPrefix?: string,
+ *   storage?: object,
  *   loginRateLimit?: { maxAttempts?: number, windowMs?: number },
  *   autofillRateLimit?: { maxAttempts?: number, windowMs?: number },
  *   watchProviderService?: { resolveWhereToWatch: (item: object, region?: string) => Promise<object> },
@@ -368,6 +369,10 @@ export function createAppHandler({
   geminiModel,
   recommendationBatchQuota,
   adminPin,
+  upstashUrl,
+  upstashToken,
+  keyPrefix,
+  storage,
   loginRateLimit,
   autofillRateLimit,
   watchProviderService,
@@ -381,10 +386,21 @@ export function createAppHandler({
     path.join(path.dirname(path.resolve(statePath)), 'recommendations.json');
   const resolvedSessionsDir =
     sessionsDir || path.join(path.dirname(path.resolve(statePath)), 'sessions');
+  const store =
+    storage ||
+    createStorageAdapter({
+      statePath,
+      recommendationsPath: resolvedRecommendationsPath,
+      sessionsDir: resolvedSessionsDir,
+      upstashUrl,
+      upstashToken,
+      keyPrefix,
+    });
   const sessionManager = createSessionManager({
     sessionsDir: resolvedSessionsDir,
     authSecret,
     loginRateLimit,
+    storage: store,
   });
   const providerService =
     watchProviderService || createWatchProviderService({ apiKey: tmdbApiKey || '' });
@@ -451,28 +467,28 @@ export function createAppHandler({
     return run;
   }
 
-  function loadAndReconcileRecSync(nowMs = Date.now()) {
-    const loaded = loadRecommendationsState(resolvedRecommendationsPath);
+  async function loadAndReconcileRec(nowMs = Date.now()) {
+    const loaded = await store.loadRecommendations();
     const { state, changed } = reconcileRecommendations(loaded, catalog, nowMs, batchQuota);
     if (changed) {
-      saveRecommendationsState(resolvedRecommendationsPath, state);
+      await store.saveRecommendations(state);
     }
     return state;
   }
 
   function getFreshRecommendationsContext(nowMs = Date.now()) {
-    return serializeRecommendationsState(() => {
-      const recState = loadAndReconcileRecSync(nowMs);
+    return serializeRecommendationsState(async () => {
+      const recState = await loadAndReconcileRec(nowMs);
       const effectiveCatalog = buildEffectiveCatalog(catalog, recState);
       const meta = buildRecommendationsMeta(recState, batchQuota, nowMs);
       return { recState, effectiveCatalog, meta };
     });
   }
 
-  function getFreshState(nowMs = Date.now()) {
-    const current = loadState(statePath);
+  async function getFreshState(nowMs = Date.now()) {
+    const current = await store.loadState();
     const { state, changed } = reconcileExpired(current, nowMs);
-    if (changed) saveState(statePath, state);
+    if (changed) await store.saveState(state);
     return state;
   }
 
@@ -523,6 +539,7 @@ export function createAppHandler({
         return sendJson(res, 200, {
           ok: true,
           catalogCount: catalog.items.length,
+          storageBackend: store.backend,
           serverNow: Date.now(),
         });
       }
@@ -675,10 +692,10 @@ export function createAppHandler({
         requireJsonContentType(req);
         const body = await readJsonBody(req);
         const now = Date.now();
-        const outcome = await serializeRecommendationsState(() => {
-          const recState = loadAndReconcileRecSync(now);
+        const outcome = await serializeRecommendationsState(async () => {
+          const recState = await loadAndReconcileRec(now);
           const added = addPendingRecommendation(recState, body, catalog, now, batchQuota);
-          saveRecommendationsState(resolvedRecommendationsPath, added.state);
+          await store.saveRecommendations(added.state);
           const meta = buildRecommendationsMeta(added.state, batchQuota, now);
           return {
             accepted: added.accepted,
@@ -700,15 +717,15 @@ export function createAppHandler({
           return sendJson(res, 400, { error: 'Provide pendingId or id to vote.' });
         }
         const now = Date.now();
-        const outcome = await serializeRecommendationsState(() => {
-          const recState = loadAndReconcileRecSync(now);
+        const outcome = await serializeRecommendationsState(async () => {
+          const recState = await loadAndReconcileRec(now);
           const voted = voteRecommendation(
             recState,
             { pendingId: body.pendingId, id: body.id },
             typeof body.voterName === 'string' ? body.voterName : 'Friend',
           );
           if (!voted.alreadyVoted) {
-            saveRecommendationsState(resolvedRecommendationsPath, voted.state);
+            await store.saveRecommendations(voted.state);
           }
           const meta = buildRecommendationsMeta(voted.state, batchQuota, now);
           return {
@@ -740,11 +757,11 @@ export function createAppHandler({
         const body = await readJsonBody(req);
         const now = Date.now();
         if (!requireAdminPin(req, res, body, now)) return;
-        const outcome = await serializeRecommendationsState(() => {
-          const loaded = loadRecommendationsState(resolvedRecommendationsPath);
+        const outcome = await serializeRecommendationsState(async () => {
+          const loaded = await store.loadRecommendations();
           const synced = applyBatchSync(loaded, catalog, now);
           if (synced.changed) {
-            saveRecommendationsState(resolvedRecommendationsPath, synced.state);
+            await store.saveRecommendations(synced.state);
           }
           const meta = buildRecommendationsMeta(synced.state, batchQuota, now);
           return {
@@ -766,11 +783,11 @@ export function createAppHandler({
         }
         const now = Date.now();
         if (!requireAdminPin(req, res, body, now)) return;
-        const outcome = await serializeRecommendationsState(() => {
-          const recState = loadAndReconcileRecSync(now);
+        const outcome = await serializeRecommendationsState(async () => {
+          const recState = await loadAndReconcileRec(now);
           const rem = removeRecommendation(recState, { pendingId: body.pendingId, id: body.id });
           if (!rem.removed) return null;
-          saveRecommendationsState(resolvedRecommendationsPath, rem.state);
+          await store.saveRecommendations(rem.state);
           const meta = buildRecommendationsMeta(rem.state, batchQuota, now);
           return { removed: true, state: rem.state, catalogMeta: meta };
         });
@@ -782,7 +799,7 @@ export function createAppHandler({
 
       if (req.method === 'GET' && pathname === '/api/state') {
         const now = Date.now();
-        const state = getFreshState(now);
+        const state = await serializeLegacyState(() => getFreshState(now));
         return sendJson(res, 200, { ...state, serverNow: now });
       }
 
@@ -818,8 +835,8 @@ export function createAppHandler({
           });
         }
 
-        const result = await serializeLegacyState(() => {
-          const currentState = getFreshState(now);
+        const result = await serializeLegacyState(async () => {
+          const currentState = await getFreshState(now);
           const excluded = new Set([
             ...currentState.activeQueue.map((e) => e.id),
             ...currentState.archived.map((e) => e.id),
@@ -828,7 +845,7 @@ export function createAppHandler({
           const selected = pickRandomEligibleTitle(effectiveCatalog, body.filters, excluded);
           if (!selected) return null;
           const nextState = addSelection(currentState, selected.id, now);
-          saveState(statePath, nextState);
+          await store.saveState(nextState);
           return { selected, state: { ...nextState, serverNow: now } };
         });
 
@@ -846,9 +863,9 @@ export function createAppHandler({
         if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
-        const nextState = await serializeLegacyState(() => {
-          const updated = restoreItem(getFreshState(now), body.id);
-          saveState(statePath, updated);
+        const nextState = await serializeLegacyState(async () => {
+          const updated = restoreItem(await getFreshState(now), body.id);
+          await store.saveState(updated);
           return updated;
         });
         return sendJson(res, 200, { ...nextState, serverNow: now });
@@ -862,9 +879,9 @@ export function createAppHandler({
         if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
-        const nextState = await serializeLegacyState(() => {
-          const updated = archiveNow(getFreshState(now), body.id, now);
-          saveState(statePath, updated);
+        const nextState = await serializeLegacyState(async () => {
+          const updated = archiveNow(await getFreshState(now), body.id, now);
+          await store.saveState(updated);
           return updated;
         });
         return sendJson(res, 200, { ...nextState, serverNow: now });
@@ -1166,6 +1183,9 @@ export function createRuntimeHandler() {
     geminiModel: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
     recommendationBatchQuota: process.env.RECOMMENDATION_BATCH_QUOTA,
     adminPin: process.env.ADMIN_PIN || '',
+    upstashUrl: process.env.UPSTASH_REDIS_REST_URL || '',
+    upstashToken: process.env.UPSTASH_REDIS_REST_TOKEN || '',
+    keyPrefix: process.env.UPSTASH_KEY_PREFIX || undefined,
     autofillRateLimit,
   });
 }

@@ -1375,4 +1375,122 @@ describe('Friend Recommendations HTTP API', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('persists state, recommendations, votes, and private sessions across instances via Upstash REST backend', async () => {
+    const redisStore = new Map();
+    const httpModule = await import('node:http');
+    const upstashServer = httpModule.default.createServer(async (req, res) => {
+      if (req.headers.authorization !== 'Bearer test-upstash-token') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'unauthorized' }));
+      }
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const args = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const cmd = String(args[0] || '').toUpperCase();
+      const key = String(args[1] || '');
+      let result = null;
+      if (cmd === 'GET') {
+        result = redisStore.has(key) ? redisStore.get(key) : null;
+      } else if (cmd === 'SET') {
+        const nx = String(args[3] || '').toUpperCase() === 'NX';
+        if (!(nx && redisStore.has(key))) {
+          redisStore.set(key, String(args[2] ?? ''));
+          result = 'OK';
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ result }));
+    });
+
+    await new Promise((resolve) => upstashServer.listen(0, '127.0.0.1', resolve));
+    const upstashUrl = `http://127.0.0.1:${upstashServer.address().port}`;
+    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-upstash-a-'));
+    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-upstash-b-'));
+
+    const serverA = createAppServer({
+      catalogPath: path.resolve('underrated_recommendations.txt'),
+      statePath: path.join(dirA, 'state.json'),
+      recommendationsPath: path.join(dirA, 'recommendations.json'),
+      sessionsDir: path.join(dirA, 'sessions'),
+      publicDir: path.resolve('public'),
+      upstashUrl,
+      upstashToken: 'test-upstash-token',
+      keyPrefix: 'stw-e2e:',
+    });
+    const serverB = createAppServer({
+      catalogPath: path.resolve('underrated_recommendations.txt'),
+      statePath: path.join(dirB, 'state.json'),
+      recommendationsPath: path.join(dirB, 'recommendations.json'),
+      sessionsDir: path.join(dirB, 'sessions'),
+      publicDir: path.resolve('public'),
+      upstashUrl,
+      upstashToken: 'test-upstash-token',
+      keyPrefix: 'stw-e2e:',
+    });
+
+    await new Promise((resolve) => serverA.listen(0, '127.0.0.1', resolve));
+    await new Promise((resolve) => serverB.listen(0, '127.0.0.1', resolve));
+    const baseA = `http://127.0.0.1:${serverA.address().port}`;
+    const baseB = `http://127.0.0.1:${serverB.address().port}`;
+
+    try {
+      const healthA = await (await fetch(`${baseA}/api/health`)).json();
+      assert.equal(healthA.storageBackend, 'upstash');
+
+      // Instance A mutates legacy state, recommendations, and private session
+      const spinA = await fetch(`${baseA}/api/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(spinA.status, 200);
+      const spunTitleId = (await spinA.json()).selected.id;
+
+      const recA = await fetch(`${baseA}/api/recommendations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Upstash Synced Gem',
+          year: '2025',
+          synopsis: 'Persists across serverless instances.',
+          recommendedBy: 'Sam',
+        }),
+      });
+      assert.equal(recA.status, 201);
+
+      const regA = await fetch(`${baseA}/api/sessions/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'cloud-club-1', password: 'password1234' }),
+      });
+      assert.equal(regA.status, 201);
+      const cookieHeader = regA.headers.get('set-cookie').split(';')[0];
+
+      // Instance B (separate empty local disk!) sees all persisted state AND authenticates cookie
+      const stateB = await (await fetch(`${baseB}/api/state`)).json();
+      assert.equal(stateB.activeQueue[0].id, spunTitleId);
+
+      const recsB = await (await fetch(`${baseB}/api/recommendations`)).json();
+      assert.equal(recsB.pending.length, 1);
+      assert.equal(recsB.pending[0].title, 'Upstash Synced Gem');
+
+      const meB = await fetch(`${baseB}/api/sessions/me`, {
+        headers: { Cookie: cookieHeader },
+      });
+      assert.equal(meB.status, 200);
+      const meBData = await meB.json();
+      assert.equal(meBData.authenticated, true);
+      assert.equal(meBData.session.id, 'cloud-club-1');
+    } finally {
+      serverA.closeAllConnections?.();
+      serverB.closeAllConnections?.();
+      upstashServer.closeAllConnections?.();
+      await new Promise((resolve) => serverA.close(resolve));
+      await new Promise((resolve) => serverB.close(resolve));
+      await new Promise((resolve) => upstashServer.close(resolve));
+      fs.rmSync(dirA, { recursive: true, force: true });
+      fs.rmSync(dirB, { recursive: true, force: true });
+    }
+  });
 });

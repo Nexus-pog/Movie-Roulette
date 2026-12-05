@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { loadState, saveState, reconcileExpired } from './state.js';
+import { reconcileExpired } from './state.js';
+import { createStorageAdapter } from './storage.js';
 
 const scryptAsync = promisify(crypto.scrypt);
 
@@ -83,38 +83,6 @@ export function sanitizeSessionForClient(record) {
   };
 }
 
-function loadOrCreateAuthSecret(sessionsDir, explicitSecret) {
-  if (typeof explicitSecret === 'string' && explicitSecret.trim().length > 0) {
-    return explicitSecret;
-  }
-
-  fs.mkdirSync(sessionsDir, { recursive: true });
-  const secretPath = path.join(sessionsDir, '.auth-secret');
-  try {
-    const existing = fs.readFileSync(secretPath, 'utf8').trim();
-    if (existing.length > 0) {
-      return existing;
-    }
-  } catch {
-    // Secret does not exist yet; create atomically below.
-  }
-
-  const secret = crypto.randomBytes(32).toString('hex');
-  const tmpPath = `${secretPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, secret, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpPath, secretPath);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // Ignore cleanup failure
-    }
-    throw err;
-  }
-  return secret;
-}
-
 async function hashPassword(password, saltHex) {
   const derived = await scryptAsync(password, saltHex, SCRYPT_KEYLEN, SCRYPT_OPTIONS);
   return Buffer.from(derived).toString('hex');
@@ -127,50 +95,6 @@ async function verifyPassword(password, saltHex, expectedHashHex) {
     return false;
   }
   return crypto.timingSafeEqual(derivedBuf, expectedBuf);
-}
-
-function loadSessionRecord(filePath) {
-  if (!fs.existsSync(filePath)) return null;
-  let parsed;
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return null;
-  }
-  if (
-    typeof parsed.id !== 'string' ||
-    typeof parsed.passwordSalt !== 'string' ||
-    typeof parsed.passwordHash !== 'string' ||
-    !Number.isInteger(parsed.tokenVersion) ||
-    !Number.isFinite(parsed.createdAt)
-  ) {
-    return null;
-  }
-
-  const { activeQueue, archived } = loadState(filePath);
-  return {
-    version: Number.isInteger(parsed.version) ? parsed.version : 1,
-    id: parsed.id,
-    createdAt: parsed.createdAt,
-    passwordSalt: parsed.passwordSalt,
-    passwordHash: parsed.passwordHash,
-    tokenVersion: parsed.tokenVersion,
-    activeQueue,
-    archived,
-  };
-}
-
-function saveSessionRecord(filePath, record) {
-  saveState(filePath, record);
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    // Ignore on platforms/filesystems without POSIX chmod support
-  }
 }
 
 function buildCookieAttributes(maxAgeSeconds, isSecure) {
@@ -196,15 +120,29 @@ function parseSessionCookie(req) {
 }
 
 /**
- * Create a private, hashed-filename session store and auth manager.
- * @param {{ sessionsDir: string, authSecret?: string, loginRateLimit?: { maxAttempts?: number, windowMs?: number } }} options
+ * Create a private, hashed-key session store and auth manager.
+ * @param {{ sessionsDir?: string, authSecret?: string, loginRateLimit?: { maxAttempts?: number, windowMs?: number }, storage?: object }} options
  */
-export function createSessionManager({ sessionsDir, authSecret, loginRateLimit } = {}) {
-  if (!sessionsDir || typeof sessionsDir !== 'string') {
+export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, storage } = {}) {
+  if (!storage && (!sessionsDir || typeof sessionsDir !== 'string')) {
     throw new Error('sessionsDir must be a non-empty path string.');
   }
 
-  const signingSecret = loadOrCreateAuthSecret(sessionsDir, authSecret);
+  const store = storage || createStorageAdapter({ sessionsDir });
+  const explicitSecret =
+    typeof authSecret === 'string' && authSecret.trim().length > 0 ? authSecret : null;
+  let secretPromise = explicitSecret ? Promise.resolve(explicitSecret) : null;
+
+  function getSigningSecret() {
+    if (!secretPromise) {
+      secretPromise = store.loadOrCreateAuthSecret().catch((err) => {
+        secretPromise = null;
+        throw err;
+      });
+    }
+    return secretPromise;
+  }
+
   const maxAttempts = loginRateLimit?.maxAttempts ?? 10;
   const maxRegisterAttempts = loginRateLimit?.maxRegistrations ?? 15;
   const windowMs = loginRateLimit?.windowMs ?? 5 * 60 * 1000;
@@ -264,7 +202,8 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     store.set(key, active);
   }
 
-  function signSessionToken(record, nowMs) {
+  async function signSessionToken(record, nowMs) {
+    const signingSecret = await getSigningSecret();
     const payload = {
       sid: record.id,
       ver: record.tokenVersion,
@@ -276,12 +215,12 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     return `${payloadB64}.${sigB64}`;
   }
 
-  function buildSessionCookieHeader(record, nowMs, isSecure = false) {
-    const token = signSessionToken(record, nowMs);
+  async function buildSessionCookieHeader(record, nowMs, isSecure = false) {
+    const token = await signSessionToken(record, nowMs);
     return `${COOKIE_NAME}=${token}; ${buildCookieAttributes(SESSION_MAX_AGE_SECONDS, isSecure)}`;
   }
 
-  function verifySessionToken(token, nowMs) {
+  async function verifySessionToken(token, nowMs) {
     if (typeof token !== 'string' || token.length === 0) return null;
     const dotIndex = token.indexOf('.');
     if (dotIndex <= 0 || token.indexOf('.', dotIndex + 1) !== -1) {
@@ -294,6 +233,7 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
       return null;
     }
 
+    const signingSecret = await getSigningSecret();
     const expectedSig = crypto.createHmac('sha256', signingSecret).update(payloadB64).digest();
     const providedSig = Buffer.from(sigB64, 'base64url');
     if (
@@ -328,7 +268,7 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     return payload;
   }
 
-  function reconcileRecordIfNeeded(record, filePath, nowMs) {
+  async function reconcileRecordIfNeeded(record, sessionId, nowMs) {
     const reconciled = reconcileExpired(
       { activeQueue: record.activeQueue, archived: record.archived },
       nowMs,
@@ -341,7 +281,7 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
       activeQueue: reconciled.state.activeQueue,
       archived: reconciled.state.archived,
     };
-    saveSessionRecord(filePath, updated);
+    await store.saveSessionRecord(sessionId, updated);
     return { record: updated, changed: true };
   }
 
@@ -364,10 +304,9 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     recordAttemptIn(registerAttempts, ipKey, nowMs);
 
     const id = idCheck.id;
-    const filePath = sessionFilePath(sessionsDir, id);
 
     return serializeSessionMutation(id, async () => {
-      if (fs.existsSync(filePath)) {
+      if (await store.loadSessionRecord(id)) {
         throw createHttpError(409, 'Session ID is unavailable.');
       }
 
@@ -384,10 +323,13 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
         archived: [],
       };
 
-      saveSessionRecord(filePath, record);
+      const created = await store.createSessionRecordIfAbsent(id, record);
+      if (!created) {
+        throw createHttpError(409, 'Session ID is unavailable.');
+      }
       return {
         session: sanitizeSessionForClient(record),
-        cookieHeader: buildSessionCookieHeader(record, nowMs, isSecure),
+        cookieHeader: await buildSessionCookieHeader(record, nowMs, isSecure),
       };
     });
   }
@@ -418,8 +360,7 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
       throw createHttpError(429, 'Too many login attempts. Please wait a few minutes.');
     }
 
-    const filePath = sessionFilePath(sessionsDir, id);
-    const record = loadSessionRecord(filePath);
+    const record = await store.loadSessionRecord(id);
 
     if (!record) {
       const dummyHash = await dummyHashPromise;
@@ -439,29 +380,28 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     failedAttempts.delete(pairBucketKey);
 
     const activeRecord = await serializeSessionMutation(id, async () => {
-      const latest = loadSessionRecord(filePath);
+      const latest = await store.loadSessionRecord(id);
       if (!latest) {
         throw createHttpError(401, INVALID_CREDENTIALS_MESSAGE);
       }
-      const { record: reconciledRecord } = reconcileRecordIfNeeded(latest, filePath, nowMs);
+      const { record: reconciledRecord } = await reconcileRecordIfNeeded(latest, id, nowMs);
       return reconciledRecord;
     });
 
     return {
       session: sanitizeSessionForClient(activeRecord),
-      cookieHeader: buildSessionCookieHeader(activeRecord, nowMs, isSecure),
+      cookieHeader: await buildSessionCookieHeader(activeRecord, nowMs, isSecure),
     };
   }
 
   async function authenticateRequest(req, nowMs = Date.now()) {
     const token = parseSessionCookie(req);
-    const payload = verifySessionToken(token, nowMs);
+    const payload = await verifySessionToken(token, nowMs);
     if (!payload) {
       return null;
     }
 
-    const filePath = sessionFilePath(sessionsDir, payload.sid);
-    const record = loadSessionRecord(filePath);
+    const record = await store.loadSessionRecord(payload.sid);
     if (!record || record.id !== payload.sid || record.tokenVersion !== payload.ver) {
       return null;
     }
@@ -475,11 +415,11 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     }
 
     return serializeSessionMutation(record.id, async () => {
-      const latest = loadSessionRecord(filePath);
+      const latest = await store.loadSessionRecord(payload.sid);
       if (!latest || latest.id !== payload.sid || latest.tokenVersion !== payload.ver) {
         return null;
       }
-      const { record: updated } = reconcileRecordIfNeeded(latest, filePath, nowMs);
+      const { record: updated } = await reconcileRecordIfNeeded(latest, payload.sid, nowMs);
       return sanitizeSessionForClient(updated);
     });
   }
@@ -492,12 +432,11 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
     const idCheck = validateSessionId(sessionId);
     if (!idCheck.ok) return;
     const id = idCheck.id;
-    const filePath = sessionFilePath(sessionsDir, id);
 
     await serializeSessionMutation(id, async () => {
-      const record = loadSessionRecord(filePath);
+      const record = await store.loadSessionRecord(id);
       if (!record) return;
-      saveSessionRecord(filePath, {
+      await store.saveSessionRecord(id, {
         ...record,
         tokenVersion: record.tokenVersion + 1,
       });
@@ -510,10 +449,9 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
       throw createHttpError(400, idCheck.error);
     }
     const id = idCheck.id;
-    const filePath = sessionFilePath(sessionsDir, id);
 
     return serializeSessionMutation(id, async () => {
-      const record = loadSessionRecord(filePath);
+      const record = await store.loadSessionRecord(id);
       if (!record) {
         throw createHttpError(404, 'Session not found.');
       }
@@ -534,7 +472,7 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit }
         archived: Array.isArray(nextState?.archived) ? nextState.archived : reconciled.state.archived,
       };
 
-      saveSessionRecord(filePath, updatedRecord);
+      await store.saveSessionRecord(id, updatedRecord);
       return sanitizeSessionForClient(updatedRecord);
     });
   }

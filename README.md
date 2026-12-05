@@ -36,6 +36,11 @@ Copy `.env.example` or set these in your hosting provider:
 | `GEMINI_API_KEY` | *(empty)* | Optional Google Gemini API key for Friend Recommendations auto-fill |
 | `GEMINI_MODEL` | `gemini-4-hydrogen` | Gemini model used for metadata auto-fill |
 | `RECOMMENDATION_BATCH_QUOTA` | `5` | Pending friend picks before automatic batch sync (`5` or `6`) |
+| `RECOMMENDATION_AUTOFILL_RATE_LIMIT` | `20` | Max Gemini autofill / mood wheel requests per IP per 10 minutes |
+| `ADMIN_PIN` | *(empty)* | Optional moderator PIN protecting Sync Now and Remove actions |
+| `UPSTASH_REDIS_REST_URL` | *(empty)* | Optional Upstash Redis REST URL for serverless persistence (Vercel) |
+| `UPSTASH_REDIS_REST_TOKEN` | *(empty)* | Optional Upstash Redis REST Bearer token |
+| `UPSTASH_KEY_PREFIX` | `cinema-roulette:` | Optional Redis key prefix for multi-environment isolation |
 
 ## Deployment
 
@@ -48,7 +53,7 @@ docker run -d -p 3000:3000 -v cinema_data:/app/data -e SESSION_SECRET="your-rand
 
 ### Vercel
 
-Includes [`vercel.json`](vercel.json) and [`api/index.js`](api/index.js) serving static assets from `public/` and routing `/api/*` + `/healthz` to the Node serverless function. Note that Vercel's `/tmp` storage is ephemeral across cold starts, so set `SESSION_SECRET` and use Render/Docker with a persistent disk when you need multi-day private session persistence.
+Includes [`vercel.json`](vercel.json) and [`api/index.js`](api/index.js) serving static assets from `public/` and routing `/api/*` + `/healthz` to the Node serverless function. To persist Friend Recommendations and Private Sessions across serverless cold starts, configure `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` (no extra dependencies required), otherwise Vercel falls back to ephemeral `/tmp` storage.
 
 ### Render (1-Click Blueprint)
 
