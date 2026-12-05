@@ -31,9 +31,12 @@ function emptyRecommendationsState() {
   };
 }
 
+const MAX_STORED_VOTERS = 20;
+
 function sanitizeText(value, maxLen) {
   if (typeof value !== 'string') return '';
   return value
+    .replace(/[\r\n\t]+/g, ' ')
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -62,7 +65,7 @@ export function normalizeTitleKey(title) {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/&/g, ' and ')
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -80,6 +83,34 @@ function isSameTitleAndYear(a, b) {
   return true;
 }
 
+function normalizeVotesAndVoters(entry, fallbackVoter) {
+  const rawVoters = Array.isArray(entry?.voters) ? entry.voters : [];
+  const voters = [];
+  const seen = new Set();
+
+  const pushVoter = (name) => {
+    const clean = sanitizeText(String(name ?? ''), 40);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (voters.length < MAX_STORED_VOTERS) {
+      voters.push(clean);
+    }
+  };
+
+  for (const candidate of rawVoters) {
+    pushVoter(candidate);
+  }
+  if (voters.length === 0) {
+    pushVoter(fallbackVoter || 'Friend');
+  }
+
+  const rawVotes = Number.isInteger(entry?.votes) && entry.votes >= 1 ? entry.votes : voters.length;
+  const votes = Math.max(rawVotes, voters.length, 1);
+  return { votes, voters };
+}
+
 function sanitizeStoredItem(entry, isActive = false) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
   const title = sanitizeText(entry.title, 120);
@@ -92,6 +123,7 @@ function sanitizeStoredItem(entry, isActive = false) {
   const language = sanitizeText(entry.language, 60) || 'English';
   const subcategory = sanitizeText(entry.subcategory, 80) || 'Friend Recommendations';
   const recommendedBy = sanitizeText(entry.recommendedBy, 40) || 'Friend';
+  const { votes, voters } = normalizeVotesAndVoters(entry, recommendedBy);
 
   if (!isActive) {
     const pendingId = sanitizeText(entry.pendingId, 64);
@@ -106,6 +138,8 @@ function sanitizeStoredItem(entry, isActive = false) {
       subcategory,
       synopsis,
       recommendedBy,
+      votes,
+      voters,
       acceptedAt: Number.isFinite(entry.acceptedAt) ? entry.acceptedAt : Date.now(),
       autofillSource: entry.autofillSource === 'gemini' ? 'gemini' : 'manual',
     };
@@ -131,6 +165,8 @@ function sanitizeStoredItem(entry, isActive = false) {
     part: sanitizeText(entry.part, 120) || RECOMMENDATIONS_PART,
     synopsis,
     recommendedBy,
+    votes,
+    voters,
     acceptedAt: Number.isFinite(entry.acceptedAt) ? entry.acceptedAt : Date.now(),
     syncedAt: Number.isFinite(entry.syncedAt) ? entry.syncedAt : Date.now(),
     isFriendRecommended: true,
@@ -363,6 +399,7 @@ export function applyBatchSync(recState, baseCatalog, nowMs = Date.now()) {
     }
 
     const catalogMatch = (baseCatalog?.items || []).find((item) => isSameTitleAndYear(entry, item));
+    const { votes, voters } = normalizeVotesAndVoters(entry, entry.recommendedBy);
     if (catalogMatch) {
       if (
         suppressedSet.has(catalogMatch.id) ||
@@ -385,6 +422,8 @@ export function applyBatchSync(recState, baseCatalog, nowMs = Date.now()) {
         part: catalogMatch.part || RECOMMENDATIONS_PART,
         synopsis: entry.synopsis,
         recommendedBy: entry.recommendedBy,
+        votes,
+        voters,
         acceptedAt: entry.acceptedAt,
         syncedAt: nowMs,
         isFriendRecommended: true,
@@ -415,6 +454,8 @@ export function applyBatchSync(recState, baseCatalog, nowMs = Date.now()) {
       part: RECOMMENDATIONS_PART,
       synopsis: entry.synopsis,
       recommendedBy: entry.recommendedBy,
+      votes,
+      voters,
       acceptedAt: entry.acceptedAt,
       syncedAt: nowMs,
       isFriendRecommended: true,
@@ -503,6 +544,8 @@ export function addPendingRecommendation(
   const pendingEntry = {
     pendingId: `pend-${crypto.randomUUID().slice(0, 8)}`,
     ...clean,
+    votes: 1,
+    voters: [clean.recommendedBy],
     acceptedAt: nowMs,
   };
 
@@ -511,7 +554,9 @@ export function addPendingRecommendation(
     ...safeState,
     pending: nextPending,
     batchWindowStartedAt:
-      safeState.pending.length === 0 || !Number.isFinite(safeState.batchWindowStartedAt)
+      !Array.isArray(safeState.pending) ||
+      safeState.pending.length === 0 ||
+      !Number.isFinite(safeState.batchWindowStartedAt)
         ? nowMs
         : safeState.batchWindowStartedAt,
   };
@@ -578,6 +623,82 @@ export function removeRecommendation(recState, target = {}) {
   }
 
   return { state: safeState, removed: false };
+}
+
+function applyVoteToEntry(entry, rawVoterName) {
+  const voter =
+    sanitizeText(typeof rawVoterName === 'string' ? rawVoterName : '', 40) || 'Friend';
+  const { votes, voters } = normalizeVotesAndVoters(entry, entry.recommendedBy);
+  const voterKey = voter.toLowerCase();
+  if (voters.some((existing) => existing.toLowerCase() === voterKey)) {
+    return {
+      alreadyVoted: true,
+      entry: { ...entry, votes, voters },
+    };
+  }
+  const nextVoters = voters.length < MAX_STORED_VOTERS ? [...voters, voter] : [...voters];
+  return {
+    alreadyVoted: false,
+    entry: {
+      ...entry,
+      votes: votes + 1,
+      voters: nextVoters,
+    },
+  };
+}
+
+/**
+ * Cast a +1 friend vote on a pending or active recommendation with case-insensitive voter dedupe.
+ * @param {object} recState
+ * @param {{ pendingId?: string, id?: string }} target
+ * @param {string} [voterName]
+ */
+export function voteRecommendation(recState, target = {}, voterName = 'Friend') {
+  const safeState = recState || emptyRecommendationsState();
+  const pendingId = typeof target?.pendingId === 'string' ? target.pendingId.trim() : '';
+  const activeId = typeof target?.id === 'string' ? target.id.trim() : '';
+
+  if (!pendingId && !activeId) {
+    throw createHttpError(400, 'Specify a pendingId or id to vote.');
+  }
+
+  if (pendingId) {
+    const pendingList = Array.isArray(safeState.pending) ? safeState.pending : [];
+    const idx = pendingList.findIndex((entry) => entry.pendingId === pendingId);
+    if (idx !== -1) {
+      const updated = applyVoteToEntry(pendingList[idx], voterName);
+      const nextPending = pendingList.map((entry, i) => (i === idx ? updated.entry : entry));
+      return {
+        state: {
+          ...safeState,
+          pending: nextPending,
+        },
+        entry: updated.entry,
+        kind: 'pending',
+        alreadyVoted: updated.alreadyVoted,
+      };
+    }
+  }
+
+  if (activeId) {
+    const activeList = Array.isArray(safeState.active) ? safeState.active : [];
+    const idx = activeList.findIndex((entry) => entry.id === activeId);
+    if (idx !== -1) {
+      const updated = applyVoteToEntry(activeList[idx], voterName);
+      const nextActive = activeList.map((entry, i) => (i === idx ? updated.entry : entry));
+      return {
+        state: {
+          ...safeState,
+          active: nextActive,
+        },
+        entry: updated.entry,
+        kind: 'active',
+        alreadyVoted: updated.alreadyVoted,
+      };
+    }
+  }
+
+  throw createHttpError(404, 'Recommendation not found.');
 }
 
 /**

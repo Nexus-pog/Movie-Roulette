@@ -11,6 +11,7 @@ const MAX_LIMITER_KEYS = 2000;
 function sanitizeField(value, maxLen) {
   if (typeof value !== 'string') return '';
   return value
+    .replace(/[\r\n\t]+/g, ' ')
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -278,7 +279,7 @@ export function createGeminiAutofillService({
           reason: null,
           draft: {
             title: resolvedTitle,
-            year: resolvedYear || '2024',
+            year: resolvedYear,
             language: sanitizeField(parsed.language, 60) || 'English',
             type: VALID_TYPES.includes(parsed.type) ? parsed.type : fallbackType,
             tier: VALID_TIERS.includes(parsed.tier) ? parsed.tier : 'underrated',

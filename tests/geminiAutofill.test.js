@@ -205,4 +205,38 @@ describe('geminiAutofill service', () => {
     assert.equal(res.failed, false);
     assert.equal(res.draft.title, 'Cure');
   });
+
+  it('preserves empty year instead of defaulting to 2024 and converts synopsis newlines to spaces', async () => {
+    const service = createGeminiAutofillService({
+      apiKey: 'test-key',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            outputs: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  found: true,
+                  title: 'Unknown Indie',
+                  year: '',
+                  language: 'English',
+                  type: 'movie',
+                  tier: 'underrated',
+                  subcategory: 'Indie Drama',
+                  synopsis: 'Line one.\nLine two.\tTabbed.',
+                }),
+              },
+            ],
+          };
+        },
+      }),
+    });
+
+    const res = await service.autofillTitle({ title: 'Unknown Indie' });
+    assert.equal(res.found, true);
+    assert.equal(res.draft.year, '');
+    assert.equal(res.draft.synopsis, 'Line one. Line two. Tabbed.');
+  });
 });

@@ -16,6 +16,7 @@ import {
   applyBatchSync,
   reconcileRecommendations,
   removeRecommendation,
+  voteRecommendation,
   buildEffectiveCatalog,
   buildRecommendationsMeta,
 } from '../src/recommendations.js';
@@ -266,6 +267,89 @@ describe('recommendations store & batch sync', () => {
           5,
         ),
       (err) => err.statusCode === 409,
+    );
+  });
+});
+
+describe('Wave 1 recommendations polish and voting', () => {
+  it('preserves Unicode letters/digits in normalizeTitleKey and converts newlines to spaces in synopsis', () => {
+    assert.equal(normalizeTitleKey('千と千尋の神隠し'), '千と千尋の神隠し');
+    assert.equal(normalizeTitleKey('Café & 2046!'), 'cafe and 2046');
+
+    const added = addPendingRecommendation(
+      {},
+      {
+        title: 'Spirited Away',
+        year: '2001',
+        language: 'Japanese (with subtitles)',
+        type: 'movie',
+        tier: 'underrated',
+        subcategory: 'Fantasy',
+        synopsis: 'First line.\nSecond line.\tIndented.',
+        recommendedBy: 'Sora',
+      },
+      baseCatalog,
+      1_700_000_000_000,
+      5,
+    );
+    assert.equal(added.accepted.synopsis, 'First line. Second line. Indented.');
+    assert.equal(added.accepted.votes, 1);
+    assert.deepEqual(added.accepted.voters, ['Sora']);
+  });
+
+  it('supports voteRecommendation on pending and active entries with case-insensitive dedupe, 20-voter cap, and sync carry-over', () => {
+    const t0 = 1_700_000_000_000;
+    const added = addPendingRecommendation(
+      {},
+      {
+        title: 'Obscure Festival Gem',
+        year: '2016',
+        language: 'English',
+        type: 'movie',
+        tier: 'underrated',
+        synopsis: 'A hidden festival film.',
+        recommendedBy: 'Maya',
+      },
+      baseCatalog,
+      t0,
+      5,
+    );
+    const pendingId = added.accepted.pendingId;
+
+    // Case-insensitive duplicate voter does not increment votes
+    const dupVote = voteRecommendation(added.state, { pendingId }, 'maya');
+    assert.equal(dupVote.alreadyVoted, true);
+    assert.equal(dupVote.entry.votes, 1);
+    assert.deepEqual(dupVote.entry.voters, ['Maya']);
+
+    // Unique votes increment both votes and voters, capping voters list at 20
+    let currentState = dupVote.state;
+    for (let i = 1; i <= 22; i += 1) {
+      const voted = voteRecommendation(currentState, { pendingId }, `Friend ${i}`);
+      assert.equal(voted.alreadyVoted, false);
+      currentState = voted.state;
+    }
+    const pendingAfter = currentState.pending.find((item) => item.pendingId === pendingId);
+    assert.equal(pendingAfter.votes, 23);
+    assert.equal(pendingAfter.voters.length, 20);
+    assert.equal(pendingAfter.voters[0], 'Maya');
+
+    // Votes and voters carry over to active when batch-synced, and active entries can still receive votes
+    const synced = applyBatchSync(currentState, baseCatalog, t0 + 1000, 5);
+    const activeEntry = synced.state.active.find((item) => item.title === 'Obscure Festival Gem');
+    assert.ok(activeEntry);
+    assert.equal(activeEntry.votes, 23);
+    assert.equal(activeEntry.voters.length, 20);
+
+    const activeVote = voteRecommendation(synced.state, { id: activeEntry.id }, 'Latecomer');
+    assert.equal(activeVote.kind, 'active');
+    assert.equal(activeVote.alreadyVoted, false);
+    assert.equal(activeVote.entry.votes, 24);
+    assert.equal(activeVote.entry.voters.length, 20);
+
+    assert.throws(
+      () => voteRecommendation(activeVote.state, { id: 'missing-id' }, 'Maya'),
+      (err) => err.statusCode === 404,
     );
   });
 });
