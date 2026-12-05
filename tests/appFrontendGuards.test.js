@@ -39,13 +39,28 @@ function createMockElement(id = '', tagName = 'div') {
     getAttribute: (k) => attrs.get(k) ?? null,
     append: (...nodes) => {
       for (const n of nodes) {
-        if (n && typeof n === 'object') children.push(n);
+        if (n && typeof n === 'object') {
+          n.parentNode = el;
+          children.push(n);
+        }
       }
     },
     querySelector: () => null,
-    querySelectorAll: () => [],
-    closest: () => null,
-    focus: () => {},
+    querySelectorAll: (selector) => {
+      const m = String(selector || '').match(/^button\[data-([a-z-]+)\]$/i);
+      if (!m) return [];
+      const key = m[1];
+      return children.filter((c) => Object.prototype.hasOwnProperty.call(c.dataset, key));
+    },
+    closest: (selector) => {
+      const m = String(selector || '').match(/^button\[data-([a-z-]+)\]$/i);
+      if (m && Object.prototype.hasOwnProperty.call(el.dataset, m[1])) return el;
+      if (selector === 'button' && el.tagName === 'BUTTON') return el;
+      return null;
+    },
+    focus: () => {
+      if (typeof el._onFocus === 'function') el._onFocus(el);
+    },
     showModal: () => {
       el.open = true;
     },
@@ -57,11 +72,17 @@ function createMockElement(id = '', tagName = 'div') {
       listeners.get(type).push(fn);
     },
     dispatch: async (type, eventObj = {}) => {
-      const list = listeners.get(type) || [];
-      for (const fn of list) {
-        await fn({ preventDefault() {}, stopPropagation() {}, target: el, ...eventObj });
+      const evt = { preventDefault() {}, stopPropagation() {}, target: el, ...eventObj };
+      let cur = el;
+      while (cur) {
+        const list = cur._listeners ? cur._listeners.get(type) || [] : [];
+        for (const fn of list) {
+          await fn(evt);
+        }
+        cur = cur.parentNode || null;
       }
     },
+    _listeners: listeners,
     get options() {
       return children;
     },
@@ -78,15 +99,24 @@ function createMockElement(id = '', tagName = 'div') {
   return el;
 }
 
-function bootApp({ initialCatalog, initialRecs, onFetch }) {
+function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch = '' }) {
   const byId = new Map();
+  const docListeners = new Map();
   const intervalCallbacks = [];
   let wheelIsSpinning = false;
   let setSlicesCalls = 0;
+  let spinCalls = 0;
+  let mutedState = false;
   let activeSlice = null;
 
-  const getOrCreateEl = (id) => {
-    if (!byId.has(id)) byId.set(id, createMockElement(id));
+  const getOrCreateEl = (id, tagName = 'div') => {
+    if (!byId.has(id)) {
+      const created = createMockElement(id, tagName);
+      created._onFocus = (targetEl) => {
+        doc.activeElement = targetEl;
+      };
+      byId.set(id, created);
+    }
     return byId.get(id);
   };
 
@@ -95,12 +125,27 @@ function bootApp({ initialCatalog, initialRecs, onFetch }) {
     'filter-subcategory',
     'subcategory-trigger-label',
     'subcategory-options-list',
+    'subcategory-popover',
+    'filter-search',
+    'filter-decade',
+    'filter-language',
+    'reset-filters-btn',
     'eligible-count',
     'recommended-mode-btn',
     'recommended-mode-count',
     'add-movie-btn',
     'add-movie-pending-badge',
     'recommend-modal',
+    'recommend-close-btn',
+    'rec-invite-banner',
+    'rec-duplicate-row',
+    'rec-duplicate-banner',
+    'rec-vote-dup-btn',
+    'rec-copy-invite-btn',
+    'rec-admin-bar',
+    'rec-admin-pin-input',
+    'rec-admin-unlock-btn',
+    'rec-batch-feedback',
     'rec-active-list',
     'rec-pending-list',
     'rec-sync-now-btn',
@@ -112,8 +157,28 @@ function bootApp({ initialCatalog, initialRecs, onFetch }) {
     'spin-btn',
     'hub-spin-btn',
     'reshuffle-btn',
+    'mute-btn',
+    'rec-edit-title',
+    'rec-edit-year',
+    'rec-edit-friend',
   ]) {
-    getOrCreateEl(id);
+    getOrCreateEl(id, id.includes('input') || id === 'filter-search' ? 'input' : 'div');
+  }
+  getOrCreateEl('subcategory-popover').hidden = true;
+
+  for (const dec of ['all', 'pre90s', '90s', '00s', '10s', '20s']) {
+    const b = createMockElement(`decade-${dec}`, 'button');
+    b.dataset.decade = dec;
+    b._onFocus = (targetEl) => { doc.activeElement = targetEl; };
+    byId.set(b.id, b);
+    byId.get('filter-decade').append(b);
+  }
+  for (const lang of ['all', 'english', 'subtitled']) {
+    const b = createMockElement(`lang-${lang}`, 'button');
+    b.dataset.language = lang;
+    b._onFocus = (targetEl) => { doc.activeElement = targetEl; };
+    byId.set(b.id, b);
+    byId.get('filter-language').append(b);
   }
 
   const doc = {
@@ -124,11 +189,21 @@ function bootApp({ initialCatalog, initialRecs, onFetch }) {
     createElement: (tag) => createMockElement('', tag),
     createElementNS: (_ns, tag) => createMockElement('', tag),
     createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
-    addEventListener: () => {},
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatch: async (type, eventObj = {}) => {
+      const list = docListeners.get(type) || [];
+      for (const fn of list) {
+        await fn({ preventDefault() {}, stopPropagation() {}, target: doc.activeElement || doc.documentElement, ...eventObj });
+      }
+    },
   };
 
   const sandbox = {
     URL,
+    URLSearchParams,
     Date,
     Math,
     Set,
@@ -158,7 +233,13 @@ function bootApp({ initialCatalog, initialRecs, onFetch }) {
       setItem: () => {},
       removeItem: () => {},
     },
-    location: { protocol: 'http:' },
+    location: {
+      protocol: 'http:',
+      origin: 'http://127.0.0.1:3000',
+      pathname: '/',
+      search: initialLocationSearch,
+      href: `http://127.0.0.1:3000/${initialLocationSearch}`,
+    },
     fetch: async (url, options = {}) => onFetch(url, options, { initialCatalog, initialRecs }),
     CR: {
       createWheel: () => ({
@@ -168,13 +249,15 @@ function bootApp({ initialCatalog, initialRecs, onFetch }) {
         },
         getActiveSlice: () => activeSlice,
         isSpinning: () => wheelIsSpinning,
-        spinToIndex: async () => {},
+        spinToIndex: async () => {
+          spinCalls += 1;
+        },
         nudgeSettle: () => {},
         refreshTheme: () => {},
       }),
       createSoundEngine: () => ({
-        isMuted: () => false,
-        setMuted: () => {},
+        isMuted: () => mutedState,
+        setMuted: (v) => { mutedState = Boolean(v); },
         unlock: () => {},
         playTick: () => {},
         playWin: () => {},
@@ -205,9 +288,16 @@ function bootApp({ initialCatalog, initialRecs, onFetch }) {
 
   return {
     byId,
+    doc,
     intervalCallbacks,
     setSpinning(val) {
       wheelIsSpinning = val;
+    },
+    getSpinCalls() {
+      return spinCalls;
+    },
+    isMuted() {
+      return mutedState;
     },
     getSetSlicesCalls() {
       return setSlicesCalls;
@@ -371,5 +461,94 @@ describe('public/app.js frontend guards', () => {
     }
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(appHarness.getSetSlicesCalls(), 0);
+  });
+
+  it('supports Wave 1 Era & Language quick filters, keyboard shortcuts, +1 duplicate vote, and closable ?suggest=1 mode', async () => {
+    const items = [
+      { id: '001', title: '90s English', year: '1997', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Drama', synopsis: 'A.' },
+      { id: '002', title: '20s Subtitled', year: '2022', language: 'Korean (English Subtitles)', type: 'movie', tier: 'underrated', subcategory: 'Drama', synopsis: 'B.' },
+    ];
+    let pendingEntry = { pendingId: 'pend-1', title: 'Friend Pick', year: '2024', type: 'movie', recommendedBy: 'Maya', votes: 1, voters: ['Maya'] };
+    const fetchCalls = [];
+
+    const appHarness = bootApp({
+      initialLocationSearch: '?suggest=1',
+      onFetch: async (url, options = {}) => {
+        fetchCalls.push({ url, body: options.body ? JSON.parse(options.body) : null });
+        if (url === '/api/catalog') {
+          return { ok: true, status: 200, json: async () => ({ items, recommendedItems: [], parts: [], subcategories: ['Drama'], recommendationsMeta: { quota: 5 } }) };
+        }
+        if (url === '/api/recommendations') {
+          return { ok: true, status: 200, json: async () => ({ pending: [pendingEntry], active: [], suppressedCatalogIds: [], retired: [], quota: 5, adminPinRequired: true, serverNow: Date.now() }) };
+        }
+        if (url === '/api/recommendations/check-duplicate') {
+          return { ok: true, status: 200, json: async () => ({ duplicateStatus: { kind: 'pending', message: 'Already in pending.', existing: pendingEntry } }) };
+        }
+        if (url === '/api/recommendations/vote') {
+          pendingEntry = { ...pendingEntry, votes: 2, voters: ['Maya', 'Sam'] };
+          return { ok: true, status: 200, json: async () => ({ voted: true, alreadyVoted: false, entry: pendingEntry, state: { pending: [pendingEntry], active: [] }, catalogMeta: { quota: 5 }, serverNow: Date.now() }) };
+        }
+        if (url === '/api/spin') {
+          return { ok: true, status: 200, json: async () => ({ selected: items[0], stateless: true, serverNow: Date.now() }) };
+        }
+        if (url === '/api/sessions/me') {
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, session: null, serverNow: Date.now() }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    // ?suggest=1 auto-opens #recommend-modal, shows banner, hides moderator controls, and remains closable
+    assert.equal(appHarness.byId.get('recommend-modal').open, true);
+    assert.equal(appHarness.byId.get('rec-invite-banner').hidden, false);
+    assert.equal(appHarness.byId.get('rec-sync-now-btn').hidden, true);
+    assert.equal(appHarness.byId.get('rec-copy-invite-btn').hidden, true);
+    assert.equal(appHarness.byId.get('rec-admin-bar').hidden, true);
+
+    // Trigger duplicate check in modal and click +1 Vote button
+    appHarness.byId.get('rec-edit-title').value = 'Friend Pick';
+    appHarness.byId.get('rec-edit-friend').value = 'Sam';
+    await appHarness.byId.get('rec-edit-title').dispatch('input');
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(appHarness.byId.get('rec-vote-dup-btn').hidden, false);
+    await appHarness.byId.get('rec-vote-dup-btn').dispatch('click');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(fetchCalls.some((c) => c.url === '/api/recommendations/vote' && c.body.pendingId === 'pend-1' && c.body.voterName === 'Sam'));
+
+    // Shortcuts must NOT trigger while recommend-modal is open
+    await appHarness.doc.dispatch('keydown', { key: 'm' });
+    assert.equal(appHarness.isMuted(), false);
+
+    // Closing recommend-modal unlocks normal wheel & keyboard shortcuts
+    await appHarness.byId.get('recommend-close-btn').dispatch('click');
+    assert.equal(appHarness.byId.get('recommend-modal').open, false);
+
+    // Filter by decade 90s and language english
+    await appHarness.byId.get('decade-90s').dispatch('click');
+    assert.equal(appHarness.byId.get('eligible-count').textContent, '1 Curated Titles');
+    await appHarness.byId.get('lang-subtitled').dispatch('click');
+    assert.equal(appHarness.byId.get('eligible-count').textContent, '0 Curated Titles');
+    await appHarness.byId.get('reset-filters-btn').dispatch('click');
+    assert.equal(appHarness.byId.get('eligible-count').textContent, '2 Curated Titles');
+
+    // Keyboard shortcuts: m toggles mute, / focuses search (ignoring next 'r' inside input), then r reshuffles and Space spins
+    await appHarness.doc.dispatch('keydown', { key: 'm' });
+    assert.equal(appHarness.isMuted(), true);
+    await appHarness.doc.dispatch('keydown', { key: '/' });
+    assert.equal(appHarness.doc.activeElement, appHarness.byId.get('filter-search'));
+
+    appHarness.resetSetSlicesCalls();
+    await appHarness.doc.dispatch('keydown', { key: 'r' });
+    assert.equal(appHarness.getSetSlicesCalls(), 0); // suppressed while filter-search is focused
+
+    appHarness.doc.activeElement = null;
+    await appHarness.doc.dispatch('keydown', { key: 'r' });
+    assert.equal(appHarness.getSetSlicesCalls(), 1);
+
+    await appHarness.doc.dispatch('keydown', { key: ' ', code: 'Space' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(appHarness.getSpinCalls(), 1);
   });
 });

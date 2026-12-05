@@ -61,6 +61,8 @@
     filterPools: document.getElementById('filter-pools'),
     poolAllBtn: document.getElementById('pool-all-btn'),
     filterTiers: document.getElementById('filter-tiers'),
+    filterDecade: document.getElementById('filter-decade'),
+    filterLanguage: document.getElementById('filter-language'),
     filterSearch: document.getElementById('filter-search'),
     searchClearBtn: document.getElementById('search-clear-btn'),
     themeToggleBtn: document.getElementById('theme-toggle-btn'),
@@ -174,6 +176,7 @@
     addMoviePendingBadge: document.getElementById('add-movie-pending-badge'),
     recommendModal: document.getElementById('recommend-modal'),
     recommendCloseBtn: document.getElementById('recommend-close-btn'),
+    recInviteBanner: document.getElementById('rec-invite-banner'),
     recLookupForm: document.getElementById('rec-lookup-form'),
     recTitleInput: document.getElementById('rec-title-input'),
     recFriendInput: document.getElementById('rec-friend-input'),
@@ -193,14 +196,21 @@
     recSubcategoryDatalist: document.getElementById('rec-subcategory-datalist'),
     recEditFriend: document.getElementById('rec-edit-friend'),
     recEditSynopsis: document.getElementById('rec-edit-synopsis'),
+    recDuplicateRow: document.getElementById('rec-duplicate-row'),
     recDuplicateBanner: document.getElementById('rec-duplicate-banner'),
+    recVoteDupBtn: document.getElementById('rec-vote-dup-btn'),
     recAcceptBtn: document.getElementById('rec-accept-btn'),
     recClearBtn: document.getElementById('rec-clear-btn'),
     recSubmitFeedback: document.getElementById('rec-submit-feedback'),
     recBatchProgressLabel: document.getElementById('rec-batch-progress-label'),
     recBatchTimer: document.getElementById('rec-batch-timer'),
     recBatchProgressFill: document.getElementById('rec-batch-progress-fill'),
+    recCopyInviteBtn: document.getElementById('rec-copy-invite-btn'),
     recSyncNowBtn: document.getElementById('rec-sync-now-btn'),
+    recAdminBar: document.getElementById('rec-admin-bar'),
+    recAdminPinInput: document.getElementById('rec-admin-pin-input'),
+    recAdminUnlockBtn: document.getElementById('rec-admin-unlock-btn'),
+    recBatchFeedback: document.getElementById('rec-batch-feedback'),
     recPendingCount: document.getElementById('rec-pending-count'),
     recPendingList: document.getElementById('rec-pending-list'),
     recActiveCount: document.getElementById('rec-active-count'),
@@ -223,8 +233,11 @@
     batchWindowStartedAt: null,
     lastSyncedAt: null,
     geminiConfigured: false,
+    adminPinRequired: false,
   };
   let wheelScope = 'all';
+  let suggestOnlyMode = false;
+  let adminPinToken = '';
   let recAutofillSource = 'manual';
   let autofillInFlight = false;
   let recMutationInFlight = false;
@@ -233,6 +246,7 @@
   let dupCheckTimer = null;
   let dupCheckSeq = 0;
   let lastDupKind = 'none';
+  let lastDupTarget = null;
   let catalogById = new Map();
   let sessionState = { authenticated: false, session: null };
   let offlinePreviewSession = null;
@@ -274,6 +288,8 @@
     types: [...ALL_TYPES],
     tiers: [...ALL_TIERS],
     subcategory: 'all',
+    decade: 'all',
+    language: 'all',
     search: '',
   };
   let wheelMode = 'sample';
@@ -956,6 +972,27 @@
     return wheelScope === 'recommended' ? recommendedCatalogItems : normalCatalogItems;
   }
 
+  function matchesDecadeFilter(yearStr, decade) {
+    if (!decade || decade === 'all') return true;
+    const match = String(yearStr || '').match(/\b(18\d{2}|19\d{2}|20\d{2})\b/);
+    if (!match) return false;
+    const year = Number.parseInt(match[1], 10);
+    if (!Number.isInteger(year)) return false;
+    if (decade === 'pre90s') return year < 1990;
+    if (decade === '90s') return year >= 1990 && year <= 1999;
+    if (decade === '00s') return year >= 2000 && year <= 2009;
+    if (decade === '10s') return year >= 2010 && year <= 2019;
+    if (decade === '20s') return year >= 2020;
+    return false;
+  }
+
+  function matchesLanguageFilter(languageStr, language) {
+    if (!language || language === 'all') return true;
+    const raw = String(languageStr || '');
+    const isPureEnglish = !/subtitles/i.test(raw) && /english/i.test(raw);
+    return language === 'english' ? isPureEnglish : !isPureEnglish;
+  }
+
   function getFilteredEligible() {
     const session = getActiveSessionRecord();
     const excluded = session
@@ -972,6 +1009,8 @@
       if (!activeFilters.types.includes(item.type)) return false;
       if (!activeFilters.tiers.includes(item.tier)) return false;
       if (activeFilters.subcategory !== 'all' && item.subcategory !== activeFilters.subcategory) return false;
+      if (!matchesDecadeFilter(item.year, activeFilters.decade)) return false;
+      if (!matchesLanguageFilter(item.language, activeFilters.language)) return false;
       if (query) {
         const hay = `${item.title} ${item.year} ${item.language} ${item.synopsis} ${item.subcategory} ${item.recommendedBy || ''}`.toLowerCase();
         if (!hay.includes(query)) return false;
@@ -1011,6 +1050,7 @@
         batchWindowStartedAt: Number.isFinite(recData.batchWindowStartedAt) ? recData.batchWindowStartedAt : null,
         lastSyncedAt: Number.isFinite(recData.lastSyncedAt) ? recData.lastSyncedAt : null,
         geminiConfigured: Boolean(recData.geminiConfigured),
+        adminPinRequired: Boolean(recData.adminPinRequired),
       };
     } else if (catData?.recommendationsMeta) {
       const meta = catData.recommendationsMeta;
@@ -1104,6 +1144,18 @@
 
     for (const btn of els.filterTiers?.querySelectorAll('button[data-tier]') || []) {
       const isActive = activeFilters.tiers.includes(btn.dataset.tier);
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    }
+
+    for (const btn of els.filterDecade?.querySelectorAll('button[data-decade]') || []) {
+      const isActive = activeFilters.decade === btn.dataset.decade;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    }
+
+    for (const btn of els.filterLanguage?.querySelectorAll('button[data-language]') || []) {
+      const isActive = activeFilters.language === btn.dataset.language;
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-pressed', String(isActive));
     }
@@ -1821,8 +1873,10 @@
           ? 'Underrated & Essentials'
           : activeFilters.tiers.map((t) => (t === 'underrated' ? 'Underrated' : 'Essential')).join(', ');
       const subText = activeFilters.subcategory === 'all' ? 'all genres' : activeFilters.subcategory;
+      const eraText = activeFilters.decade === 'all' ? '' : ` · ${activeFilters.decade}`;
+      const langText = activeFilters.language === 'all' ? '' : ` · ${activeFilters.language}`;
       const scopePrefix = wheelScope === 'recommended' ? 'Friend Recommendations Only · ' : '';
-      els.poolSummaryReadout.textContent = `${scopePrefix}${eligibleCount} eligible titles across ${poolText} · ${tierText} · ${subText}.`;
+      els.poolSummaryReadout.textContent = `${scopePrefix}${eligibleCount} eligible titles across ${poolText} · ${tierText} · ${subText}${eraText}${langText}.`;
     }
 
     els.modeSampleBtn?.classList.toggle('active', wheelMode === 'sample');
@@ -2640,6 +2694,26 @@
       motion.animateFilterChange(els.wheelShell);
     });
 
+    els.filterDecade?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-decade]');
+      if (!btn || spinInFlight || wheel.isSpinning()) return;
+      const next = btn.dataset.decade || 'all';
+      activeFilters.decade = activeFilters.decade === next && next !== 'all' ? 'all' : next;
+      renderPoolFilterButtons();
+      renderPoolAndWheel(false);
+      motion.animateFilterChange(els.wheelShell);
+    });
+
+    els.filterLanguage?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-language]');
+      if (!btn || spinInFlight || wheel.isSpinning()) return;
+      const next = btn.dataset.language || 'all';
+      activeFilters.language = activeFilters.language === next && next !== 'all' ? 'all' : next;
+      renderPoolFilterButtons();
+      renderPoolAndWheel(false);
+      motion.animateFilterChange(els.wheelShell);
+    });
+
     els.filterSearch?.addEventListener('input', () => {
       activeFilters.search = els.filterSearch.value;
       syncSearchClearButton();
@@ -2709,6 +2783,8 @@
         types: [...ALL_TYPES],
         tiers: [...ALL_TIERS],
         subcategory: 'all',
+        decade: 'all',
+        language: 'all',
         search: '',
       };
       if (els.filterSearch) els.filterSearch.value = '';
@@ -2869,9 +2945,15 @@
     els.recManualBtn?.addEventListener('click', () => openManualReviewPanel());
     els.recEditTitle?.addEventListener('input', scheduleDuplicateCheck);
     els.recEditYear?.addEventListener('input', scheduleDuplicateCheck);
+    els.recVoteDupBtn?.addEventListener('click', () => {
+      if (!lastDupTarget) return;
+      handleVoteRecommendation(lastDupTarget);
+    });
     els.recAcceptBtn?.addEventListener('click', handleAcceptRecommendation);
     els.recClearBtn?.addEventListener('click', clearRecommendationEditor);
+    els.recCopyInviteBtn?.addEventListener('click', handleCopyInviteLink);
     els.recSyncNowBtn?.addEventListener('click', handleSyncRecommendationsNow);
+    els.recAdminUnlockBtn?.addEventListener('click', handleVerifyAdminPin);
 
     els.spinBtn?.addEventListener('click', handleSpin);
     els.hubSpinBtn?.addEventListener('click', handleSpin);
@@ -2890,10 +2972,49 @@
     });
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Tab' || e.key.startsWith('Arrow')) {
+      if (e.key === 'Tab' || String(e.key || '').startsWith('Arrow')) {
         document.documentElement.classList.add('keyboard-nav');
       }
-    }, { passive: true });
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const modalOpen =
+        els.sessionModal?.open ||
+        els.winnerModal?.open ||
+        els.watchModal?.open ||
+        els.recommendModal?.open;
+      const popoverOpen = Boolean(els.subcategoryPopover && !els.subcategoryPopover.hidden);
+      if (modalOpen || popoverOpen) return;
+
+      const activeTag = (document.activeElement?.tagName || e.target?.tagName || '').toUpperCase();
+      if (
+        activeTag === 'INPUT' ||
+        activeTag === 'TEXTAREA' ||
+        activeTag === 'SELECT' ||
+        document.activeElement?.isContentEditable ||
+        e.target?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (e.code === 'Space' || e.key === ' ') {
+        if (activeTag === 'BUTTON' || activeTag === 'A') return;
+        e.preventDefault();
+        handleSpin();
+      } else if (e.key === '/') {
+        e.preventDefault();
+        els.filterSearch?.focus();
+      } else if (String(e.key || '').toLowerCase() === 'r') {
+        if (!spinInFlight && !wheel.isSpinning()) {
+          renderPoolAndWheel(false);
+          wheel.nudgeSettle();
+        }
+      } else if (String(e.key || '').toLowerCase() === 'm') {
+        const nextMuted = !sound.isMuted();
+        sound.setMuted(nextMuted);
+        prefs.muted = sound.isMuted();
+        savePrefs();
+        renderMuteButton();
+      }
+    });
     document.addEventListener('pointerdown', () => {
       document.documentElement.classList.remove('keyboard-nav');
     }, { passive: true });
@@ -2926,13 +3047,25 @@
     if (!els.recDuplicateBanner) return;
     if (!dupStatus || (!dupStatus.message && dupStatus.kind === 'none')) {
       lastDupKind = 'none';
+      lastDupTarget = null;
+      if (els.recDuplicateRow) els.recDuplicateRow.hidden = true;
       els.recDuplicateBanner.hidden = true;
       els.recDuplicateBanner.textContent = '';
+      if (els.recVoteDupBtn) els.recVoteDupBtn.hidden = true;
       if (els.recAcceptBtn) els.recAcceptBtn.disabled = !apiAvailable || recMutationInFlight;
       return;
     }
 
     lastDupKind = dupStatus.kind || 'none';
+    if (lastDupKind === 'pending' && dupStatus.existing?.pendingId) {
+      lastDupTarget = { pendingId: dupStatus.existing.pendingId };
+    } else if (lastDupKind === 'active' && dupStatus.existing?.id) {
+      lastDupTarget = { id: dupStatus.existing.id };
+    } else {
+      lastDupTarget = null;
+    }
+
+    if (els.recDuplicateRow) els.recDuplicateRow.hidden = false;
     els.recDuplicateBanner.hidden = false;
     els.recDuplicateBanner.classList.remove('is-warning', 'is-catalog', 'is-new');
     if (lastDupKind === 'pending' || lastDupKind === 'active') {
@@ -2943,6 +3076,12 @@
       els.recDuplicateBanner.classList.add('is-new');
     }
     els.recDuplicateBanner.textContent = dupStatus.message || '';
+    if (els.recVoteDupBtn) {
+      els.recVoteDupBtn.hidden = !lastDupTarget;
+      const voteCount = Number.isInteger(dupStatus.existing?.votes) ? dupStatus.existing.votes : 1;
+      els.recVoteDupBtn.textContent = `+1 Vote (${voteCount})`;
+      els.recVoteDupBtn.disabled = !apiAvailable || recMutationInFlight;
+    }
     if (els.recAcceptBtn) {
       els.recAcceptBtn.disabled =
         !apiAvailable || recMutationInFlight || lastDupKind === 'pending' || lastDupKind === 'active';
@@ -3042,6 +3181,13 @@
     const pending = Array.isArray(recommendationsState.pending) ? recommendationsState.pending : [];
     const active = Array.isArray(recommendationsState.active) ? recommendationsState.active : [];
     const quota = Number.isFinite(recommendationsState.quota) ? recommendationsState.quota : 5;
+    const isModerator = !suggestOnlyMode;
+
+    if (els.recInviteBanner) els.recInviteBanner.hidden = !suggestOnlyMode;
+    if (els.recCopyInviteBtn) els.recCopyInviteBtn.hidden = !isModerator;
+    if (els.recAdminBar) {
+      els.recAdminBar.hidden = !isModerator || !recommendationsState.adminPinRequired;
+    }
 
     if (els.recBatchProgressLabel) {
       els.recBatchProgressLabel.textContent = `Pending Batch · ${pending.length} / ${quota}`;
@@ -3062,8 +3208,27 @@
       }
     }
     if (els.recSyncNowBtn) {
-      els.recSyncNowBtn.disabled = !apiAvailable || recMutationInFlight || pending.length === 0;
+      els.recSyncNowBtn.hidden = !isModerator;
+      els.recSyncNowBtn.disabled =
+        !isModerator || !apiAvailable || recMutationInFlight || pending.length === 0;
     }
+
+    const createVoteBadge = (votes) => {
+      const pill = document.createElement('span');
+      pill.className = 'rec-vote-pill tabular';
+      pill.textContent = `▲ ${Number.isInteger(votes) && votes >= 1 ? votes : 1}`;
+      return pill;
+    };
+
+    const createVoteBtn = (target, votes) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rec-mini-btn rec-vote-btn';
+      btn.textContent = votes > 1 ? `+1 (${votes})` : '+1';
+      btn.disabled = !apiAvailable || recMutationInFlight;
+      btn.addEventListener('click', () => handleVoteRecommendation(target));
+      return btn;
+    };
 
     if (els.recPendingCount) els.recPendingCount.textContent = String(pending.length);
     if (els.recPendingList) {
@@ -3080,7 +3245,7 @@
 
           const titleEl = document.createElement('p');
           titleEl.className = 'rec-item-title';
-          titleEl.textContent = `${entry.title} (${entry.year})`;
+          titleEl.append(`${entry.title} (${entry.year})`, createVoteBadge(entry.votes));
 
           const metaEl = document.createElement('p');
           metaEl.className = 'rec-item-meta';
@@ -3088,13 +3253,16 @@
 
           const actionsEl = document.createElement('div');
           actionsEl.className = 'rec-item-actions';
-          const remBtn = document.createElement('button');
-          remBtn.type = 'button';
-          remBtn.className = 'rec-mini-btn';
-          remBtn.textContent = 'Remove';
-          remBtn.disabled = !apiAvailable || recMutationInFlight;
-          remBtn.addEventListener('click', () => handleRemoveRecommendation({ pendingId: entry.pendingId }));
-          actionsEl.append(remBtn);
+          if (isModerator) {
+            const remBtn = document.createElement('button');
+            remBtn.type = 'button';
+            remBtn.className = 'rec-mini-btn';
+            remBtn.textContent = 'Remove';
+            remBtn.disabled = !apiAvailable || recMutationInFlight;
+            remBtn.addEventListener('click', () => handleRemoveRecommendation({ pendingId: entry.pendingId }));
+            actionsEl.append(remBtn);
+          }
+          actionsEl.append(createVoteBtn({ pendingId: entry.pendingId }, entry.votes));
 
           li.append(titleEl, metaEl, actionsEl);
           els.recPendingList.append(li);
@@ -3117,7 +3285,7 @@
 
           const titleEl = document.createElement('p');
           titleEl.className = 'rec-item-title';
-          titleEl.textContent = `${entry.title} (${entry.year})`;
+          titleEl.append(`${entry.title} (${entry.year})`, createVoteBadge(entry.votes));
 
           const sourceLabel = entry.source === 'catalog' ? 'Catalog Move' : 'All + Recommended';
           const metaEl = document.createElement('p');
@@ -3132,15 +3300,19 @@
           watchBtn.className = 'rec-mini-btn';
           watchBtn.textContent = 'Watch';
           watchBtn.addEventListener('click', () => openWatchModal(entry));
+          actionsEl.append(watchBtn);
 
-          const remBtn = document.createElement('button');
-          remBtn.type = 'button';
-          remBtn.className = 'rec-mini-btn';
-          remBtn.textContent = 'Remove';
-          remBtn.disabled = !apiAvailable || recMutationInFlight;
-          remBtn.addEventListener('click', () => handleRemoveRecommendation({ id: entry.id }));
+          if (isModerator) {
+            const remBtn = document.createElement('button');
+            remBtn.type = 'button';
+            remBtn.className = 'rec-mini-btn';
+            remBtn.textContent = 'Remove';
+            remBtn.disabled = !apiAvailable || recMutationInFlight;
+            remBtn.addEventListener('click', () => handleRemoveRecommendation({ id: entry.id }));
+            actionsEl.append(remBtn);
+          }
+          actionsEl.append(createVoteBtn({ id: entry.id }, entry.votes));
 
-          actionsEl.append(watchBtn, remBtn);
           li.append(titleEl, metaEl, actionsEl);
           els.recActiveList.append(li);
         }
@@ -3307,21 +3479,118 @@
     }
   }
 
-  async function handleSyncRecommendationsNow() {
+  function getResolvedAdminPin() {
+    return (adminPinToken || els.recAdminPinInput?.value || '').trim();
+  }
+
+  async function handleVerifyAdminPin() {
     if (!apiAvailable || recMutationInFlight) return;
+    const pin = (els.recAdminPinInput?.value || '').trim();
+    if (!pin) {
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = 'Enter a moderator PIN first.';
+      els.recAdminPinInput?.focus();
+      return;
+    }
+    recMutationInFlight = true;
+    try {
+      await apiJson('/api/recommendations/verify-pin', {
+        method: 'POST',
+        body: JSON.stringify({ pin }),
+      });
+      adminPinToken = pin;
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = 'Moderator actions unlocked.';
+      showToast('Moderator actions unlocked.');
+    } catch (err) {
+      adminPinToken = '';
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = err.message || 'Invalid moderator PIN.';
+    } finally {
+      recMutationInFlight = false;
+      renderRecommendModalLists();
+    }
+  }
+
+  async function handleCopyInviteLink() {
+    const origin = global.location?.origin || '';
+    const pathname = global.location?.pathname || '/';
+    const inviteUrl = `${origin}${pathname}?suggest=1`;
+    try {
+      if (global.navigator?.clipboard?.writeText) {
+        await global.navigator.clipboard.writeText(inviteUrl);
+        if (els.recBatchFeedback) {
+          els.recBatchFeedback.textContent = `Copied friend invite link: ${inviteUrl}`;
+        }
+        showToast('Copied friend invite link!');
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    if (els.recBatchFeedback) {
+      els.recBatchFeedback.textContent = `Share link: ${inviteUrl}`;
+    }
+    showToast('Friend invite link ready below.');
+  }
+
+  async function handleVoteRecommendation(target) {
+    if (!apiAvailable || recMutationInFlight) return;
+    const voterName = (
+      els.recEditFriend?.value ||
+      els.recFriendInput?.value ||
+      ''
+    ).trim() || 'Friend';
+    recMutationInFlight = true;
+    renderRecommendModalLists();
+    try {
+      const data = await apiJson('/api/recommendations/vote', {
+        method: 'POST',
+        body: JSON.stringify({ ...target, voterName }),
+      });
+      await refreshCatalogAndRecommendations({ preserveSlices: true });
+      const msg = data.alreadyVoted
+        ? `${voterName} already voted for this title (${data.entry?.votes || 1}).`
+        : `+1 vote recorded (${data.entry?.votes || 1} total)!`;
+      if (els.recSubmitFeedback) els.recSubmitFeedback.textContent = msg;
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = msg;
+      if (els.recVoteDupBtn && !els.recVoteDupBtn.hidden && data.entry) {
+        els.recVoteDupBtn.textContent = `+1 Vote (${data.entry.votes || 1})`;
+      }
+      showToast(msg);
+    } catch (err) {
+      const msg = err.message || 'Unable to submit vote.';
+      if (els.recSubmitFeedback) els.recSubmitFeedback.textContent = msg;
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = msg;
+    } finally {
+      recMutationInFlight = false;
+      renderRecommendModalLists();
+    }
+  }
+
+  async function handleSyncRecommendationsNow() {
+    if (!apiAvailable || recMutationInFlight || suggestOnlyMode) return;
+    const pin = getResolvedAdminPin();
+    if (recommendationsState.adminPinRequired && !pin) {
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = 'Enter moderator PIN above before syncing.';
+      els.recAdminPinInput?.focus();
+      return;
+    }
     recMutationInFlight = true;
     if (els.recSyncNowBtn) els.recSyncNowBtn.disabled = true;
     try {
       const data = await apiJson('/api/recommendations/sync', {
         method: 'POST',
-        body: '{}',
+        headers: pin ? { 'x-admin-pin': pin } : {},
+        body: JSON.stringify(pin ? { pin } : {}),
       });
+      if (pin) adminPinToken = pin;
       await refreshCatalogAndRecommendations({ preserveSlices: false });
       const msg = `Synced ${data.syncedCount || 0} recommendation(s) to Recommended!`;
       if (els.recLookupStatus) els.recLookupStatus.textContent = msg;
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = msg;
       showToast(msg);
     } catch (err) {
-      showToast(err.message || 'Unable to sync recommendations.');
+      const msg = err.message || 'Unable to sync recommendations.';
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = msg;
+      showToast(msg);
     } finally {
       recMutationInFlight = false;
       renderRecommendModalLists();
@@ -3329,18 +3598,29 @@
   }
 
   async function handleRemoveRecommendation(target) {
-    if (!apiAvailable || recMutationInFlight) return;
+    if (!apiAvailable || recMutationInFlight || suggestOnlyMode) return;
+    const pin = getResolvedAdminPin();
+    if (recommendationsState.adminPinRequired && !pin) {
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = 'Enter moderator PIN above before removing.';
+      els.recAdminPinInput?.focus();
+      return;
+    }
     recMutationInFlight = true;
     renderRecommendModalLists();
     try {
       await apiJson('/api/recommendations/remove', {
         method: 'POST',
-        body: JSON.stringify(target),
+        headers: pin ? { 'x-admin-pin': pin } : {},
+        body: JSON.stringify(pin ? { ...target, pin } : target),
       });
+      if (pin) adminPinToken = pin;
       await refreshCatalogAndRecommendations({ preserveSlices: false });
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = 'Removed recommendation.';
       showToast('Removed recommendation.');
     } catch (err) {
-      showToast(err.message || 'Unable to remove recommendation.');
+      const msg = err.message || 'Unable to remove recommendation.';
+      if (els.recBatchFeedback) els.recBatchFeedback.textContent = msg;
+      showToast(msg);
     } finally {
       recMutationInFlight = false;
       renderRecommendModalLists();
@@ -3504,6 +3784,7 @@
   async function init() {
     purgeLegacySessionsStorage();
     prefs = loadPrefs();
+    suggestOnlyMode = new URLSearchParams(global.location?.search || '').get('suggest') === '1';
     applyTheme(prefs.theme, { persist: false, refreshCanvas: true });
     if (typeof prefs.muted === 'boolean' && prefs.muted !== sound.isMuted()) {
       sound.setMuted(prefs.muted);
@@ -3565,6 +3846,9 @@
       renderPoolAndWheel(false);
       setInterval(updateLiveCountdowns, 1000);
       motion.playIntro();
+      if (suggestOnlyMode) {
+        openRecommendModal();
+      }
     } catch {
       setupOfflinePreview();
       motion.playIntro();
