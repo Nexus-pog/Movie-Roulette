@@ -137,6 +137,23 @@
           </div>
         </div>
       </div>
+
+      <div class="filter-quick-row" aria-label="Era and language filters">
+        <div class="filter-pill-group" id="filter-decade" role="group" aria-label="Release era">
+          <button type="button" class="pill-mini active" data-decade="all" aria-pressed="true">All Eras</button>
+          <button type="button" class="pill-mini" data-decade="pre90s" aria-pressed="false">Pre-90s</button>
+          <button type="button" class="pill-mini" data-decade="90s" aria-pressed="false">90s</button>
+          <button type="button" class="pill-mini" data-decade="00s" aria-pressed="false">00s</button>
+          <button type="button" class="pill-mini" data-decade="10s" aria-pressed="false">10s</button>
+          <button type="button" class="pill-mini" data-decade="20s" aria-pressed="false">20s</button>
+        </div>
+
+        <div class="filter-pill-group" id="filter-language" role="group" aria-label="Spoken language">
+          <button type="button" class="pill-mini active" data-language="all" aria-pressed="true">All Langs</button>
+          <button type="button" class="pill-mini" data-language="english" aria-pressed="false">English</button>
+          <button type="button" class="pill-mini" data-language="subtitled" aria-pressed="false">Subtitled</button>
+        </div>
+      </div>
     </section>
 
     <div class="workspace-grid">
@@ -380,6 +397,12 @@
         <span>Cinema Roulette · Curated Screening Studio</span>
         <span>24-Hour Active Watchlist · Private Server Sessions</span>
       </div>
+      <div class="colophon-shortcuts" aria-label="Keyboard shortcuts">
+        <span><kbd>Space</kbd> Spin</span>
+        <span><kbd>/</kbd> Search</span>
+        <span><kbd>R</kbd> Reshuffle 24</span>
+        <span><kbd>M</kbd> Mute Sound</span>
+      </div>
     </footer>
   </section>
 
@@ -601,6 +624,10 @@
         </button>
       </header>
 
+      <div class="rec-invite-banner" id="rec-invite-banner" role="note" hidden>
+        <strong>Friend Suggestion Mode</strong> — Drop a title below and vote on friend picks. Close anytime to spin the wheel.
+      </div>
+
       <section class="rec-lookup-section" aria-label="Lookup movie with Gemini">
         <p class="dialog-lead">Add a pick from a friend, auto-fill details with Google Gemini, verify everything looks accurate, and accept it into the batch queue.</p>
         <form id="rec-lookup-form" class="rec-lookup-form" novalidate>
@@ -688,7 +715,10 @@
           </div>
         </div>
 
-        <p class="rec-duplicate-banner" id="rec-duplicate-banner" role="status" aria-live="polite" hidden></p>
+        <div class="rec-duplicate-row" id="rec-duplicate-row" hidden>
+          <p class="rec-duplicate-banner" id="rec-duplicate-banner" role="status" aria-live="polite" hidden></p>
+          <button type="button" class="btn-outline cobalt-outline rec-vote-dup-btn" id="rec-vote-dup-btn" hidden>+1 Vote</button>
+        </div>
 
         <div class="rec-review-actions">
           <button type="button" class="btn-outline cobalt-outline" id="rec-accept-btn">Accept Recommendation</button>
@@ -705,12 +735,19 @@
           </div>
           <div class="rec-batch-controls">
             <span class="rec-batch-timer tabular" id="rec-batch-timer">—</span>
+            <button type="button" class="btn-outline" id="rec-copy-invite-btn">Copy Invite Link</button>
             <button type="button" class="btn-outline" id="rec-sync-now-btn" disabled>Sync Now</button>
           </div>
+        </div>
+        <div class="rec-admin-bar" id="rec-admin-bar" hidden>
+          <label class="sr-only" for="rec-admin-pin-input">Moderator PIN</label>
+          <input type="password" id="rec-admin-pin-input" class="dialog-input rec-admin-pin-input" maxlength="64" placeholder="Moderator PIN to Sync or Remove" autocomplete="off">
+          <button type="button" class="btn-outline" id="rec-admin-unlock-btn">Unlock</button>
         </div>
         <div class="progress-track rec-progress-track">
           <div class="progress-fill" id="rec-batch-progress-fill"></div>
         </div>
+        <p class="dialog-feedback rec-status-msg" id="rec-batch-feedback" role="status" aria-live="polite"></p>
 
         <div class="rec-lists-wrap">
           <div class="rec-list-block">
