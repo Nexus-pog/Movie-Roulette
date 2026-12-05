@@ -18,6 +18,7 @@ import { createSessionManager } from './sessions.js';
 import {
   validateRegion,
   normalizeRegion,
+  extractStartYear,
   createWatchProviderService,
 } from './watchProviders.js';
 import {
@@ -29,6 +30,7 @@ import {
   applyBatchSync,
   reconcileRecommendations,
   removeRecommendation,
+  voteRecommendation,
   buildEffectiveCatalog,
   buildRecommendationsMeta,
   VALID_TYPES,
@@ -52,9 +54,32 @@ const MIME_TYPES = {
 };
 
 const MAX_BODY_BYTES = 64 * 1024;
+const VALID_DECADES = new Set(['all', 'pre90s', '90s', '00s', '10s', '20s']);
+const VALID_LANGUAGES = new Set(['all', 'english', 'subtitled']);
+
+function matchesDecadeFilter(yearStr, decade) {
+  if (!decade || decade === 'all') return true;
+  const startYear = extractStartYear(yearStr);
+  if (!startYear) return false;
+  const year = Number.parseInt(startYear, 10);
+  if (!Number.isInteger(year)) return false;
+  if (decade === 'pre90s') return year < 1990;
+  if (decade === '90s') return year >= 1990 && year <= 1999;
+  if (decade === '00s') return year >= 2000 && year <= 2009;
+  if (decade === '10s') return year >= 2010 && year <= 2019;
+  if (decade === '20s') return year >= 2020;
+  return false;
+}
+
+function matchesLanguageFilter(languageStr, language) {
+  if (!language || language === 'all') return true;
+  const raw = String(languageStr || '');
+  const isPureEnglish = !/subtitles/i.test(raw) && /english/i.test(raw);
+  return language === 'english' ? isPureEnglish : !isPureEnglish;
+}
 
 /**
- * Filter catalog entries by type, tier, subcategory, and search query.
+ * Filter catalog entries by type, tier, subcategory, decade, language, and search query.
  * @param {Array<object>} items
  * @param {object} [filters]
  */
@@ -64,6 +89,8 @@ export function filterCatalog(items, filters = {}) {
   const type = filters.type || 'all';
   const tier = filters.tier || 'all';
   const subcategory = filters.subcategory || 'all';
+  const decade = filters.decade || 'all';
+  const language = filters.language || 'all';
   const query = typeof filters.search === 'string' ? filters.search.trim().toLowerCase() : '';
 
   return items.filter((item) => {
@@ -84,6 +111,8 @@ export function filterCatalog(items, filters = {}) {
     }
 
     if (subcategory !== 'all' && item.subcategory !== subcategory) return false;
+    if (!matchesDecadeFilter(item.year, decade)) return false;
+    if (!matchesLanguageFilter(item.language, language)) return false;
     if (query) {
       const haystack = `${item.title} ${item.year} ${item.language} ${item.synopsis} ${item.subcategory} ${item.recommendedBy || ''}`.toLowerCase();
       if (!haystack.includes(query)) return false;
@@ -209,10 +238,74 @@ async function readJsonBody(req) {
   return parsed;
 }
 
+function createAdminPinLimiter({ maxFailures = 10, windowMs = 10 * 60 * 1000 } = {}) {
+  const failuresByKey = new Map();
+  const MAX_KEYS = 2000;
+
+  function prune(key, nowMs) {
+    const cutoff = nowMs - windowMs;
+    const recent = (failuresByKey.get(key) || []).filter((ts) => ts > cutoff);
+    if (recent.length > 0) {
+      failuresByKey.delete(key);
+      failuresByKey.set(key, recent);
+    } else {
+      failuresByKey.delete(key);
+    }
+    while (failuresByKey.size > MAX_KEYS) {
+      const oldestKey = failuresByKey.keys().next().value;
+      failuresByKey.delete(oldestKey);
+    }
+    return recent;
+  }
+
+  function checkBlocked(clientKey, nowMs = Date.now()) {
+    const key = String(clientKey || 'unknown');
+    const recent = prune(key, nowMs);
+    if (recent.length >= maxFailures) {
+      const retryAfterMs = Math.max(1000, windowMs - (nowMs - recent[0]));
+      return { blocked: true, retryAfterMs };
+    }
+    return { blocked: false, retryAfterMs: 0 };
+  }
+
+  function recordFailure(clientKey, nowMs = Date.now()) {
+    const key = String(clientKey || 'unknown');
+    const recent = prune(key, nowMs);
+    recent.push(nowMs);
+    failuresByKey.delete(key);
+    failuresByKey.set(key, recent);
+  }
+
+  return { checkBlocked, recordFailure };
+}
+
+function isPinMatch(candidate, expected) {
+  if (typeof candidate !== 'string' || !expected) return false;
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getEmptySpinMessage(filters, effectiveCatalog) {
+  return filters?.mode === 'recommended' && effectiveCatalog.recommendedItems.length === 0
+    ? 'No active friend recommendations are unlocked yet.'
+    : 'No eligible titles match the current filters.';
+}
+
 function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
   const mode = filters?.mode;
   if (mode !== undefined && mode !== 'all' && mode !== 'recommended') {
     const err = new Error('Invalid filter mode.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (filters?.decade !== undefined && !VALID_DECADES.has(filters.decade)) {
+    const err = new Error('Invalid decade filter.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (filters?.language !== undefined && !VALID_LANGUAGES.has(filters.language)) {
+    const err = new Error('Invalid language filter.');
     err.statusCode = 400;
     throw err;
   }
@@ -244,6 +337,7 @@ function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
  *   geminiApiKey?: string,
  *   geminiModel?: string,
  *   recommendationBatchQuota?: number | string,
+ *   adminPin?: string,
  *   loginRateLimit?: { maxAttempts?: number, windowMs?: number },
  *   autofillRateLimit?: { maxAttempts?: number, windowMs?: number },
  *   watchProviderService?: { resolveWhereToWatch: (item: object, region?: string) => Promise<object> },
@@ -262,6 +356,7 @@ export function createAppHandler({
   geminiApiKey,
   geminiModel,
   recommendationBatchQuota,
+  adminPin,
   loginRateLimit,
   autofillRateLimit,
   watchProviderService,
@@ -291,6 +386,32 @@ export function createAppHandler({
       subcategories: catalog.subcategories,
     });
   const autofillLimiter = createAutofillRateLimiter(autofillRateLimit);
+  const cleanAdminPin = typeof adminPin === 'string' ? adminPin.trim() : '';
+  const adminPinLimiter = createAdminPinLimiter();
+
+  function requireAdminPin(req, res, body, now) {
+    if (!cleanAdminPin) return true;
+    const clientIp = getClientIp(req);
+    const gate = adminPinLimiter.checkBlocked(clientIp, now);
+    if (gate.blocked) {
+      sendJson(
+        res,
+        429,
+        { error: 'Too many failed moderator PIN attempts. Please wait a few minutes.' },
+        { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+      );
+      return false;
+    }
+    const headerPin =
+      typeof req.headers?.['x-admin-pin'] === 'string' ? req.headers['x-admin-pin'] : '';
+    const candidate = typeof body?.pin === 'string' ? body.pin : headerPin;
+    if (!isPinMatch(candidate, cleanAdminPin)) {
+      adminPinLimiter.recordFailure(clientIp, now);
+      sendJson(res, 403, { error: 'Moderator PIN required or incorrect.' });
+      return false;
+    }
+    return true;
+  }
 
   let legacyStateLock = Promise.resolve();
   function serializeLegacyState(fn) {
@@ -408,6 +529,7 @@ export function createAppHandler({
           quota: meta.quota,
           nextSyncAt: meta.nextSyncAt,
           geminiConfigured: autofillService.isConfigured(),
+          adminPinRequired: Boolean(cleanAdminPin),
           serverNow: now,
         });
       }
@@ -415,7 +537,13 @@ export function createAppHandler({
       if (req.method === 'POST' && pathname === '/api/recommendations/autofill') {
         requireJsonContentType(req);
         const body = await readJsonBody(req);
-        const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+        const rawTitle =
+          typeof body.title === 'string'
+            ? body.title
+                .replace(/[\r\n\t]+/g, ' ')
+                .replace(/[\u0000-\u001f\u007f]/g, '')
+                .trim()
+            : '';
         if (!rawTitle || rawTitle.length > 120) {
           return sendJson(res, 400, { error: 'Title is required (1–120 characters).' });
         }
@@ -486,10 +614,55 @@ export function createAppHandler({
         return sendJson(res, 201, { ...outcome, serverNow: now });
       }
 
+      if (req.method === 'POST' && pathname === '/api/recommendations/vote') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const hasPendingId = typeof body.pendingId === 'string' && body.pendingId.trim().length > 0;
+        const hasId = typeof body.id === 'string' && body.id.trim().length > 0;
+        if (!hasPendingId && !hasId) {
+          return sendJson(res, 400, { error: 'Provide pendingId or id to vote.' });
+        }
+        const now = Date.now();
+        const outcome = await serializeRecommendationsState(() => {
+          const recState = loadAndReconcileRecSync(now);
+          const voted = voteRecommendation(
+            recState,
+            { pendingId: body.pendingId, id: body.id },
+            typeof body.voterName === 'string' ? body.voterName : 'Friend',
+          );
+          if (!voted.alreadyVoted) {
+            saveRecommendationsState(resolvedRecommendationsPath, voted.state);
+          }
+          const meta = buildRecommendationsMeta(voted.state, batchQuota, now);
+          return {
+            voted: !voted.alreadyVoted,
+            alreadyVoted: voted.alreadyVoted,
+            kind: voted.kind,
+            entry: voted.entry,
+            state: voted.state,
+            catalogMeta: meta,
+          };
+        });
+        return sendJson(res, 200, { ...outcome, serverNow: now });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/recommendations/verify-pin') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const now = Date.now();
+        if (!requireAdminPin(req, res, body, now)) return;
+        return sendJson(res, 200, {
+          ok: true,
+          required: Boolean(cleanAdminPin),
+          serverNow: now,
+        });
+      }
+
       if (req.method === 'POST' && pathname === '/api/recommendations/sync') {
         requireJsonContentType(req);
-        await readJsonBody(req);
+        const body = await readJsonBody(req);
         const now = Date.now();
+        if (!requireAdminPin(req, res, body, now)) return;
         const outcome = await serializeRecommendationsState(() => {
           const loaded = loadRecommendationsState(resolvedRecommendationsPath);
           const synced = applyBatchSync(loaded, catalog, now);
@@ -515,6 +688,7 @@ export function createAppHandler({
           return sendJson(res, 400, { error: 'Provide pendingId or id to remove.' });
         }
         const now = Date.now();
+        if (!requireAdminPin(req, res, body, now)) return;
         const outcome = await serializeRecommendationsState(() => {
           const recState = loadAndReconcileRecSync(now);
           const rem = removeRecommendation(recState, { pendingId: body.pendingId, id: body.id });
@@ -558,11 +732,7 @@ export function createAppHandler({
         if (isStateless) {
           const selected = pickRandomEligibleTitle(effectiveCatalog, body.filters, new Set(callerExcluded));
           if (!selected) {
-            const msg =
-              body.filters?.mode === 'recommended' && effectiveCatalog.recommendedItems.length === 0
-                ? 'No active friend recommendations are unlocked yet.'
-                : 'No eligible titles match the current filters.';
-            return sendJson(res, 400, { error: msg });
+            return sendJson(res, 400, { error: getEmptySpinMessage(body.filters, effectiveCatalog) });
           }
           return sendJson(res, 200, {
             selected,
@@ -586,7 +756,7 @@ export function createAppHandler({
         });
 
         if (!result) {
-          return sendJson(res, 400, { error: 'No eligible titles match the current filters.' });
+          return sendJson(res, 400, { error: getEmptySpinMessage(body.filters, effectiveCatalog) });
         }
         return sendJson(res, 200, result);
       }
@@ -710,11 +880,7 @@ export function createAppHandler({
             ]);
             const picked = pickRandomEligibleTitle(effectiveCatalog, body.filters, excluded);
             if (!picked) {
-              const msg =
-                body.filters?.mode === 'recommended' && effectiveCatalog.recommendedItems.length === 0
-                  ? 'No active friend recommendations are unlocked yet.'
-                  : 'No eligible titles match the current filters.';
-              const err = new Error(msg);
+              const err = new Error(getEmptySpinMessage(body.filters, effectiveCatalog));
               err.statusCode = 400;
               throw err;
             }
@@ -904,6 +1070,12 @@ export function createRuntimeHandler() {
     ? path.resolve(process.env.SESSIONS_DIR)
     : path.join(dataDir, 'sessions');
 
+  const parsedAutofillLimit = Number(process.env.RECOMMENDATION_AUTOFILL_RATE_LIMIT);
+  const autofillRateLimit =
+    Number.isFinite(parsedAutofillLimit) && parsedAutofillLimit >= 1
+      ? { maxAttempts: Math.floor(parsedAutofillLimit) }
+      : undefined;
+
   return createAppHandler({
     catalogPath: resolveBundledPath('underrated_recommendations.txt'),
     statePath,
@@ -916,6 +1088,8 @@ export function createRuntimeHandler() {
     geminiApiKey: process.env.GEMINI_API_KEY || '',
     geminiModel: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
     recommendationBatchQuota: process.env.RECOMMENDATION_BATCH_QUOTA,
+    adminPin: process.env.ADMIN_PIN || '',
+    autofillRateLimit,
   });
 }
 

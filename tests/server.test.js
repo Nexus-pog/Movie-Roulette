@@ -1090,4 +1090,224 @@ describe('Friend Recommendations HTTP API', () => {
       else process.env.RECOMMENDATIONS_PATH = prevRecPath;
     }
   });
+
+  it('supports Wave 1 decade/language filters, control-char autofill rejection, voting, unified recommended empty error, and ADMIN_PIN rate limiting', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-wave1-'));
+    const server = createAppServer({
+      catalogPath: path.resolve('underrated_recommendations.txt'),
+      statePath: path.join(tmpDir, 'state.json'),
+      recommendationsPath: path.join(tmpDir, 'recommendations.json'),
+      sessionsDir: path.join(tmpDir, 'sessions'),
+      publicDir: path.resolve('public'),
+      adminPin: 'secret-pin-42',
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // Unified empty-recommended error on stateful (non-stateless) /api/spin
+      const statefulEmptyRecSpin = await fetch(`${base}/api/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filters: { mode: 'recommended' } }),
+      });
+      assert.equal(statefulEmptyRecSpin.status, 400);
+      assert.equal(
+        (await statefulEmptyRecSpin.json()).error,
+        'No active friend recommendations are unlocked yet.',
+      );
+
+      // Invalid decade or language filters return 400
+      const badDecade = await fetch(`${base}/api/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stateless: true, filters: { decade: '80s' } }),
+      });
+      assert.equal(badDecade.status, 400);
+
+      const badLang = await fetch(`${base}/api/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stateless: true, filters: { language: 'french' } }),
+      });
+      assert.equal(badLang.status, 400);
+
+      // Valid decade & language filters return matching items
+      const ninetiesEngSpin = await fetch(`${base}/api/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          stateless: true,
+          filters: { decade: '90s', language: 'english' },
+        }),
+      });
+      assert.equal(ninetiesEngSpin.status, 200);
+      const picked90s = (await ninetiesEngSpin.json()).selected;
+      assert.match(picked90s.year, /^199\d/);
+      assert.doesNotMatch(picked90s.language, /subtitles/i);
+      assert.match(picked90s.language, /english/i);
+
+      const subtitledSpin = await fetch(`${base}/api/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          stateless: true,
+          filters: { language: 'subtitled' },
+        }),
+      });
+      assert.equal(subtitledSpin.status, 200);
+      const pickedSub = (await subtitledSpin.json()).selected;
+      assert.ok(
+        /subtitles/i.test(pickedSub.language) || !/english/i.test(pickedSub.language),
+      );
+
+      // Control-char-only title on /api/recommendations/autofill returns 400
+      const ctrlAutofill = await fetch(`${base}/api/recommendations/autofill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '\u0007\n\t' }),
+      });
+      assert.equal(ctrlAutofill.status, 400);
+
+      // Submit a pending recommendation and vote on it
+      const postRec = await fetch(`${base}/api/recommendations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Wave 1 Original Film',
+          year: '2021',
+          language: 'English',
+          type: 'movie',
+          tier: 'underrated',
+          synopsis: 'Original indie film for vote testing.',
+          recommendedBy: 'Alex',
+        }),
+      });
+      assert.equal(postRec.status, 201);
+      const created = await postRec.json();
+      assert.equal(created.accepted.votes, 1);
+
+      const vote1 = await fetch(`${base}/api/recommendations/vote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pendingId: created.accepted.pendingId, voterName: 'Jordan' }),
+      });
+      assert.equal(vote1.status, 200);
+      const vote1Data = await vote1.json();
+      assert.equal(vote1Data.alreadyVoted, false);
+      assert.equal(vote1Data.entry.votes, 2);
+
+      const voteDup = await fetch(`${base}/api/recommendations/vote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pendingId: created.accepted.pendingId, voterName: 'jordan' }),
+      });
+      assert.equal(voteDup.status, 200);
+      assert.equal((await voteDup.json()).alreadyVoted, true);
+
+      // ADMIN_PIN metadata + verify-pin + sync/remove gating
+      const getRecs = await fetch(`${base}/api/recommendations`);
+      assert.equal((await getRecs.json()).adminPinRequired, true);
+
+      const verifyGood = await fetch(`${base}/api/recommendations/verify-pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: 'secret-pin-42' }),
+      });
+      assert.equal(verifyGood.status, 200);
+      assert.equal((await verifyGood.json()).ok, true);
+
+      const syncNoPin = await fetch(`${base}/api/recommendations/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(syncNoPin.status, 403);
+
+      const syncWithPin = await fetch(`${base}/api/recommendations/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-pin': 'secret-pin-42',
+        },
+        body: '{}',
+      });
+      assert.equal(syncWithPin.status, 200);
+      const syncedData = await syncWithPin.json();
+      const activeId = syncedData.state.active[0].id;
+
+      // Remove requires PIN and triggers 429 after 10 failures across admin endpoints (1 used above + 9 more = 10 -> 11th returns 429)
+      for (let attempt = 2; attempt <= 10; attempt += 1) {
+        const badVerify = await fetch(`${base}/api/recommendations/verify-pin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: `wrong-${attempt}` }),
+        });
+        assert.equal(badVerify.status, 403);
+      }
+      const lockedOut = await fetch(`${base}/api/recommendations/remove`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: activeId, pin: 'secret-pin-42' }),
+      });
+      assert.equal(lockedOut.status, 429);
+      assert.ok(Number(lockedOut.headers.get('retry-after')) >= 1);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('honors RECOMMENDATION_AUTOFILL_RATE_LIMIT env var in createRuntimeHandler', async () => {
+    const prevRateLimit = process.env.RECOMMENDATION_AUTOFILL_RATE_LIMIT;
+    const prevRecPath = process.env.RECOMMENDATIONS_PATH;
+    const tmpRec = path.join(os.tmpdir(), `stw-autofill-rl-${Date.now()}.json`);
+    process.env.RECOMMENDATION_AUTOFILL_RATE_LIMIT = '1';
+    process.env.RECOMMENDATIONS_PATH = tmpRec;
+    try {
+      const { createRuntimeHandler } = await import('../src/server.js');
+      const handler = createRuntimeHandler();
+      const invoke = (req) =>
+        new Promise((resolve) => {
+          let status = 200;
+          const res = {
+            headersSent: false,
+            writeHead(code) {
+              status = code;
+              res.headersSent = true;
+            },
+            end(body = '') {
+              resolve({ status, body: String(body) });
+            },
+          };
+          handler(req, res);
+        });
+
+      const first = await invoke({
+        method: 'POST',
+        url: '/api/recommendations/autofill',
+        headers: { 'content-type': 'application/json' },
+        readableEnded: true,
+        body: { title: 'Cure' },
+      });
+      assert.equal(first.status, 200);
+
+      const second = await invoke({
+        method: 'POST',
+        url: '/api/recommendations/autofill',
+        headers: { 'content-type': 'application/json' },
+        readableEnded: true,
+        body: { title: 'Pulse' },
+      });
+      assert.equal(second.status, 429);
+    } finally {
+      fs.rmSync(tmpRec, { force: true });
+      if (prevRateLimit === undefined) delete process.env.RECOMMENDATION_AUTOFILL_RATE_LIMIT;
+      else process.env.RECOMMENDATION_AUTOFILL_RATE_LIMIT = prevRateLimit;
+      if (prevRecPath === undefined) delete process.env.RECOMMENDATIONS_PATH;
+      else process.env.RECOMMENDATIONS_PATH = prevRecPath;
+    }
+  });
 });
