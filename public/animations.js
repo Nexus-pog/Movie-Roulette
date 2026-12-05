@@ -168,12 +168,12 @@
       if (!wheelShellEl || !hasGsap) return;
       gsap.fromTo(
         wheelShellEl,
-        { scale: 0.985, rotate: -1.6 },
+        { scale: 0.992, y: 5 },
         {
           scale: 1,
-          rotate: 0,
-          duration: 0.32,
-          ease: 'back.out(1.6)',
+          y: 0,
+          duration: 0.28,
+          ease: 'power3.out',
           clearProps: 'transform',
         },
       );
@@ -192,14 +192,14 @@
         gsap.fromTo(
           wheelShellEl,
           { scale: 1 },
-          { scale: 1.022, duration: 0.22, yoyo: true, repeat: 1, ease: 'power2.out', clearProps: 'transform' },
+          { scale: 1.012, duration: 0.18, yoyo: true, repeat: 1, ease: 'power2.out', clearProps: 'transform' },
         );
       }
       if (hubBtnEl) {
         gsap.fromTo(
           hubBtnEl,
-          { scale: 0.9, rotate: -18 },
-          { scale: 1, rotate: 0, duration: 0.36, ease: 'back.out(2.2)', clearProps: 'transform' },
+          { scale: 0.95 },
+          { scale: 1, duration: 0.24, ease: 'back.out(1.8)', clearProps: 'transform' },
         );
       }
     }

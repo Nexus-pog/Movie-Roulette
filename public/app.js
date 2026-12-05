@@ -68,13 +68,13 @@
     themeToggleBtn: document.getElementById('theme-toggle-btn'),
     eligibleCount: document.getElementById('eligible-count'),
     sessionBtn: document.getElementById('session-btn'),
+    wheelStage: document.querySelector('.wheel-stage'),
     wheelShell: document.getElementById('wheel-shell'),
-    wheelCanvas: document.getElementById('wheel-canvas'),
     wheelPointer: document.getElementById('wheel-pointer'),
     needleReadout: document.getElementById('needle-readout'),
     needleText: document.getElementById('needle-text'),
     spinBtn: document.getElementById('spin-btn'),
-    hubSpinBtn: document.getElementById('hub-spin-btn'),
+    spinBtnLabel: document.getElementById('spin-btn-label'),
     reshuffleBtn: document.getElementById('reshuffle-btn'),
     muteBtn: document.getElementById('mute-btn'),
     tabQueue: document.getElementById('tab-queue'),
@@ -315,6 +315,7 @@
   const mediaByItemId = new Map();
 
   let knockoutState = {
+    order: [],
     pool: [],
     eliminated: [],
     champion: null,
@@ -1057,7 +1058,7 @@
     }
   }
 
-  const wheel = createWheel(els.wheelCanvas, {
+  const wheel = createWheel(els.wheelShell, {
     onTick(item) {
       const now = performance.now();
       if (now - lastTickSoundAt > 24) {
@@ -2101,6 +2102,7 @@
   function drawKnockoutBracket(eligible) {
     const finalists = eligible.length <= 5 ? [...eligible] : sampleUniform(eligible, 5);
     knockoutState = {
+      order: [...finalists],
       pool: finalists,
       eliminated: [],
       champion: finalists.length === 1 ? finalists[0] : null,
@@ -2113,14 +2115,29 @@
       els.moodBanner.hidden = !isMood;
     }
     if (els.moodBannerText && isMood) {
-      els.moodBannerText.textContent = `AI Mood Wheel (${moodState.items.length}): ${moodState.rationale}`;
+      els.moodBannerText.textContent = `AI Mood Reel (${moodState.items.length}): ${moodState.rationale}`;
     }
 
     const isKnockout = wheelMode === 'knockout';
+    if (els.wheelStage?.classList) {
+      els.wheelStage.classList.toggle('has-knockout', isKnockout);
+    }
+    if (els.spinBtnLabel) {
+      els.spinBtnLabel.textContent = isKnockout ? 'Scan & Eliminate' : 'Spin Filmstrip';
+    }
     if (els.knockoutHud) {
       els.knockoutHud.hidden = !isKnockout;
     }
-    if (!isKnockout) return;
+    if (!isKnockout) {
+      wheel.setStageView?.('filmstrip');
+      return;
+    }
+
+    wheel.setStageView?.('contact', {
+      bracket: knockoutState.order.length > 0 ? knockoutState.order : knockoutState.pool,
+      eliminatedIds: knockoutState.eliminated.map((item) => item.id),
+      championId: knockoutState.champion ? knockoutState.champion.id : null,
+    });
 
     if (els.knockoutStatusText) {
       if (knockoutState.champion) {
@@ -2160,14 +2177,14 @@
     }
     if (els.wheelStageEyebrow) {
       if (wheelMode === 'mood' && moodState) {
-        els.wheelStageEyebrow.textContent = 'Gemini AI · Mood Wheel';
+        els.wheelStageEyebrow.textContent = 'Gemini AI · Mood Reel';
       } else if (wheelMode === 'knockout') {
-        els.wheelStageEyebrow.textContent = 'Knockout 5 · Elimination Bracket';
+        els.wheelStageEyebrow.textContent = 'Darkroom Bracket · Knockout 5';
       } else {
         els.wheelStageEyebrow.textContent =
           wheelScope === 'recommended'
             ? 'Friend Recommendations · Recommended Only'
-            : 'Screening Rotor';
+            : 'Screening Transport';
       }
     }
 
@@ -2198,7 +2215,6 @@
           : eligible.length > 0;
     const locked = !hasSpinnablePool || spinInFlight || wheel.isSpinning();
     if (els.spinBtn) els.spinBtn.disabled = locked;
-    if (els.hubSpinBtn) els.hubSpinBtn.disabled = locked;
     if (els.reshuffleBtn) {
       els.reshuffleBtn.disabled =
         wheelMode === 'full' ||
@@ -2909,7 +2925,7 @@
       spinInFlight = true;
       sound.unlock();
       els.needleReadout?.classList.remove('locked-in');
-      motion.animateSpinStart(els.wheelShell, els.hubSpinBtn, els.spinBtn);
+      motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
       try {
         await handleKnockoutSpin();
       } catch (err) {
@@ -2927,7 +2943,7 @@
     spinInFlight = true;
     sound.unlock();
     els.needleReadout?.classList.remove('locked-in');
-    motion.animateSpinStart(els.wheelShell, els.hubSpinBtn, els.spinBtn);
+    motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
 
     try {
       let selected = null;
@@ -3394,7 +3410,6 @@
     els.recAdminUnlockBtn?.addEventListener('click', handleVerifyAdminPin);
 
     els.spinBtn?.addEventListener('click', handleSpin);
-    els.hubSpinBtn?.addEventListener('click', handleSpin);
     els.reshuffleBtn?.addEventListener('click', () => {
       if (!spinInFlight && !wheel.isSpinning()) {
         renderPoolAndWheel(false);

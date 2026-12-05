@@ -160,18 +160,18 @@
       <section class="wheel-stage studio-card" aria-label="Roulette screening stage">
         <div class="stage-card-header">
           <div class="stage-heading-copy">
-            <span class="stage-eyebrow">Screening Rotor</span>
+            <span class="stage-eyebrow" id="stage-eyebrow">Screening Transport</span>
             <h2 class="stage-title">Tonight’s Selection</h2>
           </div>
 
           <div class="stage-mode-controls">
-            <div class="mode-toggle" id="wheel-mode-group" role="group" aria-label="Wheel slice mode">
+            <div class="mode-toggle" id="wheel-mode-group" role="group" aria-label="Selector mode">
               <button type="button" class="mode-btn active" id="mode-sample-btn" data-mode="sample" aria-pressed="true">24 Sample</button>
               <button type="button" class="mode-btn" id="mode-full-btn" data-mode="full" aria-pressed="false">Full Pool</button>
               <button type="button" class="mode-btn" id="mode-knockout-btn" data-mode="knockout" aria-pressed="false">Knockout 5</button>
             </div>
-            <button type="button" class="btn-outline stage-mood-btn" id="mood-builder-btn" aria-haspopup="dialog" title="Build a custom wheel using Gemini AI">
-              AI Mood Wheel
+            <button type="button" class="btn-outline stage-mood-btn" id="mood-builder-btn" aria-haspopup="dialog" title="Build a custom film reel using Gemini AI">
+              AI Mood Reel
             </button>
           </div>
         </div>
@@ -190,21 +190,27 @@
         </div>
 
         <div class="wheel-center-wrap">
-          <div class="wheel-shell" id="wheel-shell">
-            <div class="wheel-pointer" id="wheel-pointer" aria-hidden="true">
-              <svg viewBox="0 0 32 40" fill="none">
-                <defs>
-                  <linearGradient id="appleNeedleGrad" x1="16" y1="2" x2="16" y2="38" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#ff453a"/>
-                    <stop offset="100%" stop-color="#d70015"/>
-                  </linearGradient>
-                </defs>
-                <path d="M16 37L5 9.5C5 4.8 9.2 2 16 2C22.8 2 27 4.8 27 9.5L16 37Z" fill="url(#appleNeedleGrad)" stroke="rgba(255,255,255,0.85)" stroke-width="1.5" stroke-linejoin="round"/>
-                <circle cx="16" cy="9.5" r="2.8" fill="#ffffff"/>
-              </svg>
+          <div class="wheel-shell is-filmstrip-mode" id="wheel-shell">
+            <div class="filmstrip-housing" id="filmstrip-housing">
+              <div class="sprocket-strip" aria-hidden="true"></div>
+              <div class="filmstrip-reticle" id="wheel-pointer" aria-hidden="true">
+                <span class="reticle-pip"></span>
+              </div>
+              <div class="filmstrip-viewport" id="filmstrip-viewport">
+                <div class="filmstrip-track" id="filmstrip-track" role="region" aria-label="35mm filmstrip selector"></div>
+              </div>
+              <div class="sprocket-strip" aria-hidden="true"></div>
             </div>
-            <canvas id="wheel-canvas" width="460" height="460" aria-label="Random selection wheel"></canvas>
-            <button type="button" class="wheel-hub-btn" id="hub-spin-btn" aria-label="Spin wheel"></button>
+
+            <div class="contact-housing" id="contact-housing" hidden>
+              <div class="contact-loupe" id="contact-loupe" aria-hidden="true">
+                <span class="loupe-corner loupe-tl"></span>
+                <span class="loupe-corner loupe-tr"></span>
+                <span class="loupe-corner loupe-bl"></span>
+                <span class="loupe-corner loupe-br"></span>
+              </div>
+              <div class="contact-grid" id="contact-grid" role="region" aria-label="Knockout 5 darkroom contact sheet"></div>
+            </div>
           </div>
         </div>
 
@@ -219,7 +225,7 @@
               <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6"/>
               <path d="M16.5 3.8v3.4h-3.4"/>
             </svg>
-            <span>Spin Wheel</span>
+            <span id="spin-btn-label">Spin Filmstrip</span>
           </button>
           <button type="button" class="reshuffle-btn" id="reshuffle-btn" title="Draw 24 fresh random titles onto the wheel">
             <svg class="btn-icon-sm" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -351,7 +357,7 @@
           <span class="stage-eyebrow">Browse by Format</span>
           <h2 class="index-heading">Curated Archive by Medium (750 Selections)</h2>
         </div>
-        <span class="index-subnote">Select a category to focus the screening wheel above.</span>
+        <span class="index-subnote">Select a category to focus the screening transport above.</span>
       </div>
 
       <div class="index-ledger" id="medium-index-grid">
@@ -601,7 +607,7 @@
       <div class="winner-actions">
         <button type="button" class="btn-vermilion" id="winner-keep-btn">Keep Currently Watching (24h)</button>
         <button type="button" class="btn-outline" id="winner-watched-btn">Mark Watched</button>
-        <button type="button" class="btn-outline" id="winner-restore-btn">Restore to Wheel</button>
+        <button type="button" class="btn-outline" id="winner-restore-btn">Restore to Reel</button>
       </div>
     </div>
   </dialog>
@@ -814,7 +820,7 @@
       <header class="dialog-header">
         <div class="dialog-heading-group">
           <span class="dialog-eyebrow">Gemini Curator</span>
-          <h2 class="dialog-title" id="mood-modal-title">Build an AI Mood Wheel</h2>
+          <h2 class="dialog-title" id="mood-modal-title">Build an AI Mood Reel</h2>
         </div>
         <button type="button" class="dialog-close-btn" id="mood-modal-close-btn" aria-label="Close AI mood builder">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
@@ -822,7 +828,7 @@
           </svg>
         </button>
       </header>
-      <p class="dialog-lead">Describe the vibe for tonight (e.g. "rainy cyberpunk noir", "cozy low-stakes comedy", or "under 100-minute thriller") and Gemini will load matching picks from your active filters onto the wheel.</p>
+      <p class="dialog-lead">Describe the vibe for tonight (e.g. "rainy cyberpunk noir", "cozy low-stakes comedy", or "under 100-minute thriller") and Gemini will load matching picks from your active filters onto the filmstrip.</p>
 
       <div class="mood-presets" id="mood-presets" role="group" aria-label="Quick mood prompts">
         <button type="button" class="pill-mini" data-mood-preset="Late-night mind-bending sci-fi or time loops">Mind-Bending Sci-Fi</button>
@@ -838,7 +844,7 @@
             <input type="text" id="mood-prompt-input" class="dialog-input" maxlength="240" minlength="3" placeholder="What kind of watch are you in the mood for?" autocomplete="off" required>
           </div>
           <div class="auth-field">
-            <label class="auth-label" for="mood-count-select">Wheel Size</label>
+            <label class="auth-label" for="mood-count-select">Reel Size</label>
             <select id="mood-count-select" class="repertory-select rec-select" aria-label="Number of mood picks">
               <option value="6">6 Picks</option>
               <option value="8" selected>8 Picks</option>
@@ -847,7 +853,7 @@
           </div>
         </div>
         <div class="rec-review-actions">
-          <button type="submit" class="btn-vermilion" id="mood-build-btn">Build Mood Wheel</button>
+          <button type="submit" class="btn-vermilion" id="mood-build-btn">Build Mood Reel</button>
         </div>
         <p class="dialog-feedback rec-status-msg" id="mood-feedback" role="status" aria-live="polite"></p>
       </form>

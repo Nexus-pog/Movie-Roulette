@@ -109,6 +109,8 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
   let spinCalls = 0;
   let mutedState = false;
   let activeSlice = null;
+  const stageViewCalls = [];
+  let lastStageView = { view: 'filmstrip', payload: {} };
 
   const getOrCreateEl = (id, tagName = 'div') => {
     if (!byId.has(id)) {
@@ -156,7 +158,10 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
     'rec-pending-count',
     'rec-active-count',
     'spin-btn',
-    'hub-spin-btn',
+    'spin-btn-label',
+    'wheel-shell',
+    'filmstrip-housing',
+    'contact-housing',
     'reshuffle-btn',
     'mute-btn',
     'rec-edit-title',
@@ -283,6 +288,10 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
           activeSlice = slices[0] || null;
           sandbox.__lastSlices = [...slices];
         },
+        setStageView(view, payload = {}) {
+          lastStageView = { view, payload };
+          stageViewCalls.push(lastStageView);
+        },
         getActiveSlice: () => activeSlice,
         isSpinning: () => wheelIsSpinning,
         spinToIndex: async (idx) => {
@@ -344,6 +353,12 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
     },
     resetSetSlicesCalls() {
       setSlicesCalls = 0;
+    },
+    getLastStageView() {
+      return lastStageView;
+    },
+    getStageViewCalls() {
+      return stageViewCalls;
     },
   };
 }
@@ -673,11 +688,14 @@ describe('public/app.js frontend guards', () => {
 
     await new Promise((r) => setTimeout(r, 25));
 
-    // Knockout mode loads finalists, first spin eliminates slice 0 -> crowns slice 1 as champion and loads TMDB media
+    // Knockout mode loads finalists, switches selector to Contact Sheet view, and eliminates slice 0 -> crowns slice 1
     await appHarness.byId.get('mode-knockout-btn').dispatch('click');
     assert.equal(appHarness.byId.get('knockout-hud').hidden, false);
     assert.equal(appHarness.byId.get('reshuffle-btn').disabled, true);
     assert.equal(appHarness.getWheelSlices().length, 2);
+    assert.equal(appHarness.getLastStageView().view, 'contact');
+    assert.equal(appHarness.getLastStageView().payload.bracket.length, 2);
+    assert.equal(appHarness.getLastStageView().payload.eliminatedIds.length, 0);
 
     // Pressing R while reshuffle-btn is disabled (Knockout mode) must NOT redraw the bracket
     appHarness.resetSetSlicesCalls();
@@ -687,6 +705,9 @@ describe('public/app.js frontend guards', () => {
     await appHarness.byId.get('spin-btn').dispatch('click');
     await new Promise((r) => setTimeout(r, 25));
 
+    assert.equal(appHarness.getLastStageView().view, 'contact');
+    assert.deepEqual(Array.from(appHarness.getLastStageView().payload.eliminatedIds), ['001']);
+    assert.equal(appHarness.getLastStageView().payload.championId, '002');
     assert.equal(appHarness.byId.get('winner-modal').open, true);
     assert.match(appHarness.byId.get('winner-kicker').textContent, /KNOCKOUT CHAMPION/);
     assert.match(appHarness.byId.get('winner-modal-title').textContent, /Knockout Beta/);
@@ -708,6 +729,7 @@ describe('public/app.js frontend guards', () => {
     assert.match(appHarness.byId.get('mood-banner-text').textContent, /Late-night cerebral picks/);
     assert.equal(appHarness.getWheelSlices().length, 1);
     assert.equal(appHarness.getWheelSlices()[0].id, '001');
+    assert.equal(appHarness.getLastStageView().view, 'filmstrip');
 
     // Spinning inside Mood Wheel excludes picked slice on completion and does NOT fall back when 0 mood picks remain
     await appHarness.byId.get('spin-btn').dispatch('click');
