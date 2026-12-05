@@ -97,6 +97,10 @@
     browseList: document.getElementById('browse-list'),
     noteTitle: document.getElementById('note-title'),
     noteMeta: document.getElementById('note-meta'),
+    noteMediaRow: document.getElementById('note-media-row'),
+    noteRuntimeBadge: document.getElementById('note-runtime-badge'),
+    noteTrailerLink: document.getElementById('note-trailer-link'),
+    notePosterImg: document.getElementById('note-poster-img'),
     noteSynopsis: document.getElementById('note-synopsis'),
     programWatchBtn: document.getElementById('program-watch-btn'),
     filterSubcategory: document.getElementById('filter-subcategory'),
@@ -108,6 +112,15 @@
     subcategoryOptionsList: document.getElementById('subcategory-options-list'),
     modeSampleBtn: document.getElementById('mode-sample-btn'),
     modeFullBtn: document.getElementById('mode-full-btn'),
+    modeKnockoutBtn: document.getElementById('mode-knockout-btn'),
+    moodBuilderBtn: document.getElementById('mood-builder-btn'),
+    moodBanner: document.getElementById('mood-banner'),
+    moodBannerText: document.getElementById('mood-banner-text'),
+    moodExitBtn: document.getElementById('mood-exit-btn'),
+    knockoutHud: document.getElementById('knockout-hud'),
+    knockoutStatusText: document.getElementById('knockout-status-text'),
+    knockoutResetBtn: document.getElementById('knockout-reset-btn'),
+    knockoutPills: document.getElementById('knockout-pills'),
     resetFiltersBtn: document.getElementById('reset-filters-btn'),
     poolSummaryReadout: document.getElementById('pool-summary-readout'),
     dossierSessionName: document.getElementById('dossier-session-name'),
@@ -146,6 +159,10 @@
     winnerCloseBtn: document.getElementById('winner-close-btn'),
     winnerKicker: document.getElementById('winner-kicker'),
     winnerModalTitle: document.getElementById('winner-modal-title'),
+    winnerMediaCard: document.getElementById('winner-media-card'),
+    winnerPosterImg: document.getElementById('winner-poster-img'),
+    winnerRuntimePill: document.getElementById('winner-runtime-pill'),
+    winnerTrailerLink: document.getElementById('winner-trailer-link'),
     winnerBadges: document.getElementById('winner-badges'),
     winnerSynopsis: document.getElementById('winner-synopsis'),
     winnerCountdownBox: document.getElementById('winner-countdown-box'),
@@ -167,8 +184,20 @@
     watchModalTitle: document.getElementById('watch-modal-title'),
     closeWatchModalBtn: document.getElementById('close-watch-modal-btn'),
     watchModalMeta: document.getElementById('watch-modal-meta'),
+    watchModalMediaRow: document.getElementById('watch-modal-media-row'),
+    watchModalPosterImg: document.getElementById('watch-modal-poster-img'),
+    watchModalRuntimePill: document.getElementById('watch-modal-runtime-pill'),
+    watchModalTrailerLink: document.getElementById('watch-modal-trailer-link'),
     watchModalRegion: document.getElementById('watch-modal-region'),
     watchModalBody: document.getElementById('watch-modal-body'),
+    moodModal: document.getElementById('mood-modal'),
+    moodModalCloseBtn: document.getElementById('mood-modal-close-btn'),
+    moodPresets: document.getElementById('mood-presets'),
+    moodForm: document.getElementById('mood-form'),
+    moodPromptInput: document.getElementById('mood-prompt-input'),
+    moodCountSelect: document.getElementById('mood-count-select'),
+    moodBuildBtn: document.getElementById('mood-build-btn'),
+    moodFeedback: document.getElementById('mood-feedback'),
     wheelStageEyebrow: document.querySelector('.wheel-stage .stage-eyebrow'),
     recommendedModeBtn: document.getElementById('recommended-mode-btn'),
     recommendedModeCount: document.getElementById('recommended-mode-count'),
@@ -283,6 +312,16 @@
   const watchInflight = new Map();
   const panelRequestSeq = { winner: 0, modal: 0 };
   const activeWatchPanelItem = { winner: null, modal: null };
+  const mediaByItemId = new Map();
+
+  let knockoutState = {
+    pool: [],
+    eliminated: [],
+    champion: null,
+  };
+  let moodState = null;
+  let preMoodWheelMode = 'sample';
+  let moodInFlight = false;
 
   let activeFilters = {
     types: [...ALL_TYPES],
@@ -590,11 +629,15 @@
           region: normalizeWatchRegion(data?.region || resolvedRegion),
           mode: data?.mode === 'tmdb_plus_links' ? 'tmdb_plus_links' : 'links_only',
           tmdb: data?.tmdb || null,
+          media: data?.media || null,
           links: Array.isArray(data?.links) && data.links.length > 0
             ? data.links
             : buildClientWatchLinks(item, resolvedRegion),
           fallback: false,
         };
+        if (payload.media) {
+          mediaByItemId.set(item.id, payload.media);
+        }
         setCachedWatchData(cacheKey, payload);
         return payload;
       } catch {
@@ -709,6 +752,120 @@
     motion.animateWatchPanel(containerEl);
   }
 
+  function isSafeTmdbPosterUrl(rawUrl) {
+    if (!isSafeHttpsUrl(rawUrl)) return false;
+    try {
+      const parsed = new URL(rawUrl);
+      return parsed.hostname.toLowerCase() === 'image.tmdb.org' && parsed.pathname.startsWith('/t/p/');
+    } catch {
+      return false;
+    }
+  }
+
+  function isSafeTrailerUrl(rawUrl) {
+    if (!isSafeHttpsUrl(rawUrl)) return false;
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      return host === 'www.youtube.com' || host === 'youtube.com' || host === 'youtu.be';
+    } catch {
+      return false;
+    }
+  }
+
+  function applyMediaElements({ containerEl, posterEl, runtimeEl, trailerEl }, media, title = '') {
+    if (!containerEl) return;
+    const posterUrl = media && isSafeTmdbPosterUrl(media.posterUrl) ? media.posterUrl : null;
+    const runtimeMinutes =
+      media && Number.isInteger(media.runtimeMinutes) && media.runtimeMinutes > 0
+        ? media.runtimeMinutes
+        : null;
+    const trailerUrl = media && isSafeTrailerUrl(media.trailerUrl) ? media.trailerUrl : null;
+
+    if (posterEl) {
+      if (posterUrl) {
+        posterEl.alt = title ? `${title} poster` : 'Title poster';
+        posterEl.src = posterUrl;
+        posterEl.hidden = false;
+        if (!posterEl._errorBound) {
+          posterEl._errorBound = true;
+          posterEl.addEventListener('error', () => {
+            posterEl.hidden = true;
+          });
+        }
+      } else {
+        posterEl.hidden = true;
+        posterEl.removeAttribute?.('src');
+      }
+    }
+
+    if (runtimeEl) {
+      if (runtimeMinutes !== null) {
+        runtimeEl.textContent = `${runtimeMinutes}m`;
+        runtimeEl.hidden = false;
+      } else {
+        runtimeEl.hidden = true;
+        runtimeEl.textContent = '';
+      }
+    }
+
+    if (trailerEl) {
+      if (trailerUrl) {
+        trailerEl.href = trailerUrl;
+        trailerEl.hidden = false;
+      } else {
+        trailerEl.hidden = true;
+        trailerEl.removeAttribute?.('href');
+      }
+    }
+
+    containerEl.hidden = !posterUrl && runtimeMinutes === null && !trailerUrl;
+  }
+
+  function syncMediaShowcaseForItem(item, media, panelKey) {
+    if (panelKey === 'winner') {
+      applyMediaElements(
+        {
+          containerEl: els.winnerMediaCard,
+          posterEl: els.winnerPosterImg,
+          runtimeEl: els.winnerRuntimePill,
+          trailerEl: els.winnerTrailerLink,
+        },
+        media,
+        item?.title || '',
+      );
+    } else if (panelKey === 'modal') {
+      applyMediaElements(
+        {
+          containerEl: els.watchModalMediaRow,
+          posterEl: els.watchModalPosterImg,
+          runtimeEl: els.watchModalRuntimePill,
+          trailerEl: els.watchModalTrailerLink,
+        },
+        media,
+        item?.title || '',
+      );
+    }
+
+    if (activeNoteItem && item && activeNoteItem.id === item.id) {
+      applyMediaElements(
+        {
+          containerEl: els.noteMediaRow,
+          posterEl: els.notePosterImg,
+          runtimeEl: els.noteRuntimeBadge,
+          trailerEl: els.noteTrailerLink,
+        },
+        media,
+        item.title,
+      );
+      if (els.noteMediaRow) {
+        const hasMeta =
+          Boolean(media?.runtimeMinutes) || Boolean(media?.trailerUrl && isSafeTrailerUrl(media.trailerUrl));
+        els.noteMediaRow.hidden = !hasMeta;
+      }
+    }
+  }
+
   async function loadAndRenderWatchPanel(item, containerEl, panelKey) {
     if (!item || !containerEl) return;
     const region = getWatchRegion();
@@ -719,6 +876,7 @@
     const cacheKey = `${item.id}:${region}`;
     const cached = apiAvailable ? getCachedWatchData(cacheKey) : null;
     if (cached) {
+      syncMediaShowcaseForItem(item, cached.media || null, panelKey);
       renderWatchPanel(containerEl, cached);
       return;
     }
@@ -738,6 +896,7 @@
     if (panelKey === 'modal' && (!els.watchModal?.open || currentWatchModalItem?.id !== item.id)) return;
     if (getWatchRegion() !== region) return;
 
+    syncMediaShowcaseForItem(item, payload.media || null, panelKey);
     renderWatchPanel(containerEl, payload);
   }
 
@@ -868,6 +1027,23 @@
     if (els.programWatchBtn) {
       els.programWatchBtn.disabled = false;
       els.programWatchBtn.setAttribute('aria-label', `Where to watch ${item.title}`);
+    }
+    const cachedMedia = mediaByItemId.get(item.id) || null;
+    applyMediaElements(
+      {
+        containerEl: els.noteMediaRow,
+        posterEl: els.notePosterImg,
+        runtimeEl: els.noteRuntimeBadge,
+        trailerEl: els.noteTrailerLink,
+      },
+      cachedMedia,
+      item.title,
+    );
+    if (els.noteMediaRow) {
+      const hasMeta =
+        Boolean(cachedMedia?.runtimeMinutes) ||
+        Boolean(cachedMedia?.trailerUrl && isSafeTrailerUrl(cachedMedia.trailerUrl));
+      els.noteMediaRow.hidden = !hasMeta;
     }
   }
 
@@ -1883,6 +2059,8 @@
     els.modeSampleBtn?.setAttribute('aria-pressed', String(wheelMode === 'sample'));
     els.modeFullBtn?.classList.toggle('active', wheelMode === 'full');
     els.modeFullBtn?.setAttribute('aria-pressed', String(wheelMode === 'full'));
+    els.modeKnockoutBtn?.classList.toggle('active', wheelMode === 'knockout');
+    els.modeKnockoutBtn?.setAttribute('aria-pressed', String(wheelMode === 'knockout'));
   }
 
   function renderMediumBreakdown() {
@@ -1909,6 +2087,57 @@
     }
   }
 
+  function drawKnockoutBracket(eligible) {
+    const finalists = eligible.length <= 5 ? [...eligible] : sampleUniform(eligible, 5);
+    knockoutState = {
+      pool: finalists,
+      eliminated: [],
+      champion: finalists.length === 1 ? finalists[0] : null,
+    };
+  }
+
+  function renderStageModeBanners() {
+    const isMood = wheelMode === 'mood' && Boolean(moodState);
+    if (els.moodBanner) {
+      els.moodBanner.hidden = !isMood;
+    }
+    if (els.moodBannerText && isMood) {
+      els.moodBannerText.textContent = `AI Mood Wheel (${moodState.items.length}): ${moodState.rationale}`;
+    }
+
+    const isKnockout = wheelMode === 'knockout';
+    if (els.knockoutHud) {
+      els.knockoutHud.hidden = !isKnockout;
+    }
+    if (!isKnockout) return;
+
+    if (els.knockoutStatusText) {
+      if (knockoutState.champion) {
+        els.knockoutStatusText.textContent = `Champion Crowned: ${knockoutState.champion.title} (${knockoutState.champion.year})`;
+      } else if (knockoutState.pool.length > 0) {
+        els.knockoutStatusText.textContent = `Knockout · Round ${knockoutState.eliminated.length + 1} · ${knockoutState.pool.length} Remaining`;
+      } else {
+        els.knockoutStatusText.textContent = 'Knockout · No eligible titles';
+      }
+    }
+
+    if (els.knockoutPills) {
+      els.knockoutPills.innerHTML = '';
+      for (const item of knockoutState.pool) {
+        const li = document.createElement('li');
+        li.className = knockoutState.champion?.id === item.id ? 'knockout-pill is-champion' : 'knockout-pill';
+        li.textContent = item.title;
+        els.knockoutPills.append(li);
+      }
+      for (const item of knockoutState.eliminated) {
+        const li = document.createElement('li');
+        li.className = 'knockout-pill is-eliminated';
+        li.textContent = item.title;
+        els.knockoutPills.append(li);
+      }
+    }
+  }
+
   function renderPoolAndWheel(preserveSlices = false) {
     if (!onlineMode) return;
     const eligible = getFilteredEligible();
@@ -1919,26 +2148,54 @@
           : `${eligible.length} Curated Titles`;
     }
     if (els.wheelStageEyebrow) {
-      els.wheelStageEyebrow.textContent =
-        wheelScope === 'recommended'
-          ? 'Friend Recommendations · Recommended Only'
-          : 'Screening Rotor';
+      if (wheelMode === 'mood' && moodState) {
+        els.wheelStageEyebrow.textContent = 'Gemini AI · Mood Wheel';
+      } else if (wheelMode === 'knockout') {
+        els.wheelStageEyebrow.textContent = 'Knockout 5 · Elimination Bracket';
+      } else {
+        els.wheelStageEyebrow.textContent =
+          wheelScope === 'recommended'
+            ? 'Friend Recommendations · Recommended Only'
+            : 'Screening Rotor';
+      }
     }
 
     if (!preserveSlices) {
-      wheelSlices = wheelMode === 'full' ? [...eligible] : sampleUniform(eligible, 24);
+      if (wheelMode === 'mood' && moodState) {
+        const eligibleIds = new Set(eligible.map((item) => item.id));
+        const activeMood = moodState.items.filter((item) => eligibleIds.has(item.id));
+        wheelSlices = activeMood.length > 0 ? activeMood : [...moodState.items];
+      } else if (wheelMode === 'knockout') {
+        drawKnockoutBracket(eligible);
+        wheelSlices = [...knockoutState.pool];
+      } else {
+        wheelSlices = wheelMode === 'full' ? [...eligible] : sampleUniform(eligible, 24);
+      }
       wheel.setSlices(wheelSlices);
       const active = wheel.getActiveSlice();
       if (els.needleText) els.needleText.textContent = formatReadout(active);
       updateProgramNote(active);
     }
 
-    const locked = eligible.length === 0 || spinInFlight || wheel.isSpinning();
+    renderStageModeBanners();
+
+    const knockoutFinished = wheelMode === 'knockout' && knockoutState.pool.length <= 1 && Boolean(knockoutState.champion);
+    const hasSpinnablePool =
+      wheelMode === 'mood'
+        ? wheelSlices.length > 0
+        : wheelMode === 'knockout'
+          ? knockoutState.pool.length > 0 && !knockoutFinished
+          : eligible.length > 0;
+    const locked = !hasSpinnablePool || spinInFlight || wheel.isSpinning();
     if (els.spinBtn) els.spinBtn.disabled = locked;
     if (els.hubSpinBtn) els.hubSpinBtn.disabled = locked;
     if (els.reshuffleBtn) {
       els.reshuffleBtn.disabled =
-        wheelMode === 'full' || eligible.length <= 24 || spinInFlight || wheel.isSpinning();
+        wheelMode === 'full' ||
+        wheelMode === 'mood' ||
+        (wheelMode === 'sample' && eligible.length <= 24) ||
+        spinInFlight ||
+        wheel.isSpinning();
     }
 
     renderBrowseList(eligible);
@@ -2430,11 +2687,21 @@
         .join(' · ');
     }
     syncRegionSelects(getWatchRegion());
+    applyMediaElements(
+      {
+        containerEl: els.watchModalMediaRow,
+        posterEl: els.watchModalPosterImg,
+        runtimeEl: els.watchModalRuntimePill,
+        trailerEl: els.watchModalTrailerLink,
+      },
+      mediaByItemId.get(item.id) || null,
+      item.title,
+    );
     openDialog(els.watchModal);
     loadAndRenderWatchPanel(item, els.watchModalBody, 'modal');
   }
 
-  function showWinnerModal(selected, entry) {
+  function showWinnerModal(selected, entry, { isKnockoutChampion = false } = {}) {
     if (!els.winnerModal || !selected) return;
     currentWinnerId = selected.id;
     winnerDraftRating = null;
@@ -2444,14 +2711,26 @@
     const alreadyArchived = Boolean(session?.archived?.some((e) => e.id === selected.id));
 
     if (els.winnerKicker) {
+      const prefix = isKnockoutChampion ? 'KNOCKOUT CHAMPION · ' : '';
       if (isGuestHttp) {
-        els.winnerKicker.textContent = `GUEST SCREENING · ${selected.id} · UNLISTED`;
+        els.winnerKicker.textContent = `${prefix}GUEST SCREENING · ${selected.id} · UNLISTED`;
       } else if (!apiAvailable) {
-        els.winnerKicker.textContent = `OFFLINE PREVIEW · ${selected.id}`;
+        els.winnerKicker.textContent = `${prefix}OFFLINE PREVIEW · ${selected.id}`;
       } else {
-        els.winnerKicker.textContent = `SELECTED SCREENING · ${selected.id} · SESSION: ${session.id.toUpperCase()}`;
+        els.winnerKicker.textContent = `${prefix}SELECTED SCREENING · ${selected.id} · SESSION: ${session.id.toUpperCase()}`;
       }
     }
+
+    applyMediaElements(
+      {
+        containerEl: els.winnerMediaCard,
+        posterEl: els.winnerPosterImg,
+        runtimeEl: els.winnerRuntimePill,
+        trailerEl: els.winnerTrailerLink,
+      },
+      mediaByItemId.get(selected.id) || null,
+      selected.title,
+    );
 
     if (els.winnerModalTitle) {
       els.winnerModalTitle.textContent = `${selected.title} (${selected.year})`;
@@ -2539,9 +2818,99 @@
     loadAndRenderWatchPanel(selected, els.winnerWatchContent, 'winner');
   }
 
+  async function recordPickedSelection(picked) {
+    let queueEntry = null;
+    if (apiAvailable) {
+      if (sessionState.authenticated) {
+        const data = await apiJson('/api/sessions/select', {
+          method: 'POST',
+          body: JSON.stringify({ id: picked.id }),
+        });
+        sessionState.session = data.session;
+        queueEntry = sessionState.session.activeQueue.find((e) => e.id === picked.id) || null;
+      } else {
+        guestExcludedIds.add(picked.id);
+      }
+    } else if (offlinePreviewSession) {
+      const now = nowServerMs();
+      queueEntry = offlinePreviewSession.activeQueue.find((e) => e.id === picked.id);
+      if (!queueEntry) {
+        queueEntry = { id: picked.id, selectedAt: now, expiresAt: now + DAY_MS };
+        offlinePreviewSession.activeQueue.unshift(queueEntry);
+      }
+    }
+    return queueEntry;
+  }
+
+  async function handleKnockoutSpin() {
+    if (knockoutState.pool.length === 0 || knockoutState.champion) return;
+
+    if (knockoutState.pool.length === 1) {
+      const solo = knockoutState.pool[0];
+      knockoutState.champion = solo;
+      const queueEntry = await recordPickedSelection(solo);
+      renderStageModeBanners();
+      if (getActiveSessionRecord()) renderQueueList();
+      showWinnerModal(solo, queueEntry, { isKnockoutChampion: true });
+      return;
+    }
+
+    const elimIdx = cryptoRandomInt(knockoutState.pool.length);
+    const eliminatedItem = knockoutState.pool[elimIdx];
+    await wheel.spinToIndex(elimIdx);
+    sound.playWin();
+
+    knockoutState.eliminated.push(eliminatedItem);
+    knockoutState.pool = knockoutState.pool.filter((_, i) => i !== elimIdx);
+
+    if (knockoutState.pool.length > 1) {
+      wheelSlices = [...knockoutState.pool];
+      wheel.setSlices(wheelSlices);
+      renderStageModeBanners();
+      if (els.needleText) {
+        els.needleText.textContent = `Eliminated: ${eliminatedItem.title} (${knockoutState.pool.length} left)`;
+      }
+      showToast(`Eliminated ${eliminatedItem.title} · ${knockoutState.pool.length} contenders left`);
+      return;
+    }
+
+    const champion = knockoutState.pool[0];
+    knockoutState.champion = champion;
+    wheelSlices = [champion];
+    wheel.setSlices(wheelSlices);
+    renderStageModeBanners();
+    if (els.needleText) els.needleText.textContent = formatReadout(champion);
+    els.needleReadout?.classList.add('locked-in');
+    updateProgramNote(champion);
+    motion.animateWinnerLock(els.needleReadout, document.getElementById('program-note'));
+
+    const queueEntry = await recordPickedSelection(champion);
+    if (onlineMode && getActiveSessionRecord()) {
+      renderQueueList();
+    }
+    showWinnerModal(champion, queueEntry, { isKnockoutChampion: true });
+  }
+
   async function handleSpin() {
     if (spinInFlight || wheel.isSpinning()) return;
-    const poolSource = onlineMode ? getFilteredEligible() : wheelSlices;
+    if (wheelMode === 'knockout') {
+      if (knockoutState.pool.length === 0 || knockoutState.champion) return;
+      spinInFlight = true;
+      sound.unlock();
+      els.needleReadout?.classList.remove('locked-in');
+      motion.animateSpinStart(els.wheelShell, els.hubSpinBtn, els.spinBtn);
+      try {
+        await handleKnockoutSpin();
+      } catch (err) {
+        showToast(err.message || 'Unable to run knockout spin.');
+      } finally {
+        spinInFlight = false;
+        if (onlineMode) renderPoolAndWheel(true);
+      }
+      return;
+    }
+
+    const poolSource = wheelMode === 'mood' ? wheelSlices : onlineMode ? getFilteredEligible() : wheelSlices;
     if (poolSource.length === 0) return;
 
     spinInFlight = true;
@@ -2553,40 +2922,49 @@
       let selected = null;
       let queueEntry = null;
 
-      const spinFilters = {
-        ...activeFilters,
-        mode: wheelScope === 'recommended' ? 'recommended' : 'all',
-      };
-
-      if (apiAvailable) {
-        if (sessionState.authenticated) {
-          const data = await apiJson('/api/sessions/spin', {
-            method: 'POST',
-            body: JSON.stringify({ filters: spinFilters }),
-          });
-          selected = data.selected;
-          sessionState.session = data.session;
-          queueEntry = sessionState.session.activeQueue.find((e) => e.id === selected.id) || null;
-        } else {
-          const data = await apiJson('/api/spin', {
-            method: 'POST',
-            body: JSON.stringify({
-              stateless: true,
-              filters: spinFilters,
-              excludeIds: Array.from(guestExcludedIds),
-            }),
-          });
-          selected = data.selected;
-          guestExcludedIds.add(selected.id);
+      if (wheelMode === 'mood' && moodState) {
+        const pickIdx = cryptoRandomInt(wheelSlices.length);
+        selected = wheelSlices[pickIdx];
+        queueEntry = await recordPickedSelection(selected);
+        if (moodState) {
+          moodState.items = moodState.items.filter((item) => item.id !== selected.id);
         }
       } else {
-        selected = poolSource[cryptoRandomInt(poolSource.length)];
-        if (offlinePreviewSession) {
-          const now = nowServerMs();
-          queueEntry = offlinePreviewSession.activeQueue.find((e) => e.id === selected.id);
-          if (!queueEntry) {
-            queueEntry = { id: selected.id, selectedAt: now, expiresAt: now + DAY_MS };
-            offlinePreviewSession.activeQueue.unshift(queueEntry);
+        const spinFilters = {
+          ...activeFilters,
+          mode: wheelScope === 'recommended' ? 'recommended' : 'all',
+        };
+
+        if (apiAvailable) {
+          if (sessionState.authenticated) {
+            const data = await apiJson('/api/sessions/spin', {
+              method: 'POST',
+              body: JSON.stringify({ filters: spinFilters }),
+            });
+            selected = data.selected;
+            sessionState.session = data.session;
+            queueEntry = sessionState.session.activeQueue.find((e) => e.id === selected.id) || null;
+          } else {
+            const data = await apiJson('/api/spin', {
+              method: 'POST',
+              body: JSON.stringify({
+                stateless: true,
+                filters: spinFilters,
+                excludeIds: Array.from(guestExcludedIds),
+              }),
+            });
+            selected = data.selected;
+            guestExcludedIds.add(selected.id);
+          }
+        } else {
+          selected = poolSource[cryptoRandomInt(poolSource.length)];
+          if (offlinePreviewSession) {
+            const now = nowServerMs();
+            queueEntry = offlinePreviewSession.activeQueue.find((e) => e.id === selected.id);
+            if (!queueEntry) {
+              queueEntry = { id: selected.id, selectedAt: now, expiresAt: now + DAY_MS };
+              offlinePreviewSession.activeQueue.unshift(queueEntry);
+            }
           }
         }
       }
@@ -2769,13 +3147,40 @@
     });
 
     const setWheelMode = (nextMode) => {
-      if (spinInFlight || wheel.isSpinning() || wheelMode === nextMode) return;
+      if (spinInFlight || wheel.isSpinning()) return;
+      if (wheelMode === nextMode && nextMode !== 'knockout') return;
+      moodState = null;
       wheelMode = nextMode;
+      if (nextMode === 'sample' || nextMode === 'full') {
+        preMoodWheelMode = nextMode;
+      }
       renderPoolAndWheel(false);
       wheel.nudgeSettle();
     };
     els.modeSampleBtn?.addEventListener('click', () => setWheelMode('sample'));
     els.modeFullBtn?.addEventListener('click', () => setWheelMode('full'));
+    els.modeKnockoutBtn?.addEventListener('click', () => setWheelMode('knockout'));
+    els.knockoutResetBtn?.addEventListener('click', () => {
+      if (spinInFlight || wheel.isSpinning()) return;
+      renderPoolAndWheel(false);
+      wheel.nudgeSettle();
+    });
+    els.moodBuilderBtn?.addEventListener('click', openMoodModal);
+    els.moodModalCloseBtn?.addEventListener('click', () => closeDialog(els.moodModal));
+    els.moodPresets?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-mood-preset]');
+      if (!btn || !els.moodPromptInput) return;
+      els.moodPromptInput.value = btn.dataset.moodPreset || '';
+      els.moodPromptInput.focus();
+    });
+    els.moodForm?.addEventListener('submit', handleMoodBuildSubmit);
+    els.moodExitBtn?.addEventListener('click', () => {
+      if (spinInFlight || wheel.isSpinning()) return;
+      moodState = null;
+      wheelMode = preMoodWheelMode || 'sample';
+      renderPoolAndWheel(false);
+      wheel.nudgeSettle();
+    });
 
     els.resetFiltersBtn?.addEventListener('click', () => {
       if (spinInFlight || wheel.isSpinning()) return;
@@ -2923,7 +3328,7 @@
       if (els.winnerRatingNote) els.winnerRatingNote.value = '';
     });
 
-    [els.sessionModal, els.winnerModal, els.watchModal, els.recommendModal].forEach((dlg) => {
+    [els.sessionModal, els.winnerModal, els.watchModal, els.recommendModal, els.moodModal].forEach((dlg) => {
       dlg?.addEventListener('click', (e) => {
         if (e.target === dlg) closeDialog(dlg);
       });
@@ -2980,7 +3385,8 @@
         els.sessionModal?.open ||
         els.winnerModal?.open ||
         els.watchModal?.open ||
-        els.recommendModal?.open;
+        els.recommendModal?.open ||
+        els.moodModal?.open;
       const popoverOpen = Boolean(els.subcategoryPopover && !els.subcategoryPopover.hidden);
       if (modalOpen || popoverOpen) return;
 
@@ -3316,6 +3722,91 @@
           li.append(titleEl, metaEl, actionsEl);
           els.recActiveList.append(li);
         }
+      }
+    }
+  }
+
+  function openMoodModal() {
+    if (!els.moodModal) return;
+    if (els.moodFeedback) {
+      els.moodFeedback.textContent = apiAvailable
+        ? ''
+        : 'Offline Preview · Start the server with GEMINI_API_KEY to curate AI mood wheels.';
+    }
+    if (els.moodBuildBtn) els.moodBuildBtn.disabled = !apiAvailable || moodInFlight;
+    openDialog(els.moodModal);
+    els.moodPromptInput?.focus();
+  }
+
+  async function handleMoodBuildSubmit(e) {
+    e.preventDefault();
+    if (moodInFlight || spinInFlight || wheel.isSpinning()) return;
+    const mood = (els.moodPromptInput?.value || '').trim();
+    if (mood.length < 3) {
+      if (els.moodFeedback) els.moodFeedback.textContent = 'Enter at least 3 characters describing your mood.';
+      els.moodPromptInput?.focus();
+      return;
+    }
+    if (!apiAvailable) {
+      if (els.moodFeedback) els.moodFeedback.textContent = 'Start the local server to build AI mood wheels.';
+      return;
+    }
+
+    moodInFlight = true;
+    if (els.moodBuildBtn) {
+      els.moodBuildBtn.disabled = true;
+      els.moodBuildBtn.textContent = 'Curating…';
+    }
+    if (els.moodFeedback) els.moodFeedback.textContent = 'Asking Gemini to select matching titles…';
+
+    try {
+      const count = Number.parseInt(els.moodCountSelect?.value || '8', 10) || 8;
+      const data = await apiJson('/api/mood-wheel', {
+        method: 'POST',
+        body: JSON.stringify({
+          mood,
+          count,
+          filters: {
+            ...activeFilters,
+            mode: wheelScope === 'recommended' ? 'recommended' : 'all',
+          },
+          excludeIds: sessionState.authenticated ? [] : Array.from(guestExcludedIds),
+        }),
+      });
+
+      if (!data.available) {
+        if (els.moodFeedback) {
+          els.moodFeedback.textContent = 'Gemini API key is not configured on the server.';
+        }
+        return;
+      }
+      if (data.failed || !Array.isArray(data.items) || data.items.length === 0) {
+        if (els.moodFeedback) {
+          els.moodFeedback.textContent = 'No strong mood matches found in current filters — try broadening filters or rephrasing.';
+        }
+        return;
+      }
+
+      if (wheelMode === 'sample' || wheelMode === 'full') {
+        preMoodWheelMode = wheelMode;
+      }
+      moodState = {
+        mood,
+        rationale: data.rationale || `AI curated ${data.items.length} picks`,
+        items: data.items,
+      };
+      wheelMode = 'mood';
+      await closeDialog(els.moodModal);
+      renderPoolAndWheel(false);
+      wheel.nudgeSettle();
+      showToast(`Loaded ${data.items.length} picks for "${mood}"`);
+    } catch (err) {
+      if (els.moodFeedback) els.moodFeedback.textContent = err.message || 'Unable to build mood wheel.';
+    } finally {
+      moodInFlight = false;
+      if (els.moodBuildBtn) {
+        els.moodBuildBtn.disabled = !apiAvailable;
+        els.moodBuildBtn.textContent = 'Build Mood Wheel';
       }
     }
   }

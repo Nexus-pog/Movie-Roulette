@@ -161,10 +161,43 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
     'rec-edit-title',
     'rec-edit-year',
     'rec-edit-friend',
+    'mode-sample-btn',
+    'mode-full-btn',
+    'mode-knockout-btn',
+    'mood-builder-btn',
+    'mood-banner',
+    'mood-banner-text',
+    'mood-exit-btn',
+    'knockout-hud',
+    'knockout-status-text',
+    'knockout-reset-btn',
+    'knockout-pills',
+    'winner-modal',
+    'winner-kicker',
+    'winner-modal-title',
+    'winner-media-card',
+    'winner-poster-img',
+    'winner-runtime-pill',
+    'winner-trailer-link',
+    'winner-watch-content',
+    'winner-watch-region',
+    'mood-modal',
+    'mood-presets',
+    'mood-form',
+    'mood-prompt-input',
+    'mood-count-select',
+    'mood-build-btn',
+    'mood-feedback',
   ]) {
-    getOrCreateEl(id, id.includes('input') || id === 'filter-search' ? 'input' : 'div');
+    getOrCreateEl(
+      id,
+      id.includes('input') || id === 'filter-search' ? 'input' : id.includes('form') ? 'form' : 'div',
+    );
   }
   getOrCreateEl('subcategory-popover').hidden = true;
+  getOrCreateEl('mood-banner').hidden = true;
+  getOrCreateEl('knockout-hud').hidden = true;
+  getOrCreateEl('winner-media-card').hidden = true;
 
   for (const dec of ['all', 'pre90s', '90s', '00s', '10s', '20s']) {
     const b = createMockElement(`decade-${dec}`, 'button');
@@ -246,11 +279,13 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
         setSlices(slices) {
           setSlicesCalls += 1;
           activeSlice = slices[0] || null;
+          sandbox.__lastSlices = [...slices];
         },
         getActiveSlice: () => activeSlice,
         isSpinning: () => wheelIsSpinning,
-        spinToIndex: async () => {
+        spinToIndex: async (idx) => {
           spinCalls += 1;
+          activeSlice = (sandbox.__lastSlices || [])[idx] || activeSlice;
         },
         nudgeSettle: () => {},
         refreshTheme: () => {},
@@ -295,6 +330,9 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
     },
     getSpinCalls() {
       return spinCalls;
+    },
+    getWheelSlices() {
+      return sandbox.__lastSlices || [];
     },
     isMuted() {
       return mutedState;
@@ -550,5 +588,97 @@ describe('public/app.js frontend guards', () => {
     await appHarness.doc.dispatch('keydown', { key: ' ', code: 'Space' });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(appHarness.getSpinCalls(), 1);
+  });
+
+  it('supports Wave 2 TMDB poster/runtime/trailer display, Knockout elimination champion flow, and AI Mood Wheel', async () => {
+    const items = [
+      { id: '001', title: 'Knockout Alpha', year: '2020', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Sci-Fi', synopsis: 'First finalist.' },
+      { id: '002', title: 'Knockout Beta', year: '2019', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Sci-Fi', synopsis: 'Second finalist.' },
+    ];
+    const fetchCalls = [];
+
+    const appHarness = bootApp({
+      onFetch: async (url, options = {}) => {
+        fetchCalls.push({ url, body: options.body ? JSON.parse(options.body) : null });
+        if (url === '/api/catalog') {
+          return { ok: true, status: 200, json: async () => ({ items, recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
+        }
+        if (url === '/api/recommendations') {
+          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
+        }
+        if (url === '/api/sessions/me') {
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, session: null, serverNow: Date.now() }) };
+        }
+        if (String(url).startsWith('/api/where-to-watch')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              id: '002',
+              region: 'US',
+              mode: 'tmdb_plus_links',
+              tmdb: { justWatchUrl: null, attribution: 'TMDB', flatrate: [{ id: 8, name: 'Netflix' }], free: [], ads: [], rent: [], buy: [] },
+              media: {
+                posterUrl: 'https://image.tmdb.org/t/p/w342/beta.jpg',
+                runtimeMinutes: 94,
+                trailerUrl: 'https://www.youtube.com/watch?v=betaTrail01',
+              },
+              links: [],
+            }),
+          };
+        }
+        if (url === '/api/mood-wheel') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              available: true,
+              failed: false,
+              rationale: 'Late-night cerebral picks.',
+              items: [items[1]],
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Knockout mode loads finalists, first spin eliminates slice 0 -> crowns slice 1 as champion and loads TMDB media
+    await appHarness.byId.get('mode-knockout-btn').dispatch('click');
+    assert.equal(appHarness.byId.get('knockout-hud').hidden, false);
+    assert.equal(appHarness.getWheelSlices().length, 2);
+
+    await appHarness.byId.get('spin-btn').dispatch('click');
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(appHarness.byId.get('winner-modal').open, true);
+    assert.match(appHarness.byId.get('winner-kicker').textContent, /KNOCKOUT CHAMPION/);
+    assert.match(appHarness.byId.get('winner-modal-title').textContent, /Knockout Beta/);
+    assert.equal(appHarness.byId.get('winner-media-card').hidden, false);
+    assert.equal(appHarness.byId.get('winner-poster-img').src, 'https://image.tmdb.org/t/p/w342/beta.jpg');
+    assert.equal(appHarness.byId.get('winner-runtime-pill').textContent, '94m');
+    assert.equal(appHarness.byId.get('winner-trailer-link').href, 'https://www.youtube.com/watch?v=betaTrail01');
+
+    // AI Mood Wheel workflow
+    await appHarness.byId.get('mood-builder-btn').dispatch('click');
+    assert.equal(appHarness.byId.get('mood-modal').open, true);
+    appHarness.byId.get('mood-prompt-input').value = 'cerebral late night sci-fi';
+    appHarness.byId.get('mood-count-select').value = '6';
+    await appHarness.byId.get('mood-form').dispatch('submit');
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(appHarness.byId.get('mood-modal').open, false);
+    assert.equal(appHarness.byId.get('mood-banner').hidden, false);
+    assert.match(appHarness.byId.get('mood-banner-text').textContent, /Late-night cerebral picks/);
+    assert.equal(appHarness.getWheelSlices().length, 1);
+    assert.equal(appHarness.getWheelSlices()[0].id, '002');
+
+    // Exit Mood Wheel restores normal eligible pool (champion '002' excluded cleanly in guest session, leaving '001')
+    await appHarness.byId.get('mood-exit-btn').dispatch('click');
+    assert.equal(appHarness.byId.get('mood-banner').hidden, true);
+    assert.deepEqual(appHarness.getWheelSlices().map((s) => s.id), ['001']);
   });
 });
