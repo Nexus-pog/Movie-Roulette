@@ -39,6 +39,7 @@ import {
   createAutofillRateLimiter,
   createGeminiAutofillService,
 } from './geminiAutofill.js';
+import { createGeminiMoodService } from './geminiMood.js';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -132,7 +133,7 @@ const SECURITY_HEADERS = {
 };
 
 const STATIC_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://image.tmdb.org; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
@@ -292,7 +293,7 @@ function getEmptySpinMessage(filters, effectiveCatalog) {
     : 'No eligible titles match the current filters.';
 }
 
-function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
+function validateSpinFilters(filters) {
   const mode = filters?.mode;
   if (mode !== undefined && mode !== 'all' && mode !== 'recommended') {
     const err = new Error('Invalid filter mode.');
@@ -309,14 +310,23 @@ function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
     err.statusCode = 400;
     throw err;
   }
+  return mode;
+}
+
+function getEligiblePool(effectiveCatalog, filters, excludedIds) {
+  const mode = validateSpinFilters(filters);
   const sourceItems =
     mode === 'recommended' ? effectiveCatalog.recommendedItems : effectiveCatalog.items;
   if (mode === 'recommended' && sourceItems.length === 0) {
-    return null;
+    return [];
   }
-  const eligible = filterCatalog(sourceItems, filters || {}).filter(
+  return filterCatalog(sourceItems, filters || {}).filter(
     (item) => !excludedIds.has(item.id),
   );
+}
+
+function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
+  const eligible = getEligiblePool(effectiveCatalog, filters, excludedIds);
   if (eligible.length === 0) {
     return null;
   }
@@ -342,6 +352,7 @@ function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
  *   autofillRateLimit?: { maxAttempts?: number, windowMs?: number },
  *   watchProviderService?: { resolveWhereToWatch: (item: object, region?: string) => Promise<object> },
  *   geminiAutofillService?: { isConfigured: () => boolean, autofillTitle: (input: object) => Promise<object> },
+ *   geminiMoodService?: { isConfigured: () => boolean, recommendMoodWheel: (input: object) => Promise<object> },
  * }} options
  */
 export function createAppHandler({
@@ -361,6 +372,7 @@ export function createAppHandler({
   autofillRateLimit,
   watchProviderService,
   geminiAutofillService,
+  geminiMoodService,
 }) {
   const catalog = parseRecommendations(catalogPath);
   const resolvedPublicDir = path.resolve(publicDir);
@@ -384,6 +396,12 @@ export function createAppHandler({
       apiKey: geminiApiKey || '',
       model: geminiModel || 'gemini-4-hydrogen',
       subcategories: catalog.subcategories,
+    });
+  const moodService =
+    geminiMoodService ||
+    createGeminiMoodService({
+      apiKey: geminiApiKey || '',
+      model: geminiModel || 'gemini-4-hydrogen',
     });
   const autofillLimiter = createAutofillRateLimiter(autofillRateLimit);
   const cleanAdminPin = typeof adminPin === 'string' ? adminPin.trim() : '';
@@ -518,6 +536,65 @@ export function createAppHandler({
           parts: effectiveCatalog.parts,
           subcategories: effectiveCatalog.subcategories,
           recommendationsMeta: meta,
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/mood-wheel') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const cleanMood =
+          typeof body.mood === 'string'
+            ? body.mood
+                .replace(/[\r\n\t]+/g, ' ')
+                .replace(/[\u0000-\u001f\u007f]/g, '')
+                .replace(/\s+/g, ' ')
+                .trim()
+            : '';
+        if (cleanMood.length < 3 || cleanMood.length > 240) {
+          return sendJson(res, 400, { error: 'Describe a mood in 3–240 characters.' });
+        }
+        if (body.filters !== undefined && !isPlainObject(body.filters)) {
+          return sendJson(res, 400, { error: 'Invalid filters object.' });
+        }
+        if (
+          body.excludeIds !== undefined &&
+          (!Array.isArray(body.excludeIds) || body.excludeIds.some((id) => typeof id !== 'string'))
+        ) {
+          return sendJson(res, 400, { error: 'Invalid excludeIds array.' });
+        }
+
+        const now = Date.now();
+        const limitCheck = autofillLimiter.checkAndRecord(getClientIp(req), now);
+        if (!limitCheck.allowed) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Too many Gemini requests. Please wait a moment and try again.' },
+            { 'Retry-After': String(Math.ceil(limitCheck.retryAfterMs / 1000)) },
+          );
+        }
+
+        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
+        const excluded = new Set(Array.isArray(body.excludeIds) ? body.excludeIds : []);
+        const session = await sessionManager.authenticateRequest(req, now);
+        if (session) {
+          for (const e of session.activeQueue || []) excluded.add(e.id);
+          for (const e of session.archived || []) excluded.add(e.id);
+        }
+        const eligible = getEligiblePool(effectiveCatalog, body.filters, excluded);
+        if (eligible.length === 0) {
+          return sendJson(res, 400, { error: getEmptySpinMessage(body.filters, effectiveCatalog) });
+        }
+
+        const result = await moodService.recommendMoodWheel({
+          mood: cleanMood,
+          count: body.count,
+          candidates: eligible,
+        });
+        return sendJson(res, 200, {
+          ...result,
+          mood: cleanMood,
+          serverNow: now,
         });
       }
 

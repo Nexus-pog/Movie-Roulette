@@ -1310,4 +1310,69 @@ describe('Friend Recommendations HTTP API', () => {
       else process.env.RECOMMENDATIONS_PATH = prevRecPath;
     }
   });
+
+  it('serves TMDB poster CSP origin and supports POST /api/mood-wheel validation and curation', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-wave2-srv-'));
+    let capturedMoodInput = null;
+    const server = createAppServer({
+      catalogPath: path.resolve('underrated_recommendations.txt'),
+      statePath: path.join(tmpDir, 'state.json'),
+      recommendationsPath: path.join(tmpDir, 'recommendations.json'),
+      sessionsDir: path.join(tmpDir, 'sessions'),
+      publicDir: path.resolve('public'),
+      geminiMoodService: {
+        isConfigured: () => true,
+        async recommendMoodWheel(opts) {
+          capturedMoodInput = opts;
+          const picks = opts.candidates.slice(0, 6);
+          return {
+            available: true,
+            failed: false,
+            reason: null,
+            rationale: 'Atmospheric sci-fi mysteries.',
+            items: picks,
+          };
+        },
+      },
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const indexRes = await fetch(`${base}/`);
+      assert.equal(indexRes.status, 200);
+      const csp = indexRes.headers.get('content-security-policy') || '';
+      assert.match(csp, /img-src 'self' data: https:\/\/image\.tmdb\.org\b/);
+
+      const shortMood = await fetch(`${base}/api/mood-wheel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mood: '\u0007hi' }),
+      });
+      assert.equal(shortMood.status, 400);
+
+      const goodMood = await fetch(`${base}/api/mood-wheel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mood: 'mind-bending nineties cyberpunk',
+          count: 6,
+          filters: { decade: '90s', language: 'english' },
+          excludeIds: [],
+        }),
+      });
+      assert.equal(goodMood.status, 200);
+      const data = await goodMood.json();
+      assert.equal(data.available, true);
+      assert.equal(data.failed, false);
+      assert.equal(data.rationale, 'Atmospheric sci-fi mysteries.');
+      assert.ok(data.items.length >= 1 && data.items.length <= 6);
+      assert.ok(capturedMoodInput.candidates.every((c) => /^199\d/.test(c.year)));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

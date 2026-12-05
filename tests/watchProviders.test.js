@@ -272,17 +272,40 @@ describe('createWatchProviderService', () => {
           );
         }
 
+        if (parsed.pathname === '/3/movie/736820') {
+          assert.equal(parsed.searchParams.get('append_to_response'), 'videos');
+          return new Response(
+            JSON.stringify({
+              id: 736820,
+              poster_path: '/beyond2min.jpg',
+              runtime: 70,
+              videos: {
+                results: [
+                  { site: 'YouTube', type: 'Teaser', official: true, key: 'teasKey01' },
+                  { site: 'YouTube', type: 'Trailer', official: true, key: 'trailKey99' },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
         throw new Error(`Unexpected path: ${parsed.pathname}`);
       },
     });
 
     const first = await service.resolveWhereToWatch(MOVIE_ITEM, 'us');
-    assert.equal(requestedUrls.length, 2);
+    assert.equal(requestedUrls.length, 3);
     assert.equal(first.id, '001');
     assert.equal(first.region, 'US');
     assert.equal(first.mode, 'tmdb_plus_links');
     assert.equal(first.tmdb.justWatchUrl, 'https://www.themoviedb.org/movie/736820/watch?locale=US');
     assert.equal(first.tmdb.attribution, 'Streaming data by TMDB & JustWatch');
+    assert.deepEqual(first.media, {
+      posterUrl: 'https://image.tmdb.org/t/p/w342/beyond2min.jpg',
+      runtimeMinutes: 70,
+      trailerUrl: 'https://www.youtube.com/watch?v=trailKey99',
+    });
     assert.deepEqual(first.tmdb.flatrate, [
       { id: 8, name: 'Netflix' },
       { id: 387, name: 'Peacock' },
@@ -298,7 +321,7 @@ describe('createWatchProviderService', () => {
 
     // Repeat call hits cache without triggering extra fetchImpl calls
     const second = await service.resolveWhereToWatch(MOVIE_ITEM, 'US');
-    assert.equal(requestedUrls.length, 2);
+    assert.equal(requestedUrls.length, 3);
     assert.deepEqual(second, first);
   });
 
@@ -381,14 +404,21 @@ describe('createWatchProviderService', () => {
             { status: 200 },
           );
         }
+        if (parsed.pathname === '/3/movie/89708') {
+          return new Response(
+            JSON.stringify({ id: 89708, runtime: 102, poster_path: '/samsara.jpg', videos: { results: [] } }),
+            { status: 200 },
+          );
+        }
         throw new Error(`Unexpected path: ${parsed.pathname}`);
       },
     });
 
     const result = await service.resolveWhereToWatch(OTHER_ITEM, 'US');
-    assert.deepEqual(requestedPaths, ['/3/search/multi', '/3/movie/89708/watch/providers']);
+    assert.deepEqual(requestedPaths, ['/3/search/multi', '/3/movie/89708/watch/providers', '/3/movie/89708']);
     assert.equal(result.mode, 'tmdb_plus_links');
     assert.deepEqual(result.tmdb.rent, [{ id: 2, name: 'Apple TV' }]);
+    assert.equal(result.media.runtimeMinutes, 102);
   });
 
   it('degrades gracefully on HTTP 500, network errors, and timeouts with short miss cache', async () => {
@@ -450,18 +480,45 @@ describe('createWatchProviderService', () => {
       },
     });
 
-    await service.resolveWhereToWatch(MOVIE_ITEM, 'US'); // calls=2, cache: [001:US]
-    await service.resolveWhereToWatch(TV_ITEM, 'US'); // calls=4, cache: [001:US, 111:US]
+    await service.resolveWhereToWatch(MOVIE_ITEM, 'US'); // calls=3, cache: [001:US]
+    await service.resolveWhereToWatch(TV_ITEM, 'US'); // calls=6, cache: [001:US, 111:US]
     await service.resolveWhereToWatch(MOVIE_ITEM, 'US'); // cache hit (refreshes 001:US -> [111:US, 001:US])
-    assert.equal(calls, 4);
+    assert.equal(calls, 6);
 
     await service.resolveWhereToWatch(ANIME_MOVIE_ITEM, 'US'); // evicts 111:US -> [001:US, 241:US]
-    assert.equal(calls, 6);
+    assert.equal(calls, 9);
 
     await service.resolveWhereToWatch(MOVIE_ITEM, 'US'); // still cached
-    assert.equal(calls, 6);
+    assert.equal(calls, 9);
 
     await service.resolveWhereToWatch(TV_ITEM, 'US'); // evicted, must re-fetch
-    assert.equal(calls, 8);
+    assert.equal(calls, 12);
+  });
+
+  it('keeps watch providers working cleanly with media:null if TMDB details/videos request fails', async () => {
+    const service = createWatchProviderService({
+      apiKey: 'test-key',
+      fetchImpl: async (url) => {
+        const parsed = new URL(url);
+        if (parsed.pathname === '/3/search/tv') {
+          return new Response(JSON.stringify({ results: [{ id: 888 }] }), { status: 200 });
+        }
+        if (parsed.pathname === '/3/tv/888/watch/providers') {
+          return new Response(
+            JSON.stringify({
+              id: 888,
+              results: { US: { flatrate: [{ provider_id: 8, provider_name: 'Netflix', display_priority: 1 }] } },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+
+    const res = await service.resolveWhereToWatch(TV_ITEM, 'US');
+    assert.equal(res.mode, 'tmdb_plus_links');
+    assert.deepEqual(res.tmdb.flatrate, [{ id: 8, name: 'Netflix' }]);
+    assert.equal(res.media, null);
   });
 });

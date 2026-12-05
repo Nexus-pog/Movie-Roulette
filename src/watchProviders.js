@@ -153,6 +153,63 @@ function cloneTmdbPayload(tmdb) {
   };
 }
 
+function cloneMediaPayload(media) {
+  if (!media) return null;
+  return {
+    posterUrl: media.posterUrl || null,
+    runtimeMinutes: Number.isInteger(media.runtimeMinutes) ? media.runtimeMinutes : null,
+    trailerUrl: media.trailerUrl || null,
+  };
+}
+
+function sanitizePosterUrl(posterPath) {
+  if (typeof posterPath !== 'string') return null;
+  const clean = posterPath.trim();
+  if (!/^\/[A-Za-z0-9._-]+$/.test(clean)) return null;
+  return `https://image.tmdb.org/t/p/w342${clean}`;
+}
+
+function extractRuntimeMinutes(details) {
+  if (!details || typeof details !== 'object') return null;
+  if (Number.isInteger(details.runtime) && details.runtime > 0) {
+    return details.runtime;
+  }
+  if (Array.isArray(details.episode_run_time)) {
+    const first = details.episode_run_time.find((n) => Number.isFinite(n) && n > 0);
+    if (first !== undefined) return Math.round(first);
+  }
+  return null;
+}
+
+function pickYouTubeTrailerUrl(details) {
+  const results = Array.isArray(details?.videos?.results) ? details.videos.results : [];
+  const youtubeValid = results.filter(
+    (v) =>
+      v &&
+      v.site === 'YouTube' &&
+      typeof v.key === 'string' &&
+      /^[A-Za-z0-9_-]{6,24}$/.test(v.key.trim()),
+  );
+  if (youtubeValid.length === 0) return null;
+  const chosen =
+    youtubeValid.find((v) => v.type === 'Trailer' && v.official === true) ||
+    youtubeValid.find((v) => v.type === 'Trailer') ||
+    youtubeValid.find((v) => v.type === 'Teaser');
+  return chosen ? `https://www.youtube.com/watch?v=${chosen.key.trim()}` : null;
+}
+
+function normalizeMediaPayload(details, fallbackPosterPath = null) {
+  const posterUrl = sanitizePosterUrl(details?.poster_path) || sanitizePosterUrl(fallbackPosterPath);
+  const runtimeMinutes = extractRuntimeMinutes(details);
+  const trailerUrl = pickYouTubeTrailerUrl(details);
+  if (!posterUrl && runtimeMinutes === null && !trailerUrl) return null;
+  return {
+    posterUrl,
+    runtimeMinutes,
+    trailerUrl,
+  };
+}
+
 function resolveSearchConfig(type) {
   if (type === 'movie' || type === 'anime_movie') {
     return { searchPath: '/search/movie', mediaType: 'movie', yearParam: 'year' };
@@ -256,7 +313,11 @@ export function createWatchProviderService({
 
       const hit = pickSearchHit(filtered.results, isMulti);
       if (hit && hit.id != null) {
-        return { id: hit.id, mediaType: hit.media_type || mediaType };
+        return {
+          id: hit.id,
+          mediaType: hit.media_type || mediaType,
+          posterPath: typeof hit.poster_path === 'string' ? hit.poster_path : null,
+        };
       }
     }
 
@@ -269,17 +330,23 @@ export function createWatchProviderService({
     const resolvedMedia = hit.media_type === 'movie' || hit.media_type === 'tv' ? hit.media_type : mediaType;
     if (!resolvedMedia) return null;
 
-    return { id: hit.id, mediaType: resolvedMedia };
+    return {
+      id: hit.id,
+      mediaType: resolvedMedia,
+      posterPath: typeof hit.poster_path === 'string' ? hit.poster_path : null,
+    };
   }
 
   async function lookupTmdbProviders(item, resolvedRegion) {
     const match = await findTmdbMatch(item);
-    if (!match) return null;
+    if (!match) return { tmdb: null, media: null };
 
-    const providerData = await fetchTmdbJson(
-      `/${match.mediaType}/${encodeURIComponent(String(match.id))}/watch/providers`,
-    );
-    if (!providerData) return null;
+    const encodedId = encodeURIComponent(String(match.id));
+    const [providerData, detailsData] = await Promise.all([
+      fetchTmdbJson(`/${match.mediaType}/${encodedId}/watch/providers`),
+      fetchTmdbJson(`/${match.mediaType}/${encodedId}`, { append_to_response: 'videos' }),
+    ]);
+    if (!providerData) return { tmdb: null, media: null };
 
     const regional = providerData.results?.[resolvedRegion] ?? {};
     let justWatchUrl = null;
@@ -307,14 +374,15 @@ export function createWatchProviderService({
     for (const group of PROVIDER_GROUPS) {
       tmdb[group] = normalizeProviderGroup(regional[group]);
     }
-    return tmdb;
+    const media = normalizeMediaPayload(detailsData, match.posterPath);
+    return { tmdb, media };
   }
 
   /**
-   * Resolve region-aware watch links and optional cached TMDB watch providers.
+   * Resolve region-aware watch links and optional cached TMDB watch providers & media details.
    * @param {{ id: string, title?: string, year?: string, type?: string }} item
    * @param {string} [region='US']
-   * @returns {Promise<{ id: string, region: string, mode: 'links_only' | 'tmdb_plus_links', tmdb: object | null, links: Array<{ label: string, kind: string, url: string }> }>}
+   * @returns {Promise<{ id: string, region: string, mode: 'links_only' | 'tmdb_plus_links', tmdb: object | null, media: object | null, links: Array<{ label: string, kind: string, url: string }> }>}
    */
   async function resolveWhereToWatch(item, region = 'US') {
     const resolvedRegion = normalizeRegion(region, 'US');
@@ -326,6 +394,7 @@ export function createWatchProviderService({
         region: resolvedRegion,
         mode: 'links_only',
         tmdb: null,
+        media: null,
         links,
       };
     }
@@ -339,17 +408,19 @@ export function createWatchProviderService({
         region: resolvedRegion,
         mode: cached.mode,
         tmdb: cloneTmdbPayload(cached.tmdb),
+        media: cloneMediaPayload(cached.media),
         links,
       };
     }
 
-    const tmdb = await lookupTmdbProviders(item, resolvedRegion);
+    const { tmdb, media } = await lookupTmdbProviders(item, resolvedRegion);
     const mode = tmdb ? 'tmdb_plus_links' : 'links_only';
     const ttl = tmdb ? cacheTtlMs : missCacheTtlMs;
 
     setCached(cacheKey, {
       mode,
       tmdb: cloneTmdbPayload(tmdb),
+      media: cloneMediaPayload(media),
       expiresAt: Date.now() + ttl,
     });
 
@@ -358,6 +429,7 @@ export function createWatchProviderService({
       region: resolvedRegion,
       mode,
       tmdb,
+      media,
       links,
     };
   }
