@@ -66,6 +66,31 @@ function sanitizeArchivedEntry(entry) {
 }
 
 /**
+ * Normalize parsed queue/archive state object, falling back cleanly on corrupt fields.
+ * @param {unknown} parsed
+ * @returns {{ activeQueue: Array<object>, archived: Array<object> }}
+ */
+export function parseStateObject(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return emptyState();
+  const activeQueue = Array.isArray(parsed.activeQueue)
+    ? parsed.activeQueue.filter(
+        (e) =>
+          e &&
+          typeof e === 'object' &&
+          typeof e.id === 'string' &&
+          Number.isFinite(e.selectedAt) &&
+          Number.isFinite(e.expiresAt),
+      )
+    : [];
+  const archived = Array.isArray(parsed.archived)
+    ? parsed.archived
+        .filter((e) => e && typeof e === 'object' && typeof e.id === 'string')
+        .map(sanitizeArchivedEntry)
+    : [];
+  return { activeQueue, archived };
+}
+
+/**
  * Load persisted 24h queue and archive state from disk, falling back cleanly if missing or corrupt.
  * @param {string} stateFilePath
  * @returns {{ activeQueue: Array<object>, archived: Array<object> }}
@@ -73,24 +98,7 @@ function sanitizeArchivedEntry(entry) {
 export function loadState(stateFilePath) {
   try {
     const raw = fs.readFileSync(stateFilePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return emptyState();
-    const activeQueue = Array.isArray(parsed.activeQueue)
-      ? parsed.activeQueue.filter(
-          (e) =>
-            e &&
-            typeof e === 'object' &&
-            typeof e.id === 'string' &&
-            Number.isFinite(e.selectedAt) &&
-            Number.isFinite(e.expiresAt),
-        )
-      : [];
-    const archived = Array.isArray(parsed.archived)
-      ? parsed.archived
-          .filter((e) => e && typeof e === 'object' && typeof e.id === 'string')
-          .map(sanitizeArchivedEntry)
-      : [];
-    return { activeQueue, archived };
+    return parseStateObject(JSON.parse(raw));
   } catch {
     return emptyState();
   }

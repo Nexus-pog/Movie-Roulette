@@ -1,0 +1,144 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createStorageAdapter } from '../src/storage.js';
+
+function createMockUpstashFetch({ initial = {}, failHttp = false } = {}) {
+  const store = new Map(Object.entries(initial));
+  const calls = [];
+
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, headers: init?.headers || {}, body: JSON.parse(init?.body || '[]') });
+    if (failHttp) {
+      return { ok: false, status: 500, json: async () => ({ error: 'upstream error' }) };
+    }
+
+    const args = JSON.parse(init.body);
+    const cmd = String(args[0] || '').toUpperCase();
+    const key = String(args[1] || '');
+
+    if (cmd === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ result: store.has(key) ? store.get(key) : null }),
+      };
+    }
+
+    if (cmd === 'SET') {
+      const value = String(args[2] ?? '');
+      const nx = String(args[3] || '').toUpperCase() === 'NX';
+      if (nx && store.has(key)) {
+        return { ok: true, status: 200, json: async () => ({ result: null }) };
+      }
+      store.set(key, value);
+      return { ok: true, status: 200, json: async () => ({ result: 'OK' }) };
+    }
+
+    return { ok: false, status: 400, json: async () => ({ error: 'unsupported command' }) };
+  };
+
+  return { store, calls, fetchImpl };
+}
+
+describe('storage adapter (fs and Upstash Redis REST)', () => {
+  it('supports atomic fs backend for state, recommendations, auth secret, and session NX registration', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-fs-storage-'));
+    try {
+      const storage = createStorageAdapter({
+        statePath: path.join(tmpDir, 'state.json'),
+        recommendationsPath: path.join(tmpDir, 'recommendations.json'),
+        sessionsDir: path.join(tmpDir, 'sessions'),
+      });
+      assert.equal(storage.backend, 'fs');
+
+      assert.deepEqual(await storage.loadState(), { activeQueue: [], archived: [] });
+      await storage.saveState({ activeQueue: [{ id: '001', selectedAt: 100, expiresAt: 200 }], archived: [] });
+      assert.equal((await storage.loadState()).activeQueue[0].id, '001');
+
+      const recEmpty = await storage.loadRecommendations();
+      assert.deepEqual(recEmpty.pending, []);
+      await storage.saveRecommendations({ ...recEmpty, pending: [], nextCustomSeq: 3 });
+      assert.equal((await storage.loadRecommendations()).nextCustomSeq, 3);
+
+      const s1 = await storage.loadOrCreateAuthSecret();
+      const s2 = await storage.loadOrCreateAuthSecret();
+      assert.match(s1, /^[a-f0-9]{64}$/);
+      assert.equal(s1, s2);
+
+      const rec = {
+        version: 1,
+        id: 'noir-01',
+        createdAt: 1000,
+        passwordSalt: 'aa'.repeat(16),
+        passwordHash: 'bb'.repeat(64),
+        tokenVersion: 1,
+        activeQueue: [],
+        archived: [],
+      };
+      assert.equal(await storage.createSessionRecordIfAbsent('noir-01', rec), true);
+      assert.equal(await storage.createSessionRecordIfAbsent('noir-01', rec), false);
+      const loadedSession = await storage.loadSessionRecord('noir-01');
+      assert.equal(loadedSession.id, 'noir-01');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses Upstash Redis REST backend with Bearer auth, NX claims, secret race resolution, and fail-loud errors', async () => {
+    const mock = createMockUpstashFetch();
+    const token = 'upstash-secret-token-xyz';
+    const storage = createStorageAdapter({
+      statePath: './state.json',
+      recommendationsPath: './recommendations.json',
+      sessionsDir: './sessions',
+      upstashUrl: 'https://example-redis.upstash.io/',
+      upstashToken: token,
+      keyPrefix: 'cr-test:',
+      fetchImpl: mock.fetchImpl,
+    });
+
+    assert.equal(storage.backend, 'upstash');
+
+    await storage.saveState({ activeQueue: [{ id: '022', selectedAt: 10, expiresAt: 20 }], archived: [] });
+    assert.equal(mock.calls[0].headers.Authorization, `Bearer ${token}`);
+    assert.equal(mock.calls[0].body[0], 'SET');
+    assert.equal(mock.calls[0].body[1], 'cr-test:state');
+
+    const loadedState = await storage.loadState();
+    assert.equal(loadedState.activeQueue[0].id, '022');
+
+    // Secret NX race returns pre-existing cluster secret when NX loses
+    mock.store.set('cr-test:auth-secret', 'cluster-winner-secret-99');
+    const resolvedSecret = await storage.loadOrCreateAuthSecret();
+    assert.equal(resolvedSecret, 'cluster-winner-secret-99');
+
+    // Session NX claim enforces uniqueness atomically
+    const sessionRecord = {
+      version: 1,
+      id: 'kino-42',
+      createdAt: 2000,
+      passwordSalt: 'cc'.repeat(16),
+      passwordHash: 'dd'.repeat(64),
+      tokenVersion: 1,
+      activeQueue: [],
+      archived: [],
+    };
+    assert.equal(await storage.createSessionRecordIfAbsent('kino-42', sessionRecord), true);
+    assert.equal(await storage.createSessionRecordIfAbsent('kino-42', sessionRecord), false);
+    assert.equal((await storage.loadSessionRecord('kino-42')).id, 'kino-42');
+
+    // Upstream HTTP 500 fails loud instead of masking outage as empty state
+    const failingStorage = createStorageAdapter({
+      upstashUrl: 'https://example-redis.upstash.io',
+      upstashToken: token,
+      fetchImpl: createMockUpstashFetch({ failHttp: true }).fetchImpl,
+    });
+    await assert.rejects(
+      () => failingStorage.loadState(),
+      (err) => err.statusCode === 503 && !err.message.includes(token),
+    );
+  });
+});

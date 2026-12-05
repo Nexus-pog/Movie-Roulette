@@ -174,56 +174,63 @@ function sanitizeStoredItem(entry, isActive = false) {
 }
 
 /**
+ * Normalize a parsed friend recommendations state object cleanly.
+ * @param {unknown} parsed
+ */
+export function parseRecommendationsObject(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return emptyRecommendationsState();
+  }
+
+  const pending = Array.isArray(parsed.pending)
+    ? parsed.pending.map((e) => sanitizeStoredItem(e, false)).filter(Boolean)
+    : [];
+  const active = Array.isArray(parsed.active)
+    ? parsed.active.map((e) => sanitizeStoredItem(e, true)).filter(Boolean)
+    : [];
+  const retired = Array.isArray(parsed.retired)
+    ? parsed.retired.map((e) => sanitizeStoredItem(e, true)).filter(Boolean)
+    : [];
+  const suppressedCatalogIds = Array.isArray(parsed.suppressedCatalogIds)
+    ? Array.from(
+        new Set(
+          parsed.suppressedCatalogIds
+            .filter((id) => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim()),
+        ),
+      )
+    : [];
+
+  const batchWindowStartedAt =
+    pending.length > 0 && Number.isFinite(parsed.batchWindowStartedAt)
+      ? parsed.batchWindowStartedAt
+      : pending.length > 0
+        ? pending[0].acceptedAt
+        : null;
+
+  return {
+    version: 1,
+    batchWindowStartedAt,
+    lastSyncedAt: Number.isFinite(parsed.lastSyncedAt) ? parsed.lastSyncedAt : null,
+    nextCustomSeq:
+      Number.isInteger(parsed.nextCustomSeq) && parsed.nextCustomSeq >= 1
+        ? parsed.nextCustomSeq
+        : 1,
+    pending,
+    active,
+    suppressedCatalogIds,
+    retired,
+  };
+}
+
+/**
  * Load shared friend recommendations state from disk, falling back cleanly if missing or corrupt.
  * @param {string} filePath
  */
 export function loadRecommendationsState(filePath) {
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return emptyRecommendationsState();
-    }
-
-    const pending = Array.isArray(parsed.pending)
-      ? parsed.pending.map((e) => sanitizeStoredItem(e, false)).filter(Boolean)
-      : [];
-    const active = Array.isArray(parsed.active)
-      ? parsed.active.map((e) => sanitizeStoredItem(e, true)).filter(Boolean)
-      : [];
-    const retired = Array.isArray(parsed.retired)
-      ? parsed.retired.map((e) => sanitizeStoredItem(e, true)).filter(Boolean)
-      : [];
-    const suppressedCatalogIds = Array.isArray(parsed.suppressedCatalogIds)
-      ? Array.from(
-          new Set(
-            parsed.suppressedCatalogIds
-              .filter((id) => typeof id === 'string' && id.trim().length > 0)
-              .map((id) => id.trim()),
-          ),
-        )
-      : [];
-
-    const batchWindowStartedAt =
-      pending.length > 0 && Number.isFinite(parsed.batchWindowStartedAt)
-        ? parsed.batchWindowStartedAt
-        : pending.length > 0
-          ? pending[0].acceptedAt
-          : null;
-
-    return {
-      version: 1,
-      batchWindowStartedAt,
-      lastSyncedAt: Number.isFinite(parsed.lastSyncedAt) ? parsed.lastSyncedAt : null,
-      nextCustomSeq:
-        Number.isInteger(parsed.nextCustomSeq) && parsed.nextCustomSeq >= 1
-          ? parsed.nextCustomSeq
-          : 1,
-      pending,
-      active,
-      suppressedCatalogIds,
-      retired,
-    };
+    return parseRecommendationsObject(JSON.parse(raw));
   } catch {
     return emptyRecommendationsState();
   }
