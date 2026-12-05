@@ -1,64 +1,23 @@
 import { VALID_TYPES, VALID_TIERS } from './recommendations.js';
+import {
+  DEFAULT_GEMINI_BASE_URL,
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_FALLBACK_MODELS,
+  DEFAULT_TIMEOUT_MS,
+  createGeminiClient,
+  sanitizeField,
+} from './geminiClient.js';
 
-const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
-const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
-const DEFAULT_FALLBACK_MODELS = ['gemini-3.5-flash-lite'];
-const TRANSIENT_STATUS_CODES = new Set([429, 502, 503, 504]);
-const DEFAULT_TIMEOUT_MS = 10_000;
-const API_REVISION = '2026-05-20';
 const MAX_LIMITER_KEYS = 2000;
-
-function sanitizeField(value, maxLen) {
-  if (typeof value !== 'string') return '';
-  return value
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLen);
-}
-
-function stripMarkdownCodeFence(text) {
-  const trimmed = String(text || '').trim();
-  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  return fenced ? fenced[1].trim() : trimmed;
-}
-
-function extractInteractionOutputText(data) {
-  if (!data || typeof data !== 'object') return '';
-
-  if (Array.isArray(data.steps)) {
-    for (let i = data.steps.length - 1; i >= 0; i -= 1) {
-      const step = data.steps[i];
-      if (!step || step.type !== 'model_output' || !Array.isArray(step.content)) continue;
-      const chunks = step.content
-        .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
-        .map((part) => part.text);
-      if (chunks.length > 0) {
-        return chunks.join('');
-      }
-    }
-  }
-
-  if (Array.isArray(data.outputs)) {
-    const chunks = data.outputs
-      .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
-      .map((part) => part.text);
-    if (chunks.length > 0) {
-      return chunks.join('');
-    }
-  }
-
-  return '';
-}
 
 function buildAutofillPrompt({ title, yearHint, typeHint, subcategories }) {
   const safeTitle = sanitizeField(title, 120);
   const safeYear = sanitizeField(yearHint, 24);
   const safeType = VALID_TYPES.includes(typeHint) ? typeHint : '';
-  const subSample = Array.isArray(subcategories) && subcategories.length > 0
-    ? `Prefer the closest subcategory from this list if one fits well, otherwise provide a short 1-3 word genre name:\n${subcategories.slice(0, 60).join(' | ')}`
-    : 'Provide a concise 1-3 word genre/subcategory name.';
+  const subSample =
+    Array.isArray(subcategories) && subcategories.length > 0
+      ? `Prefer the closest subcategory from this list if one fits well, otherwise provide a short 1-3 word genre name:\n${subcategories.slice(0, 60).join(' | ')}`
+      : 'Provide a concise 1-3 word genre/subcategory name.';
 
   return [
     'Identify the exact film, series, anime, or documentary requested below and return verified catalog metadata.',
@@ -103,7 +62,7 @@ const AUTOFILL_RESPONSE_FORMAT = {
 };
 
 /**
- * Sliding-window per-IP rate limiter for Gemini autofill requests.
+ * Sliding-window per-IP rate limiter for Gemini requests.
  * @param {{ maxAttempts?: number, windowMs?: number }} [options]
  */
 export function createAutofillRateLimiter({
@@ -157,153 +116,23 @@ export function createGeminiAutofillService({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   subcategories = [],
 } = {}) {
-  const cleanApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
-  const cleanModel = typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_GEMINI_MODEL;
-  const candidateModels = Array.from(
-    new Set([
-      cleanModel,
-      ...(Array.isArray(fallbackModels) ? fallbackModels : [])
-        .map((m) => (typeof m === 'string' ? m.trim() : ''))
-        .filter(Boolean),
-    ]),
-  );
-  const cleanBaseUrl = String(apiBaseUrl || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, '');
-
-  function isConfigured() {
-    return cleanApiKey.length > 0;
-  }
-
-  async function requestModelAutofill(targetModel, prompt, { title, yearHint, typeHint }) {
-    const endpoint = `${cleanBaseUrl}/v1/interactions`;
-    const payload = {
-      model: targetModel,
-      store: false,
-      generation_config: {
-        thinking_level: 'low',
-      },
-      input: prompt,
-      response_format: AUTOFILL_RESPONSE_FORMAT,
-    };
-
-    try {
-      const res = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': cleanApiKey,
-          'Api-Revision': API_REVISION,
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-
-      if (!res || !res.ok) {
-        const status = res?.status || 'error';
-        return {
-          retryable: TRANSIENT_STATUS_CODES.has(res?.status),
-          result: {
-            available: true,
-            found: false,
-            failed: true,
-            reason: `gemini_http_${status}`,
-            draft: null,
-          },
-        };
-      }
-
-      const data = await res.json();
-      const rawText = extractInteractionOutputText(data);
-      if (!rawText) {
-        return {
-          retryable: false,
-          result: {
-            available: true,
-            found: false,
-            failed: true,
-            reason: 'empty_response',
-            draft: null,
-          },
-        };
-      }
-
-      const parsed = JSON.parse(stripMarkdownCodeFence(rawText));
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return {
-          retryable: false,
-          result: {
-            available: true,
-            found: false,
-            failed: true,
-            reason: 'invalid_json_shape',
-            draft: null,
-          },
-        };
-      }
-
-      if (parsed.found === false) {
-        return {
-          retryable: false,
-          result: {
-            available: true,
-            found: false,
-            failed: false,
-            reason: 'not_found',
-            draft: null,
-          },
-        };
-      }
-
-      const resolvedTitle = sanitizeField(parsed.title, 120) || sanitizeField(title, 120);
-      const resolvedYear = sanitizeField(parsed.year, 24) || sanitizeField(yearHint, 24);
-      const resolvedSynopsis = sanitizeField(parsed.synopsis, 300);
-      if (!resolvedTitle || !resolvedSynopsis) {
-        return {
-          retryable: false,
-          result: {
-            available: true,
-            found: false,
-            failed: true,
-            reason: 'incomplete_metadata',
-            draft: null,
-          },
-        };
-      }
-
-      const fallbackType = VALID_TYPES.includes(typeHint) ? typeHint : 'movie';
-      return {
-        retryable: false,
-        result: {
-          available: true,
-          found: true,
-          failed: false,
-          reason: null,
-          draft: {
-            title: resolvedTitle,
-            year: resolvedYear,
-            language: sanitizeField(parsed.language, 60) || 'English',
-            type: VALID_TYPES.includes(parsed.type) ? parsed.type : fallbackType,
-            tier: VALID_TIERS.includes(parsed.tier) ? parsed.tier : 'underrated',
-            subcategory: sanitizeField(parsed.subcategory, 80) || 'Friend Recommendations',
-            synopsis: resolvedSynopsis,
-          },
-        },
-      };
-    } catch {
-      return {
-        retryable: true,
-        result: {
-          available: true,
-          found: false,
-          failed: true,
-          reason: 'request_failed',
-          draft: null,
-        },
-      };
-    }
-  }
+  const client = createGeminiClient({
+    apiKey,
+    model,
+    fallbackModels,
+    apiBaseUrl,
+    fetchImpl,
+    timeoutMs,
+  });
 
   async function autofillTitle({ title, yearHint = '', typeHint = 'movie' } = {}) {
-    if (!isConfigured()) {
+    const prompt = buildAutofillPrompt({ title, yearHint, typeHint, subcategories });
+    const response = await client.requestStructuredJson({
+      prompt,
+      responseFormat: AUTOFILL_RESPONSE_FORMAT,
+    });
+
+    if (!response.available) {
       return {
         available: false,
         found: false,
@@ -313,33 +142,60 @@ export function createGeminiAutofillService({
       };
     }
 
-    const prompt = buildAutofillPrompt({ title, yearHint, typeHint, subcategories });
-    let lastResult = null;
-    for (let i = 0; i < candidateModels.length; i += 1) {
-      const attempt = await requestModelAutofill(candidateModels[i], prompt, {
-        title,
-        yearHint,
-        typeHint,
-      });
-      lastResult = attempt.result;
-      if (!attempt.retryable) {
-        return lastResult;
-      }
-    }
-
-    return (
-      lastResult || {
+    if (!response.ok || !response.parsed) {
+      return {
         available: true,
         found: false,
         failed: true,
-        reason: 'request_failed',
+        reason: response.reason || 'request_failed',
         draft: null,
-      }
-    );
+      };
+    }
+
+    const parsed = response.parsed;
+    if (parsed.found === false) {
+      return {
+        available: true,
+        found: false,
+        failed: false,
+        reason: 'not_found',
+        draft: null,
+      };
+    }
+
+    const resolvedTitle = sanitizeField(parsed.title, 120) || sanitizeField(title, 120);
+    const resolvedYear = sanitizeField(parsed.year, 24) || sanitizeField(yearHint, 24);
+    const resolvedSynopsis = sanitizeField(parsed.synopsis, 300);
+    if (!resolvedTitle || !resolvedSynopsis) {
+      return {
+        available: true,
+        found: false,
+        failed: true,
+        reason: 'incomplete_metadata',
+        draft: null,
+      };
+    }
+
+    const fallbackType = VALID_TYPES.includes(typeHint) ? typeHint : 'movie';
+    return {
+      available: true,
+      found: true,
+      failed: false,
+      reason: null,
+      draft: {
+        title: resolvedTitle,
+        year: resolvedYear,
+        language: sanitizeField(parsed.language, 60) || 'English',
+        type: VALID_TYPES.includes(parsed.type) ? parsed.type : fallbackType,
+        tier: VALID_TIERS.includes(parsed.tier) ? parsed.tier : 'underrated',
+        subcategory: sanitizeField(parsed.subcategory, 80) || 'Friend Recommendations',
+        synopsis: resolvedSynopsis,
+      },
+    };
   }
 
   return {
-    isConfigured,
+    isConfigured: client.isConfigured,
     autofillTitle,
   };
 }
