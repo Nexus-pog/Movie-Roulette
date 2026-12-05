@@ -37,6 +37,18 @@ function createMockUpstashFetch({ initial = {}, failHttp = false } = {}) {
       return { ok: true, status: 200, json: async () => ({ result: 'OK' }) };
     }
 
+    if (cmd === 'EVAL') {
+      const evalKey = String(args[3] || '');
+      const expected = String(args[4] ?? '');
+      const next = String(args[5] ?? '');
+      const cur = store.has(evalKey) ? store.get(evalKey) : null;
+      if ((cur === null && expected === '') || cur === expected) {
+        store.set(evalKey, next);
+        return { ok: true, status: 200, json: async () => ({ result: 1 }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: 0 }) };
+    }
+
     return { ok: false, status: 400, json: async () => ({ error: 'unsupported command' }) };
   };
 
@@ -140,5 +152,46 @@ describe('storage adapter (fs and Upstash Redis REST)', () => {
       () => failingStorage.loadState(),
       (err) => err.statusCode === 503 && !err.message.includes(token),
     );
+
+    // Partial Upstash env config throws 500 instead of silently falling back to ephemeral disk
+    assert.throws(
+      () => createStorageAdapter({ upstashUrl: 'https://example-redis.upstash.io', upstashToken: '' }),
+      (err) => err.statusCode === 500,
+    );
+    assert.throws(
+      () => createStorageAdapter({ upstashUrl: '', upstashToken: 'only-token' }),
+      (err) => err.statusCode === 500,
+    );
+
+    // Concurrent optimistic CAS updates preserve both mutations instead of lost-update overwrite
+    const casMock = createMockUpstashFetch();
+    const casStorage = createStorageAdapter({
+      upstashUrl: 'https://example-redis.upstash.io',
+      upstashToken: token,
+      keyPrefix: 'cr-cas:',
+      fetchImpl: async (u, i) => casMock.fetchImpl(u, i),
+    });
+    let firstSawInitial = false;
+    const p1 = casStorage.updateState(async (st) => {
+      if (!firstSawInitial) {
+        firstSawInitial = true;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      if (st.activeQueue.some((e) => e.id === '001')) return { state: st, changed: false };
+      return {
+        state: { ...st, activeQueue: [...st.activeQueue, { id: '001', selectedAt: 1, expiresAt: 2 }] },
+        changed: true,
+      };
+    });
+    const p2 = casStorage.updateState(async (st) => {
+      if (st.activeQueue.some((e) => e.id === '002')) return { state: st, changed: false };
+      return {
+        state: { ...st, activeQueue: [...st.activeQueue, { id: '002', selectedAt: 3, expiresAt: 4 }] },
+        changed: true,
+      };
+    });
+    await Promise.all([p1, p2]);
+    const finalCas = await casStorage.loadState();
+    assert.deepEqual(finalCas.activeQueue.map((x) => x.id).sort(), ['001', '002']);
   });
 });

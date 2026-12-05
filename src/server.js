@@ -467,29 +467,64 @@ export function createAppHandler({
     return run;
   }
 
-  async function loadAndReconcileRec(nowMs = Date.now()) {
-    const loaded = await store.loadRecommendations();
-    const { state, changed } = reconcileRecommendations(loaded, catalog, nowMs, batchQuota);
-    if (changed) {
-      await store.saveRecommendations(state);
-    }
-    return state;
+  function updateRecommendationsCas(nowMs, buildOutcome) {
+    return serializeRecommendationsState(() =>
+      store.updateRecommendations((loaded) => {
+        const rec = reconcileRecommendations(loaded, catalog, nowMs, batchQuota);
+        const result = buildOutcome(rec.state, rec.changed);
+        if (!result) {
+          if (rec.changed) {
+            return { changed: true, next: rec.state, value: null };
+          }
+          return { changed: false, value: null };
+        }
+        return {
+          changed: rec.changed || result.changed,
+          next: result.next,
+          value: result.value,
+        };
+      }),
+    );
   }
 
   function getFreshRecommendationsContext(nowMs = Date.now()) {
-    return serializeRecommendationsState(async () => {
-      const recState = await loadAndReconcileRec(nowMs);
-      const effectiveCatalog = buildEffectiveCatalog(catalog, recState);
-      const meta = buildRecommendationsMeta(recState, batchQuota, nowMs);
-      return { recState, effectiveCatalog, meta };
-    });
+    return updateRecommendationsCas(nowMs, (recState) => ({
+      changed: false,
+      next: recState,
+      value: {
+        recState,
+        effectiveCatalog: buildEffectiveCatalog(catalog, recState),
+        meta: buildRecommendationsMeta(recState, batchQuota, nowMs),
+      },
+    }));
   }
 
-  async function getFreshState(nowMs = Date.now()) {
-    const current = await store.loadState();
-    const { state, changed } = reconcileExpired(current, nowMs);
-    if (changed) await store.saveState(state);
-    return state;
+  function updateLegacyStateCas(nowMs, buildOutcome) {
+    return serializeLegacyState(() =>
+      store.updateState((current) => {
+        const rec = reconcileExpired(current, nowMs);
+        const result = buildOutcome(rec.state, rec.changed);
+        if (!result) {
+          if (rec.changed) {
+            return { changed: true, next: rec.state, value: null };
+          }
+          return { changed: false, value: null };
+        }
+        return {
+          changed: rec.changed || result.changed,
+          next: result.next,
+          value: result.value,
+        };
+      }),
+    );
+  }
+
+  function getFreshState(nowMs = Date.now()) {
+    return updateLegacyStateCas(nowMs, (state) => ({
+      changed: false,
+      next: state,
+      value: state,
+    }));
   }
 
   async function requireAuthSession(req, res, now) {
@@ -579,8 +614,21 @@ export function createAppHandler({
         ) {
           return sendJson(res, 400, { error: 'Invalid excludeIds array.' });
         }
+        validateSpinFilters(body.filters);
 
         const now = Date.now();
+        if (!moodService.isConfigured()) {
+          return sendJson(res, 200, {
+            available: false,
+            failed: false,
+            reason: 'not_configured',
+            rationale: '',
+            items: [],
+            mood: cleanMood,
+            serverNow: now,
+          });
+        }
+
         const limitCheck = autofillLimiter.checkAndRecord(getClientIp(req), now);
         if (!limitCheck.allowed) {
           return sendJson(
@@ -692,17 +740,19 @@ export function createAppHandler({
         requireJsonContentType(req);
         const body = await readJsonBody(req);
         const now = Date.now();
-        const outcome = await serializeRecommendationsState(async () => {
-          const recState = await loadAndReconcileRec(now);
+        const outcome = await updateRecommendationsCas(now, (recState) => {
           const added = addPendingRecommendation(recState, body, catalog, now, batchQuota);
-          await store.saveRecommendations(added.state);
           const meta = buildRecommendationsMeta(added.state, batchQuota, now);
           return {
-            accepted: added.accepted,
-            autoSynced: added.autoSynced,
-            duplicateOfCatalog: added.duplicateOfCatalog,
-            state: added.state,
-            catalogMeta: meta,
+            changed: true,
+            next: added.state,
+            value: {
+              accepted: added.accepted,
+              autoSynced: added.autoSynced,
+              duplicateOfCatalog: added.duplicateOfCatalog,
+              state: added.state,
+              catalogMeta: meta,
+            },
           };
         });
         return sendJson(res, 201, { ...outcome, serverNow: now });
@@ -717,24 +767,24 @@ export function createAppHandler({
           return sendJson(res, 400, { error: 'Provide pendingId or id to vote.' });
         }
         const now = Date.now();
-        const outcome = await serializeRecommendationsState(async () => {
-          const recState = await loadAndReconcileRec(now);
+        const outcome = await updateRecommendationsCas(now, (recState) => {
           const voted = voteRecommendation(
             recState,
             { pendingId: body.pendingId, id: body.id },
             typeof body.voterName === 'string' ? body.voterName : 'Friend',
           );
-          if (!voted.alreadyVoted) {
-            await store.saveRecommendations(voted.state);
-          }
           const meta = buildRecommendationsMeta(voted.state, batchQuota, now);
           return {
-            voted: !voted.alreadyVoted,
-            alreadyVoted: voted.alreadyVoted,
-            kind: voted.kind,
-            entry: voted.entry,
-            state: voted.state,
-            catalogMeta: meta,
+            changed: !voted.alreadyVoted,
+            next: voted.state,
+            value: {
+              voted: !voted.alreadyVoted,
+              alreadyVoted: voted.alreadyVoted,
+              kind: voted.kind,
+              entry: voted.entry,
+              state: voted.state,
+              catalogMeta: meta,
+            },
           };
         });
         return sendJson(res, 200, { ...outcome, serverNow: now });
@@ -757,19 +807,21 @@ export function createAppHandler({
         const body = await readJsonBody(req);
         const now = Date.now();
         if (!requireAdminPin(req, res, body, now)) return;
-        const outcome = await serializeRecommendationsState(async () => {
-          const loaded = await store.loadRecommendations();
-          const synced = applyBatchSync(loaded, catalog, now);
-          if (synced.changed) {
-            await store.saveRecommendations(synced.state);
-          }
-          const meta = buildRecommendationsMeta(synced.state, batchQuota, now);
-          return {
-            syncedCount: synced.syncedCount,
-            state: synced.state,
-            catalogMeta: meta,
-          };
-        });
+        const outcome = await serializeRecommendationsState(() =>
+          store.updateRecommendations((loaded) => {
+            const synced = applyBatchSync(loaded, catalog, now);
+            const meta = buildRecommendationsMeta(synced.state, batchQuota, now);
+            return {
+              changed: synced.changed,
+              next: synced.state,
+              value: {
+                syncedCount: synced.syncedCount,
+                state: synced.state,
+                catalogMeta: meta,
+              },
+            };
+          }),
+        );
         return sendJson(res, 200, { ...outcome, serverNow: now });
       }
 
@@ -783,13 +835,15 @@ export function createAppHandler({
         }
         const now = Date.now();
         if (!requireAdminPin(req, res, body, now)) return;
-        const outcome = await serializeRecommendationsState(async () => {
-          const recState = await loadAndReconcileRec(now);
+        const outcome = await updateRecommendationsCas(now, (recState) => {
           const rem = removeRecommendation(recState, { pendingId: body.pendingId, id: body.id });
           if (!rem.removed) return null;
-          await store.saveRecommendations(rem.state);
           const meta = buildRecommendationsMeta(rem.state, batchQuota, now);
-          return { removed: true, state: rem.state, catalogMeta: meta };
+          return {
+            changed: true,
+            next: rem.state,
+            value: { removed: true, state: rem.state, catalogMeta: meta },
+          };
         });
         if (!outcome) {
           return sendJson(res, 404, { error: 'Recommendation not found.' });
@@ -799,7 +853,7 @@ export function createAppHandler({
 
       if (req.method === 'GET' && pathname === '/api/state') {
         const now = Date.now();
-        const state = await serializeLegacyState(() => getFreshState(now));
+        const state = await getFreshState(now);
         return sendJson(res, 200, { ...state, serverNow: now });
       }
 
@@ -835,8 +889,7 @@ export function createAppHandler({
           });
         }
 
-        const result = await serializeLegacyState(async () => {
-          const currentState = await getFreshState(now);
+        const result = await updateLegacyStateCas(now, (currentState) => {
           const excluded = new Set([
             ...currentState.activeQueue.map((e) => e.id),
             ...currentState.archived.map((e) => e.id),
@@ -845,8 +898,11 @@ export function createAppHandler({
           const selected = pickRandomEligibleTitle(effectiveCatalog, body.filters, excluded);
           if (!selected) return null;
           const nextState = addSelection(currentState, selected.id, now);
-          await store.saveState(nextState);
-          return { selected, state: { ...nextState, serverNow: now } };
+          return {
+            changed: true,
+            next: nextState,
+            value: { selected, state: { ...nextState, serverNow: now } },
+          };
         });
 
         if (!result) {
@@ -863,10 +919,9 @@ export function createAppHandler({
         if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
-        const nextState = await serializeLegacyState(async () => {
-          const updated = restoreItem(await getFreshState(now), body.id);
-          await store.saveState(updated);
-          return updated;
+        const nextState = await updateLegacyStateCas(now, (currentState) => {
+          const updated = restoreItem(currentState, body.id);
+          return { changed: true, next: updated, value: updated };
         });
         return sendJson(res, 200, { ...nextState, serverNow: now });
       }
@@ -879,10 +934,9 @@ export function createAppHandler({
         if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
-        const nextState = await serializeLegacyState(async () => {
-          const updated = archiveNow(await getFreshState(now), body.id, now);
-          await store.saveState(updated);
-          return updated;
+        const nextState = await updateLegacyStateCas(now, (currentState) => {
+          const updated = archiveNow(currentState, body.id, now);
+          return { changed: true, next: updated, value: updated };
         });
         return sendJson(res, 200, { ...nextState, serverNow: now });
       }

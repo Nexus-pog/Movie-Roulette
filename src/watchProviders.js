@@ -346,7 +346,8 @@ export function createWatchProviderService({
       fetchTmdbJson(`/${match.mediaType}/${encodedId}/watch/providers`),
       fetchTmdbJson(`/${match.mediaType}/${encodedId}`, { append_to_response: 'videos' }),
     ]);
-    if (!providerData) return { tmdb: null, media: null };
+    const media = normalizeMediaPayload(detailsData, match.posterPath);
+    if (!providerData) return { tmdb: null, media };
 
     const regional = providerData.results?.[resolvedRegion] ?? {};
     let justWatchUrl = null;
@@ -374,7 +375,6 @@ export function createWatchProviderService({
     for (const group of PROVIDER_GROUPS) {
       tmdb[group] = normalizeProviderGroup(regional[group]);
     }
-    const media = normalizeMediaPayload(detailsData, match.posterPath);
     return { tmdb, media };
   }
 

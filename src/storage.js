@@ -1,15 +1,21 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
-import { loadState, saveState, parseStateObject } from './state.js';
-import {
-  loadRecommendationsState,
-  saveRecommendationsState,
-  parseRecommendationsObject,
-} from './recommendations.js';
+import { parseStateObject } from './state.js';
+import { parseRecommendationsObject } from './recommendations.js';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_KEY_PREFIX = 'cinema-roulette:';
+const MAX_CAS_ATTEMPTS = 8;
+
+const CAS_LUA_SCRIPT = [
+  "local cur = redis.call('GET', KEYS[1])",
+  "if (not cur and ARGV[1] == '') or (cur == ARGV[1]) then",
+  "  redis.call('SET', KEYS[1], ARGV[2])",
+  '  return 1',
+  'end',
+  'return 0',
+].join('\n');
 
 function storageError(message, statusCode = 503) {
   const err = new Error(message);
@@ -77,6 +83,10 @@ function validateUpstashUrl(rawUrl) {
   return clean;
 }
 
+function extractNextValue(outcome) {
+  return outcome.next ?? outcome.state ?? outcome.record;
+}
+
 function createUpstashTransport({ url, token, keyPrefix, fetchImpl, timeoutMs }) {
   const cleanUrl = validateUpstashUrl(url);
   const cleanToken = String(token || '').trim();
@@ -114,6 +124,25 @@ function createUpstashTransport({ url, token, keyPrefix, fetchImpl, timeoutMs })
     return payload?.result ?? null;
   }
 
+  async function updateKeyWithCas(fullKey, parseFn, mutatorFn) {
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+      const raw = await runCommand(['GET', fullKey]);
+      const expected = typeof raw === 'string' ? raw : '';
+      const current = parseFn(parseJsonSafe(raw));
+      const outcome = await mutatorFn(current);
+      if (!outcome || outcome.changed === false) {
+        return outcome && outcome.value !== undefined ? outcome.value : current;
+      }
+      const nextPayload = extractNextValue(outcome);
+      const nextSerialized = JSON.stringify(nextPayload);
+      const swapped = await runCommand(['EVAL', CAS_LUA_SCRIPT, 1, fullKey, expected, nextSerialized]);
+      if (swapped === 1 || swapped === true || swapped === '1') {
+        return outcome.value !== undefined ? outcome.value : nextPayload;
+      }
+    }
+    throw storageError('Cloud persistence conflict — please retry.', 503);
+  }
+
   return {
     backend: 'upstash',
     async loadState() {
@@ -123,12 +152,18 @@ function createUpstashTransport({ url, token, keyPrefix, fetchImpl, timeoutMs })
     async saveState(state) {
       await runCommand(['SET', `${prefix}state`, JSON.stringify(state)]);
     },
+    updateState(mutatorFn) {
+      return updateKeyWithCas(`${prefix}state`, parseStateObject, mutatorFn);
+    },
     async loadRecommendations() {
       const raw = await runCommand(['GET', `${prefix}recommendations`]);
       return parseRecommendationsObject(parseJsonSafe(raw));
     },
     async saveRecommendations(recState) {
       await runCommand(['SET', `${prefix}recommendations`, JSON.stringify(recState)]);
+    },
+    updateRecommendations(mutatorFn) {
+      return updateKeyWithCas(`${prefix}recommendations`, parseRecommendationsObject, mutatorFn);
     },
     async loadOrCreateAuthSecret() {
       const key = `${prefix}auth-secret`;
@@ -164,6 +199,13 @@ function createUpstashTransport({ url, token, keyPrefix, fetchImpl, timeoutMs })
         JSON.stringify(record),
       ]);
     },
+    updateSessionRecord(normalizedId, mutatorFn) {
+      return updateKeyWithCas(
+        `${prefix}session:${sessionHashHex(normalizedId)}`,
+        parseSessionRecordObject,
+        mutatorFn,
+      );
+    },
   };
 }
 
@@ -175,25 +217,56 @@ function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
   const resolvedSessionsDir = sessionsDir
     ? path.resolve(sessionsDir)
     : path.join(path.dirname(resolvedStatePath), 'sessions');
+  const pathLocks = new Map();
+
+  function withPathLock(targetPath, fn) {
+    const prev = pathLocks.get(targetPath) || Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => {
+        if (pathLocks.get(targetPath) === tail) pathLocks.delete(targetPath);
+      },
+      () => {
+        if (pathLocks.get(targetPath) === tail) pathLocks.delete(targetPath);
+      },
+    );
+    pathLocks.set(targetPath, tail);
+    return run;
+  }
 
   function sessionPathFor(normalizedId) {
     return path.join(resolvedSessionsDir, `${sessionHashHex(normalizedId)}.json`);
   }
 
-  function writeFileMode600Atomic(filePath, payloadStr) {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  async function readJsonFileSafe(filePath) {
+    try {
+      const raw = await fsPromises.readFile(filePath, 'utf8');
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  async function writeFileAtomic(filePath, payloadStr, mode = undefined) {
+    await fsPromises.mkdir(path.dirname(filePath), { recursive: true });
     const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(tmpPath, payloadStr, { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmpPath, filePath);
-      try {
-        fs.chmodSync(filePath, 0o600);
-      } catch {
-        // Ignore on filesystems without POSIX chmod support
+      await fsPromises.writeFile(
+        tmpPath,
+        payloadStr,
+        mode !== undefined ? { encoding: 'utf8', mode } : 'utf8',
+      );
+      await fsPromises.rename(tmpPath, filePath);
+      if (mode !== undefined) {
+        try {
+          await fsPromises.chmod(filePath, mode);
+        } catch {
+          // Ignore on filesystems without POSIX chmod support
+        }
       }
     } catch (err) {
       try {
-        fs.unlinkSync(tmpPath);
+        await fsPromises.unlink(tmpPath);
       } catch {
         // Ignore cleanup failure
       }
@@ -204,53 +277,75 @@ function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
   return {
     backend: 'fs',
     async loadState() {
-      return loadState(resolvedStatePath);
+      return parseStateObject(await readJsonFileSafe(resolvedStatePath));
     },
     async saveState(state) {
-      saveState(resolvedStatePath, state);
+      await withPathLock(resolvedStatePath, () =>
+        writeFileAtomic(resolvedStatePath, JSON.stringify(state, null, 2)),
+      );
+    },
+    updateState(mutatorFn) {
+      return withPathLock(resolvedStatePath, async () => {
+        const current = parseStateObject(await readJsonFileSafe(resolvedStatePath));
+        const outcome = await mutatorFn(current);
+        if (!outcome || outcome.changed === false) {
+          return outcome && outcome.value !== undefined ? outcome.value : current;
+        }
+        const nextPayload = extractNextValue(outcome);
+        await writeFileAtomic(resolvedStatePath, JSON.stringify(nextPayload, null, 2));
+        return outcome.value !== undefined ? outcome.value : nextPayload;
+      });
     },
     async loadRecommendations() {
-      return loadRecommendationsState(resolvedRecPath);
+      return parseRecommendationsObject(await readJsonFileSafe(resolvedRecPath));
     },
     async saveRecommendations(recState) {
-      saveRecommendationsState(resolvedRecPath, recState);
+      await withPathLock(resolvedRecPath, () =>
+        writeFileAtomic(resolvedRecPath, JSON.stringify(recState, null, 2)),
+      );
+    },
+    updateRecommendations(mutatorFn) {
+      return withPathLock(resolvedRecPath, async () => {
+        const current = parseRecommendationsObject(await readJsonFileSafe(resolvedRecPath));
+        const outcome = await mutatorFn(current);
+        if (!outcome || outcome.changed === false) {
+          return outcome && outcome.value !== undefined ? outcome.value : current;
+        }
+        const nextPayload = extractNextValue(outcome);
+        await writeFileAtomic(resolvedRecPath, JSON.stringify(nextPayload, null, 2));
+        return outcome.value !== undefined ? outcome.value : nextPayload;
+      });
     },
     async loadOrCreateAuthSecret() {
-      fs.mkdirSync(resolvedSessionsDir, { recursive: true });
+      await fsPromises.mkdir(resolvedSessionsDir, { recursive: true });
       const secretPath = path.join(resolvedSessionsDir, '.auth-secret');
       try {
-        const existing = fs.readFileSync(secretPath, 'utf8').trim();
+        const existing = (await fsPromises.readFile(secretPath, 'utf8')).trim();
         if (existing.length > 0) return existing;
       } catch {
         // Create atomically below
       }
       const candidate = crypto.randomBytes(32).toString('hex');
       try {
-        fs.writeFileSync(secretPath, candidate, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        await fsPromises.writeFile(secretPath, candidate, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
         return candidate;
       } catch (err) {
         if (err && err.code === 'EEXIST') {
-          const winner = fs.readFileSync(secretPath, 'utf8').trim();
+          const winner = (await fsPromises.readFile(secretPath, 'utf8')).trim();
           if (winner.length > 0) return winner;
         }
-        writeFileMode600Atomic(secretPath, candidate);
+        await writeFileAtomic(secretPath, candidate, 0o600);
         return candidate;
       }
     },
     async loadSessionRecord(normalizedId) {
-      const filePath = sessionPathFor(normalizedId);
-      try {
-        const raw = fs.readFileSync(filePath, 'utf8');
-        return parseSessionRecordObject(JSON.parse(raw));
-      } catch {
-        return null;
-      }
+      return parseSessionRecordObject(await readJsonFileSafe(sessionPathFor(normalizedId)));
     },
     async createSessionRecordIfAbsent(normalizedId, record) {
-      fs.mkdirSync(resolvedSessionsDir, { recursive: true });
+      await fsPromises.mkdir(resolvedSessionsDir, { recursive: true });
       const filePath = sessionPathFor(normalizedId);
       try {
-        fs.writeFileSync(filePath, JSON.stringify(record, null, 2), {
+        await fsPromises.writeFile(filePath, JSON.stringify(record, null, 2), {
           encoding: 'utf8',
           mode: 0o600,
           flag: 'wx',
@@ -262,7 +357,23 @@ function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
       }
     },
     async saveSessionRecord(normalizedId, record) {
-      writeFileMode600Atomic(sessionPathFor(normalizedId), JSON.stringify(record, null, 2));
+      const filePath = sessionPathFor(normalizedId);
+      await withPathLock(filePath, () =>
+        writeFileAtomic(filePath, JSON.stringify(record, null, 2), 0o600),
+      );
+    },
+    updateSessionRecord(normalizedId, mutatorFn) {
+      const filePath = sessionPathFor(normalizedId);
+      return withPathLock(filePath, async () => {
+        const current = parseSessionRecordObject(await readJsonFileSafe(filePath));
+        const outcome = await mutatorFn(current);
+        if (!outcome || outcome.changed === false) {
+          return outcome && outcome.value !== undefined ? outcome.value : current;
+        }
+        const nextPayload = extractNextValue(outcome);
+        await writeFileAtomic(filePath, JSON.stringify(nextPayload, null, 2), 0o600);
+        return outcome.value !== undefined ? outcome.value : nextPayload;
+      });
     },
   };
 }
@@ -270,6 +381,7 @@ function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
 /**
  * Create a unified persistent storage adapter selecting Upstash Redis REST when configured,
  * or atomic local filesystem storage otherwise.
+ * Rejects partial Upstash configuration to avoid silent ephemeral fallback.
  * @param {object} [options]
  */
 export function createStorageAdapter({
@@ -284,6 +396,12 @@ export function createStorageAdapter({
 } = {}) {
   const cleanUrl = typeof upstashUrl === 'string' ? upstashUrl.trim() : '';
   const cleanToken = typeof upstashToken === 'string' ? upstashToken.trim() : '';
+  if (Boolean(cleanUrl) !== Boolean(cleanToken)) {
+    throw storageError(
+      'Both UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must be configured together.',
+      500,
+    );
+  }
   if (cleanUrl && cleanToken) {
     return createUpstashTransport({
       url: cleanUrl,

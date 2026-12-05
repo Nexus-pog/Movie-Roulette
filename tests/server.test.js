@@ -1211,6 +1211,16 @@ describe('Friend Recommendations HTTP API', () => {
       const getRecs = await fetch(`${base}/api/recommendations`);
       assert.equal((await getRecs.json()).adminPinRequired, true);
 
+      // Valid PIN never increments failure limiter even across 12+ requests
+      for (let i = 0; i < 12; i += 1) {
+        const verifyGoodLoop = await fetch(`${base}/api/recommendations/verify-pin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: 'secret-pin-42' }),
+        });
+        assert.equal(verifyGoodLoop.status, 200);
+      }
+
       const verifyGood = await fetch(`${base}/api/recommendations/verify-pin`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1397,6 +1407,17 @@ describe('Friend Recommendations HTTP API', () => {
         if (!(nx && redisStore.has(key))) {
           redisStore.set(key, String(args[2] ?? ''));
           result = 'OK';
+        }
+      } else if (cmd === 'EVAL') {
+        const evalKey = String(args[3] || '');
+        const expected = String(args[4] ?? '');
+        const next = String(args[5] ?? '');
+        const cur = redisStore.has(evalKey) ? redisStore.get(evalKey) : null;
+        if ((cur === null && expected === '') || cur === expected) {
+          redisStore.set(evalKey, next);
+          result = 1;
+        } else {
+          result = 0;
         }
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });

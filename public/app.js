@@ -1012,6 +1012,16 @@
         els.programWatchBtn.disabled = true;
         els.programWatchBtn.setAttribute('aria-label', 'Where to watch unavailable');
       }
+      applyMediaElements(
+        {
+          containerEl: els.noteMediaRow,
+          posterEl: els.notePosterImg,
+          runtimeEl: els.noteRuntimeBadge,
+          trailerEl: els.noteTrailerLink,
+        },
+        null,
+      );
+      if (els.noteMediaRow) els.noteMediaRow.hidden = true;
       return;
     }
     if (els.noteTitle) els.noteTitle.textContent = `${item.title} (${item.year})`;
@@ -1150,7 +1160,7 @@
 
   function matchesDecadeFilter(yearStr, decade) {
     if (!decade || decade === 'all') return true;
-    const match = String(yearStr || '').match(/\b(18\d{2}|19\d{2}|20\d{2})\b/);
+    const match = String(yearStr || '').match(/(?:^|[^\d])(\d{4})(?:[^\d]|$)/);
     if (!match) return false;
     const year = Number.parseInt(match[1], 10);
     if (!Number.isInteger(year)) return false;
@@ -1886,6 +1896,7 @@
         if (e.target !== li) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
+          e.stopPropagation();
           inspectItem();
         }
       });
@@ -2163,8 +2174,7 @@
     if (!preserveSlices) {
       if (wheelMode === 'mood' && moodState) {
         const eligibleIds = new Set(eligible.map((item) => item.id));
-        const activeMood = moodState.items.filter((item) => eligibleIds.has(item.id));
-        wheelSlices = activeMood.length > 0 ? activeMood : [...moodState.items];
+        wheelSlices = moodState.items.filter((item) => eligibleIds.has(item.id));
       } else if (wheelMode === 'knockout') {
         drawKnockoutBracket(eligible);
         wheelSlices = [...knockoutState.pool];
@@ -2193,6 +2203,7 @@
       els.reshuffleBtn.disabled =
         wheelMode === 'full' ||
         wheelMode === 'mood' ||
+        wheelMode === 'knockout' ||
         (wheelMode === 'sample' && eligible.length <= 24) ||
         spinInFlight ||
         wheel.isSpinning();
@@ -2923,6 +2934,13 @@
       let queueEntry = null;
 
       if (wheelMode === 'mood' && moodState) {
+        const eligibleIds = new Set(getFilteredEligible().map((item) => item.id));
+        const activeMood = moodState.items.filter((item) => eligibleIds.has(item.id));
+        if (activeMood.length !== wheelSlices.length) {
+          wheelSlices = activeMood;
+          wheel.setSlices(wheelSlices);
+        }
+        if (wheelSlices.length === 0) return;
         const pickIdx = cryptoRandomInt(wheelSlices.length);
         selected = wheelSlices[pickIdx];
         queueEntry = await recordPickedSelection(selected);
@@ -3184,6 +3202,10 @@
 
     els.resetFiltersBtn?.addEventListener('click', () => {
       if (spinInFlight || wheel.isSpinning()) return;
+      if (wheelMode === 'mood') {
+        moodState = null;
+        wheelMode = preMoodWheelMode || 'sample';
+      }
       activeFilters = {
         types: [...ALL_TYPES],
         tiers: [...ALL_TIERS],
@@ -3203,6 +3225,10 @@
     els.mediumIndexGrid?.addEventListener('click', (e) => {
       const card = e.target.closest('[data-jump-type]');
       if (!card || spinInFlight || wheel.isSpinning()) return;
+      if (wheelMode === 'mood') {
+        moodState = null;
+        wheelMode = preMoodWheelMode || 'sample';
+      }
       wheelScope = 'all';
       renderRecommendedNavControls();
       activeFilters.types = [card.dataset.jumpType];
@@ -3326,6 +3352,9 @@
     els.winnerModal?.addEventListener('close', () => {
       winnerDraftRating = null;
       if (els.winnerRatingNote) els.winnerRatingNote.value = '';
+      if (wheelMode === 'mood' && moodState && !spinInFlight) {
+        renderPoolAndWheel(false);
+      }
     });
 
     [els.sessionModal, els.winnerModal, els.watchModal, els.recommendModal, els.moodModal].forEach((dlg) => {
@@ -3337,6 +3366,10 @@
     els.recommendedModeBtn?.addEventListener('click', () => {
       if (spinInFlight || wheel.isSpinning() || !apiAvailable || recommendedCatalogItems.length === 0) {
         return;
+      }
+      if (wheelMode === 'mood') {
+        moodState = null;
+        wheelMode = preMoodWheelMode || 'sample';
       }
       wheelScope = wheelScope === 'recommended' ? 'all' : 'recommended';
       renderRecommendedNavControls();
@@ -3380,7 +3413,7 @@
       if (e.key === 'Tab' || String(e.key || '').startsWith('Arrow')) {
         document.documentElement.classList.add('keyboard-nav');
       }
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       const modalOpen =
         els.sessionModal?.open ||
         els.winnerModal?.open ||
@@ -3402,14 +3435,21 @@
       }
 
       if (e.code === 'Space' || e.key === ' ') {
-        if (activeTag === 'BUTTON' || activeTag === 'A') return;
+        if (
+          activeTag === 'BUTTON' ||
+          activeTag === 'A' ||
+          document.activeElement?.dataset?.selectable === 'true' ||
+          e.target?.dataset?.selectable === 'true'
+        ) {
+          return;
+        }
         e.preventDefault();
         handleSpin();
       } else if (e.key === '/') {
         e.preventDefault();
         els.filterSearch?.focus();
       } else if (String(e.key || '').toLowerCase() === 'r') {
-        if (!spinInFlight && !wheel.isSpinning()) {
+        if (!els.reshuffleBtn?.disabled && !spinInFlight && !wheel.isSpinning()) {
           renderPoolAndWheel(false);
           wheel.nudgeSettle();
         }
@@ -3463,10 +3503,11 @@
     }
 
     lastDupKind = dupStatus.kind || 'none';
-    if (lastDupKind === 'pending' && dupStatus.existing?.pendingId) {
-      lastDupTarget = { pendingId: dupStatus.existing.pendingId };
-    } else if (lastDupKind === 'active' && dupStatus.existing?.id) {
-      lastDupTarget = { id: dupStatus.existing.id };
+    const existing = dupStatus.match || dupStatus.existing || null;
+    if (lastDupKind === 'pending' && existing?.pendingId) {
+      lastDupTarget = { pendingId: existing.pendingId };
+    } else if (lastDupKind === 'active' && existing?.id) {
+      lastDupTarget = { id: existing.id };
     } else {
       lastDupTarget = null;
     }
@@ -3484,7 +3525,7 @@
     els.recDuplicateBanner.textContent = dupStatus.message || '';
     if (els.recVoteDupBtn) {
       els.recVoteDupBtn.hidden = !lastDupTarget;
-      const voteCount = Number.isInteger(dupStatus.existing?.votes) ? dupStatus.existing.votes : 1;
+      const voteCount = Number.isInteger(existing?.votes) ? existing.votes : 1;
       els.recVoteDupBtn.textContent = `+1 Vote (${voteCount})`;
       els.recVoteDupBtn.disabled = !apiAvailable || recMutationInFlight;
     }
@@ -3577,6 +3618,14 @@
     if (els.recFriendInput) els.recFriendInput.value = '';
     if (els.recYearHintInput) els.recYearHintInput.value = '';
     if (els.recTypeSelect) els.recTypeSelect.value = 'movie';
+    if (els.recEditTitle) els.recEditTitle.value = '';
+    if (els.recEditYear) els.recEditYear.value = '';
+    if (els.recEditLanguage) els.recEditLanguage.value = '';
+    if (els.recEditType) els.recEditType.value = 'movie';
+    if (els.recEditTier) els.recEditTier.value = 'underrated';
+    if (els.recEditSubcategory) els.recEditSubcategory.value = '';
+    if (els.recEditFriend) els.recEditFriend.value = '';
+    if (els.recEditSynopsis) els.recEditSynopsis.value = '';
     if (els.recLookupStatus) els.recLookupStatus.textContent = '';
     if (els.recSubmitFeedback) els.recSubmitFeedback.textContent = '';
     if (els.recReviewPanel) els.recReviewPanel.hidden = true;
@@ -3782,7 +3831,13 @@
       }
       if (data.failed || !Array.isArray(data.items) || data.items.length === 0) {
         if (els.moodFeedback) {
-          els.moodFeedback.textContent = 'No strong mood matches found in current filters — try broadening filters or rephrasing.';
+          const busy = data.reason === 'gemini_http_503' || data.reason === 'gemini_http_429';
+          const authErr = data.reason === 'gemini_http_401' || data.reason === 'gemini_http_403';
+          els.moodFeedback.textContent = busy
+            ? 'Gemini is temporarily busy (high demand) — try again in a moment.'
+            : authErr
+              ? 'Gemini API key was rejected — check GEMINI_API_KEY in .env.'
+              : 'No strong mood matches found in current filters — try broadening filters or rephrasing.';
         }
         return;
       }
@@ -3971,7 +4026,7 @@
   }
 
   function getResolvedAdminPin() {
-    return (adminPinToken || els.recAdminPinInput?.value || '').trim();
+    return (els.recAdminPinInput?.value || adminPinToken || '').trim();
   }
 
   async function handleVerifyAdminPin() {
@@ -4024,8 +4079,9 @@
 
   async function handleVoteRecommendation(target) {
     if (!apiAvailable || recMutationInFlight) return;
+    const reviewVisible = Boolean(els.recReviewPanel && !els.recReviewPanel.hidden);
     const voterName = (
-      els.recEditFriend?.value ||
+      (reviewVisible ? els.recEditFriend?.value : '') ||
       els.recFriendInput?.value ||
       ''
     ).trim() || 'Friend';
@@ -4079,6 +4135,9 @@
       if (els.recBatchFeedback) els.recBatchFeedback.textContent = msg;
       showToast(msg);
     } catch (err) {
+      if (err?.status === 403 || /PIN/i.test(err?.message || '')) {
+        adminPinToken = '';
+      }
       const msg = err.message || 'Unable to sync recommendations.';
       if (els.recBatchFeedback) els.recBatchFeedback.textContent = msg;
       showToast(msg);
@@ -4109,6 +4168,9 @@
       if (els.recBatchFeedback) els.recBatchFeedback.textContent = 'Removed recommendation.';
       showToast('Removed recommendation.');
     } catch (err) {
+      if (err?.status === 403 || /PIN/i.test(err?.message || '')) {
+        adminPinToken = '';
+      }
       const msg = err.message || 'Unable to remove recommendation.';
       if (els.recBatchFeedback) els.recBatchFeedback.textContent = msg;
       showToast(msg);

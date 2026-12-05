@@ -64,8 +64,9 @@ function createMockElement(id = '', tagName = 'div') {
     showModal: () => {
       el.open = true;
     },
-    close: () => {
+    close: async () => {
       el.open = false;
+      await el.dispatch('close');
     },
     addEventListener: (type, fn) => {
       if (!listeners.has(type)) listeners.set(type, []);
@@ -173,6 +174,7 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
     'knockout-reset-btn',
     'knockout-pills',
     'winner-modal',
+    'winner-close-btn',
     'winner-kicker',
     'winner-modal-title',
     'winner-media-card',
@@ -504,7 +506,16 @@ describe('public/app.js frontend guards', () => {
   it('supports Wave 1 Era & Language quick filters, keyboard shortcuts, +1 duplicate vote, and closable ?suggest=1 mode', async () => {
     const items = [
       { id: '001', title: '90s English', year: '1997', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Drama', synopsis: 'A.' },
-      { id: '002', title: '20s Subtitled', year: '2022', language: 'Korean (English Subtitles)', type: 'movie', tier: 'underrated', subcategory: 'Drama', synopsis: 'B.' },
+      ...Array.from({ length: 24 }, (_, idx) => ({
+        id: String(idx + 2).padStart(3, '0'),
+        title: `20s Subtitled ${idx + 1}`,
+        year: '2022',
+        language: 'Korean (English Subtitles)',
+        type: 'movie',
+        tier: 'underrated',
+        subcategory: 'Drama',
+        synopsis: `Sub ${idx + 1}.`,
+      })),
     ];
     let pendingEntry = { pendingId: 'pend-1', title: 'Friend Pick', year: '2024', type: 'movie', recommendedBy: 'Maya', votes: 1, voters: ['Maya'] };
     const fetchCalls = [];
@@ -520,7 +531,7 @@ describe('public/app.js frontend guards', () => {
           return { ok: true, status: 200, json: async () => ({ pending: [pendingEntry], active: [], suppressedCatalogIds: [], retired: [], quota: 5, adminPinRequired: true, serverNow: Date.now() }) };
         }
         if (url === '/api/recommendations/check-duplicate') {
-          return { ok: true, status: 200, json: async () => ({ duplicateStatus: { kind: 'pending', message: 'Already in pending.', existing: pendingEntry } }) };
+          return { ok: true, status: 200, json: async () => ({ duplicateStatus: { kind: 'pending', message: 'Already in pending.', match: pendingEntry } }) };
         }
         if (url === '/api/recommendations/vote') {
           pendingEntry = { ...pendingEntry, votes: 2, voters: ['Maya', 'Sam'] };
@@ -545,7 +556,7 @@ describe('public/app.js frontend guards', () => {
     assert.equal(appHarness.byId.get('rec-copy-invite-btn').hidden, true);
     assert.equal(appHarness.byId.get('rec-admin-bar').hidden, true);
 
-    // Trigger duplicate check in modal and click +1 Vote button
+    // Trigger duplicate check in modal (using exact `match` key from checkRecommendationDuplicate) and click +1 Vote button
     appHarness.byId.get('rec-edit-title').value = 'Friend Pick';
     appHarness.byId.get('rec-edit-friend').value = 'Sam';
     await appHarness.byId.get('rec-edit-title').dispatch('input');
@@ -554,6 +565,15 @@ describe('public/app.js frontend guards', () => {
     await appHarness.byId.get('rec-vote-dup-btn').dispatch('click');
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(fetchCalls.some((c) => c.url === '/api/recommendations/vote' && c.body.pendingId === 'pend-1' && c.body.voterName === 'Sam'));
+
+    // Hidden #rec-edit-friend is cleared when review panel clears so list +1 uses #rec-friend-input
+    await appHarness.byId.get('rec-clear-btn').dispatch('click');
+    appHarness.byId.get('rec-friend-input').value = 'Taylor';
+    // ?suggest=1 hides Remove, leaving the +1 vote button at index 0
+    const pendingListVoteBtn = appHarness.byId.get('rec-pending-list').children[0].children[2].children[0];
+    await pendingListVoteBtn.dispatch('click');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(fetchCalls.some((c) => c.url === '/api/recommendations/vote' && c.body.pendingId === 'pend-1' && c.body.voterName === 'Taylor'));
 
     // Shortcuts must NOT trigger while recommend-modal is open
     await appHarness.doc.dispatch('keydown', { key: 'm' });
@@ -569,7 +589,7 @@ describe('public/app.js frontend guards', () => {
     await appHarness.byId.get('lang-subtitled').dispatch('click');
     assert.equal(appHarness.byId.get('eligible-count').textContent, '0 Curated Titles');
     await appHarness.byId.get('reset-filters-btn').dispatch('click');
-    assert.equal(appHarness.byId.get('eligible-count').textContent, '2 Curated Titles');
+    assert.equal(appHarness.byId.get('eligible-count').textContent, '25 Curated Titles');
 
     // Keyboard shortcuts: m toggles mute, / focuses search (ignoring next 'r' inside input), then r reshuffles and Space spins
     await appHarness.doc.dispatch('keydown', { key: 'm' });
@@ -585,6 +605,13 @@ describe('public/app.js frontend guards', () => {
     await appHarness.doc.dispatch('keydown', { key: 'r' });
     assert.equal(appHarness.getSetSlicesCalls(), 1);
 
+    // Space on a data-selectable Pool row must NOT spin the wheel
+    const selectableRow = { tagName: 'LI', dataset: { selectable: 'true' } };
+    appHarness.doc.activeElement = selectableRow;
+    await appHarness.doc.dispatch('keydown', { key: ' ', code: 'Space', target: selectableRow });
+    assert.equal(appHarness.getSpinCalls(), 0);
+
+    appHarness.doc.activeElement = null;
     await appHarness.doc.dispatch('keydown', { key: ' ', code: 'Space' });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(appHarness.getSpinCalls(), 1);
@@ -635,7 +662,7 @@ describe('public/app.js frontend guards', () => {
               available: true,
               failed: false,
               rationale: 'Late-night cerebral picks.',
-              items: [items[1]],
+              items: [items[0]],
               serverNow: Date.now(),
             }),
           };
@@ -649,7 +676,13 @@ describe('public/app.js frontend guards', () => {
     // Knockout mode loads finalists, first spin eliminates slice 0 -> crowns slice 1 as champion and loads TMDB media
     await appHarness.byId.get('mode-knockout-btn').dispatch('click');
     assert.equal(appHarness.byId.get('knockout-hud').hidden, false);
+    assert.equal(appHarness.byId.get('reshuffle-btn').disabled, true);
     assert.equal(appHarness.getWheelSlices().length, 2);
+
+    // Pressing R while reshuffle-btn is disabled (Knockout mode) must NOT redraw the bracket
+    appHarness.resetSetSlicesCalls();
+    await appHarness.doc.dispatch('keydown', { key: 'r' });
+    assert.equal(appHarness.getSetSlicesCalls(), 0);
 
     await appHarness.byId.get('spin-btn').dispatch('click');
     await new Promise((r) => setTimeout(r, 25));
@@ -674,11 +707,18 @@ describe('public/app.js frontend guards', () => {
     assert.equal(appHarness.byId.get('mood-banner').hidden, false);
     assert.match(appHarness.byId.get('mood-banner-text').textContent, /Late-night cerebral picks/);
     assert.equal(appHarness.getWheelSlices().length, 1);
-    assert.equal(appHarness.getWheelSlices()[0].id, '002');
+    assert.equal(appHarness.getWheelSlices()[0].id, '001');
 
-    // Exit Mood Wheel restores normal eligible pool (champion '002' excluded cleanly in guest session, leaving '001')
+    // Spinning inside Mood Wheel excludes picked slice on completion and does NOT fall back when 0 mood picks remain
+    await appHarness.byId.get('spin-btn').dispatch('click');
+    await new Promise((r) => setTimeout(r, 25));
+    await appHarness.byId.get('winner-close-btn').dispatch('click');
+    assert.equal(appHarness.getWheelSlices().length, 0);
+    assert.equal(appHarness.byId.get('spin-btn').disabled, true);
+
+    // Exit Mood Wheel restores normal eligible pool (now both '002' and '001' were spun cleanly in guest session -> 0 remaining)
     await appHarness.byId.get('mood-exit-btn').dispatch('click');
     assert.equal(appHarness.byId.get('mood-banner').hidden, true);
-    assert.deepEqual(appHarness.getWheelSlices().map((s) => s.id), ['001']);
+    assert.equal(appHarness.getWheelSlices().length, 0);
   });
 });

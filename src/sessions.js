@@ -268,21 +268,23 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
     return payload;
   }
 
-  async function reconcileRecordIfNeeded(record, sessionId, nowMs) {
-    const reconciled = reconcileExpired(
-      { activeQueue: record.activeQueue, archived: record.archived },
-      nowMs,
-    );
-    if (!reconciled.changed) {
-      return { record, changed: false };
-    }
-    const updated = {
-      ...record,
-      activeQueue: reconciled.state.activeQueue,
-      archived: reconciled.state.archived,
-    };
-    await store.saveSessionRecord(sessionId, updated);
-    return { record: updated, changed: true };
+  async function reconcileSessionIfNeeded(id, nowMs) {
+    return store.updateSessionRecord(id, (record) => {
+      if (!record) return { changed: false, value: null };
+      const reconciled = reconcileExpired(
+        { activeQueue: record.activeQueue, archived: record.archived },
+        nowMs,
+      );
+      if (!reconciled.changed) {
+        return { changed: false, value: record };
+      }
+      const updated = {
+        ...record,
+        activeQueue: reconciled.state.activeQueue,
+        archived: reconciled.state.archived,
+      };
+      return { changed: true, next: updated, value: updated };
+    });
   }
 
   async function registerSession(rawId, rawPassword, nowMs = Date.now(), isSecure = false, clientKey = '127.0.0.1') {
@@ -380,11 +382,10 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
     failedAttempts.delete(pairBucketKey);
 
     const activeRecord = await serializeSessionMutation(id, async () => {
-      const latest = await store.loadSessionRecord(id);
-      if (!latest) {
+      const reconciledRecord = await reconcileSessionIfNeeded(id, nowMs);
+      if (!reconciledRecord) {
         throw createHttpError(401, INVALID_CREDENTIALS_MESSAGE);
       }
-      const { record: reconciledRecord } = await reconcileRecordIfNeeded(latest, id, nowMs);
       return reconciledRecord;
     });
 
@@ -415,12 +416,25 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
     }
 
     return serializeSessionMutation(record.id, async () => {
-      const latest = await store.loadSessionRecord(payload.sid);
-      if (!latest || latest.id !== payload.sid || latest.tokenVersion !== payload.ver) {
-        return null;
-      }
-      const { record: updated } = await reconcileRecordIfNeeded(latest, payload.sid, nowMs);
-      return sanitizeSessionForClient(updated);
+      const updated = await store.updateSessionRecord(payload.sid, (latest) => {
+        if (!latest || latest.id !== payload.sid || latest.tokenVersion !== payload.ver) {
+          return { changed: false, value: null };
+        }
+        const reconciled = reconcileExpired(
+          { activeQueue: latest.activeQueue, archived: latest.archived },
+          nowMs,
+        );
+        if (!reconciled.changed) {
+          return { changed: false, value: latest };
+        }
+        const nextRec = {
+          ...latest,
+          activeQueue: reconciled.state.activeQueue,
+          archived: reconciled.state.archived,
+        };
+        return { changed: true, next: nextRec, value: nextRec };
+      });
+      return updated ? sanitizeSessionForClient(updated) : null;
     });
   }
 
@@ -434,11 +448,15 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
     const id = idCheck.id;
 
     await serializeSessionMutation(id, async () => {
-      const record = await store.loadSessionRecord(id);
-      if (!record) return;
-      await store.saveSessionRecord(id, {
-        ...record,
-        tokenVersion: record.tokenVersion + 1,
+      await store.updateSessionRecord(id, (record) => {
+        if (!record) return { changed: false, value: null };
+        return {
+          changed: true,
+          next: {
+            ...record,
+            tokenVersion: record.tokenVersion + 1,
+          },
+        };
       });
     });
   }
@@ -451,29 +469,29 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
     const id = idCheck.id;
 
     return serializeSessionMutation(id, async () => {
-      const record = await store.loadSessionRecord(id);
-      if (!record) {
-        throw createHttpError(404, 'Session not found.');
-      }
+      const updated = await store.updateSessionRecord(id, async (record) => {
+        if (!record) {
+          throw createHttpError(404, 'Session not found.');
+        }
 
-      const reconciled = reconcileExpired(
-        { activeQueue: record.activeQueue, archived: record.archived },
-        nowMs,
-      );
-      const nextState = await mutatorFn(reconciled.state);
-      const updatedRecord = {
-        version: record.version,
-        id: record.id,
-        createdAt: record.createdAt,
-        passwordSalt: record.passwordSalt,
-        passwordHash: record.passwordHash,
-        tokenVersion: record.tokenVersion,
-        activeQueue: Array.isArray(nextState?.activeQueue) ? nextState.activeQueue : reconciled.state.activeQueue,
-        archived: Array.isArray(nextState?.archived) ? nextState.archived : reconciled.state.archived,
-      };
-
-      await store.saveSessionRecord(id, updatedRecord);
-      return sanitizeSessionForClient(updatedRecord);
+        const reconciled = reconcileExpired(
+          { activeQueue: record.activeQueue, archived: record.archived },
+          nowMs,
+        );
+        const nextState = await mutatorFn(reconciled.state);
+        const updatedRecord = {
+          version: record.version,
+          id: record.id,
+          createdAt: record.createdAt,
+          passwordSalt: record.passwordSalt,
+          passwordHash: record.passwordHash,
+          tokenVersion: record.tokenVersion,
+          activeQueue: Array.isArray(nextState?.activeQueue) ? nextState.activeQueue : reconciled.state.activeQueue,
+          archived: Array.isArray(nextState?.archived) ? nextState.archived : reconciled.state.archived,
+        };
+        return { changed: true, next: updatedRecord, value: updatedRecord };
+      });
+      return sanitizeSessionForClient(updated);
     });
   }
 
