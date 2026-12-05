@@ -164,10 +164,29 @@
             <h2 class="stage-title">Tonight’s Selection</h2>
           </div>
 
-          <div class="mode-toggle" id="wheel-mode-group" role="group" aria-label="Wheel slice mode">
-            <button type="button" class="mode-btn active" id="mode-sample-btn" data-mode="sample" aria-pressed="true">24 Sample</button>
-            <button type="button" class="mode-btn" id="mode-full-btn" data-mode="full" aria-pressed="false">Full Pool</button>
+          <div class="stage-mode-controls">
+            <div class="mode-toggle" id="wheel-mode-group" role="group" aria-label="Wheel slice mode">
+              <button type="button" class="mode-btn active" id="mode-sample-btn" data-mode="sample" aria-pressed="true">24 Sample</button>
+              <button type="button" class="mode-btn" id="mode-full-btn" data-mode="full" aria-pressed="false">Full Pool</button>
+              <button type="button" class="mode-btn" id="mode-knockout-btn" data-mode="knockout" aria-pressed="false">Knockout 5</button>
+            </div>
+            <button type="button" class="btn-outline stage-mood-btn" id="mood-builder-btn" aria-haspopup="dialog" title="Build a custom wheel using Gemini AI">
+              AI Mood Wheel
+            </button>
           </div>
+        </div>
+
+        <div class="stage-mood-banner" id="mood-banner" hidden>
+          <span class="stage-mood-banner-text" id="mood-banner-text"></span>
+          <button type="button" class="btn-outline stage-banner-exit" id="mood-exit-btn">Exit Mood</button>
+        </div>
+
+        <div class="knockout-hud" id="knockout-hud" hidden>
+          <div class="knockout-hud-head">
+            <span class="knockout-status-text" id="knockout-status-text">Knockout · 5 Contenders</span>
+            <button type="button" class="btn-outline stage-banner-exit" id="knockout-reset-btn">Draw 5 New</button>
+          </div>
+          <ul class="knockout-pills" id="knockout-pills"></ul>
         </div>
 
         <div class="wheel-center-wrap">
@@ -262,7 +281,12 @@
               <span class="stage-eyebrow">Spotlight Feature</span>
               <h2 class="note-title" id="note-title">Beyond the Infinite Two Minutes (2020)</h2>
               <p class="note-meta" id="note-meta">#001 · Sci-Fi · Underrated · Japanese</p>
+              <div class="note-media-row" id="note-media-row" hidden>
+                <span class="winner-runtime-pill tabular" id="note-runtime-badge" hidden></span>
+                <a class="watch-attribution-link" id="note-trailer-link" target="_blank" rel="noopener noreferrer" hidden>Watch Trailer</a>
+              </div>
             </div>
+            <img class="note-poster-img" id="note-poster-img" alt="" hidden>
             <button type="button" class="btn-program-watch" id="program-watch-btn" aria-label="Where to watch Beyond the Infinite Two Minutes">
               <svg class="program-watch-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/>
@@ -530,6 +554,13 @@
         </button>
       </header>
 
+      <div class="winner-media-card" id="winner-media-card" hidden>
+        <img class="winner-poster-img" id="winner-poster-img" alt="" hidden>
+        <div class="winner-media-meta">
+          <span class="winner-runtime-pill tabular" id="winner-runtime-pill" hidden></span>
+          <a class="btn-outline winner-trailer-link" id="winner-trailer-link" target="_blank" rel="noopener noreferrer" hidden>Watch Trailer</a>
+        </div>
+      </div>
       <div class="winner-badges" id="winner-badges"></div>
       <p class="winner-synopsis" id="winner-synopsis"></p>
 
@@ -590,6 +621,13 @@
         </button>
       </header>
       <p id="watch-modal-meta" class="watch-modal-meta"></p>
+      <div class="watch-modal-media-row" id="watch-modal-media-row" hidden>
+        <img class="watch-poster-img" id="watch-modal-poster-img" alt="" hidden>
+        <div class="winner-media-meta">
+          <span class="winner-runtime-pill tabular" id="watch-modal-runtime-pill" hidden></span>
+          <a class="btn-outline winner-trailer-link" id="watch-modal-trailer-link" target="_blank" rel="noopener noreferrer" hidden>Watch Trailer</a>
+        </div>
+      </div>
 
       <section class="where-to-watch-panel" id="watch-modal-panel" aria-label="Where to watch options">
         <div class="watch-panel-header">
@@ -767,6 +805,52 @@
           </div>
         </div>
       </section>
+    </div>
+  </dialog>
+
+  <!-- AI Mood Wheel Builder Modal -->
+  <dialog class="repertory-dialog mood-dialog" id="mood-modal" aria-labelledby="mood-modal-title">
+    <div class="dialog-sheet">
+      <header class="dialog-header">
+        <div class="dialog-heading-group">
+          <span class="dialog-eyebrow">Gemini Curator</span>
+          <h2 class="dialog-title" id="mood-modal-title">Build an AI Mood Wheel</h2>
+        </div>
+        <button type="button" class="dialog-close-btn" id="mood-modal-close-btn" aria-label="Close AI mood builder">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </header>
+      <p class="dialog-lead">Describe the vibe for tonight (e.g. "rainy cyberpunk noir", "cozy low-stakes comedy", or "under 100-minute thriller") and Gemini will load matching picks from your active filters onto the wheel.</p>
+
+      <div class="mood-presets" id="mood-presets" role="group" aria-label="Quick mood prompts">
+        <button type="button" class="pill-mini" data-mood-preset="Late-night mind-bending sci-fi or time loops">Mind-Bending Sci-Fi</button>
+        <button type="button" class="pill-mini" data-mood-preset="Warm, funny, comforting late-night hangouts">Cozy Late Night</button>
+        <button type="button" class="pill-mini" data-mood-preset="Tense, atmospheric mystery and psychological suspense">Tense Thriller</button>
+        <button type="button" class="pill-mini" data-mood-preset="Weird underrated cult animation or midnight oddities">Cult &amp; Strange</button>
+      </div>
+
+      <form id="mood-form" class="mood-form" novalidate>
+        <div class="mood-form-grid">
+          <div class="auth-field mood-prompt-field">
+            <label class="auth-label" for="mood-prompt-input">Group Mood Prompt</label>
+            <input type="text" id="mood-prompt-input" class="dialog-input" maxlength="240" minlength="3" placeholder="What kind of watch are you in the mood for?" autocomplete="off" required>
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="mood-count-select">Wheel Size</label>
+            <select id="mood-count-select" class="repertory-select rec-select" aria-label="Number of mood picks">
+              <option value="6">6 Picks</option>
+              <option value="8" selected>8 Picks</option>
+              <option value="12">12 Picks</option>
+            </select>
+          </div>
+        </div>
+        <div class="rec-review-actions">
+          <button type="submit" class="btn-vermilion" id="mood-build-btn">Build Mood Wheel</button>
+        </div>
+        <p class="dialog-feedback rec-status-msg" id="mood-feedback" role="status" aria-live="polite"></p>
+      </form>
     </div>
   </dialog>
 

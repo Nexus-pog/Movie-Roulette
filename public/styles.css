@@ -933,6 +933,93 @@ html.keyboard-nav :focus-visible {
   color: var(--ink);
 }
 
+.stage-mode-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.stage-mood-btn {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  border-radius: var(--radius-pill);
+}
+
+.stage-mood-banner,
+.knockout-hud {
+  width: 100%;
+  border: 1px solid var(--separator);
+  border-radius: 14px;
+  background-color: var(--bg-secondary);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stage-mood-banner {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  background-color: var(--blue-soft);
+  border-color: var(--blue);
+  color: var(--blue);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.knockout-hud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.knockout-status-text {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.stage-banner-exit {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.knockout-pills {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.knockout-pill {
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--separator-strong);
+  background-color: var(--bg-elevated);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.knockout-pill.is-eliminated {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+.knockout-pill.is-champion {
+  border-color: var(--accent);
+  background-color: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
 .wheel-center-wrap {
   width: 100%;
   display: flex;
@@ -2857,6 +2944,93 @@ html.keyboard-nav :focus-visible {
   color: var(--ink-muted);
 }
 
+.note-poster-img {
+  width: 56px;
+  height: 84px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--separator);
+  flex-shrink: 0;
+}
+
+.note-media-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.winner-media-card,
+.watch-modal-media-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--separator);
+  border-radius: 14px;
+  background-color: var(--bg-secondary);
+}
+
+.winner-poster-img,
+.watch-poster-img {
+  width: 68px;
+  height: 102px;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1px solid var(--separator);
+  flex-shrink: 0;
+}
+
+.winner-media-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.winner-runtime-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--separator-strong);
+  background-color: var(--bg-elevated);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+}
+
+.winner-trailer-link {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  text-decoration: none;
+}
+
+.mood-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.mood-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mood-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 128px;
+  gap: 10px;
+}
+
 .winner-countdown-box {
   border: 1px solid var(--separator);
   border-radius: 14px;
@@ -3331,7 +3505,8 @@ html.keyboard-nav :focus-visible {
 
   .rec-lookup-grid,
   .rec-edit-grid,
-  .rec-lists-wrap {
+  .rec-lists-wrap,
+  .mood-form-grid {
     grid-template-columns: 1fr;
   }
 
