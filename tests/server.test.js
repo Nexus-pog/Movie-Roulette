@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { createAppServer, loadLocalEnvFile, resolveRuntimeDataDir } from '../src/server.js';
+import {
+  buildContentSecurityPolicy,
+  createAppServer,
+  loadLocalEnvFile,
+  resolveRuntimeDataDir,
+} from '../src/server.js';
 
 function rawGetStatus(baseUrl, rawPath) {
   const url = new URL(baseUrl);
@@ -1512,6 +1517,930 @@ describe('Friend Recommendations HTTP API', () => {
       await new Promise((resolve) => upstashServer.close(resolve));
       fs.rmSync(dirA, { recursive: true, force: true });
       fs.rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+});
+
+function extractCookiePair(setCookieHeader, cookieName) {
+  if (!setCookieHeader) return '';
+  const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
+  for (const item of list) {
+    const firstPart = String(item).split(';')[0].trim();
+    if (firstPart.startsWith(`${cookieName}=`)) {
+      return firstPart;
+    }
+  }
+  return '';
+}
+
+function findSetCookie(setCookieList, cookieName) {
+  return (setCookieList || []).find((hdr) => String(hdr).startsWith(`${cookieName}=`)) || '';
+}
+
+function createMockSupabaseHttpServer({
+  secretKey = 'sb_secret_test_only_123',
+  publishableKey = 'sb_publishable_test_only_456',
+} = {}) {
+  const kvRows = new Map();
+  const sessionRows = new Map();
+  const watchlistRows = new Map();
+  const roomRows = new Map();
+  const broadcasts = [];
+  const signOutCalls = [];
+  const usersByEmail = new Map();
+  const usersByAccessToken = new Map();
+  const usersByRefreshToken = new Map();
+  let userSeq = 1;
+  let tokenSeq = 1;
+  let autoConfirm = false;
+
+  function parseBody(raw) {
+    if (!raw || !raw.trim()) return {};
+    return JSON.parse(raw);
+  }
+
+  function applyFilter(rows, url) {
+    let result = [...rows];
+    for (const [col, expr] of url.searchParams.entries()) {
+      if (col === 'select' || col === 'limit' || col === 'on_conflict') continue;
+      if (expr.startsWith('eq.')) {
+        const expected = expr.slice(3);
+        result = result.filter((row) => String(row[col]) === expected);
+      }
+    }
+    const limitParam = url.searchParams.get('limit');
+    if (limitParam) {
+      result = result.slice(0, Number(limitParam));
+    }
+    return result;
+  }
+
+  function getTableStore(table) {
+    if (table === 'app_kv') return { map: kvRows, pk: 'key' };
+    if (table === 'private_sessions') return { map: sessionRows, pk: 'id' };
+    if (table === 'user_watchlists') return { map: watchlistRows, pk: 'user_id' };
+    if (table === 'watch_rooms') return { map: roomRows, pk: 'code' };
+    return null;
+  }
+
+  function issueTokensForUser(user) {
+    const accessToken = `access-tok-${tokenSeq++}-${user.id}`;
+    const refreshToken = `refresh-tok-${tokenSeq++}-${user.id}`;
+    usersByAccessToken.set(accessToken, user);
+    usersByRefreshToken.set(refreshToken, user);
+    return { accessToken, refreshToken };
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = parseBody(Buffer.concat(chunks).toString('utf8'));
+    const apiKey = req.headers.apikey;
+    const authHeader = req.headers.authorization || '';
+    const prefer = String(req.headers.prefer || '');
+
+    const send = (status, payload) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(payload === null ? '' : JSON.stringify(payload));
+    };
+
+    if (reqUrl.pathname === '/auth/v1/signup' && req.method === 'POST') {
+      if (apiKey !== publishableKey) return send(401, { msg: 'Invalid API key' });
+      const email = String(body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      if (usersByEmail.has(email)) {
+        return send(422, { msg: 'User already registered' });
+      }
+      const user = { id: `00000000-0000-4000-8000-${String(userSeq++).padStart(12, '0')}`, email };
+      usersByEmail.set(email, { user, password });
+      if (!autoConfirm) {
+        return send(200, { user, session: null });
+      }
+      const { accessToken, refreshToken } = issueTokensForUser(user);
+      return send(200, {
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        expires_in: 3600,
+        user,
+      });
+    }
+
+    if (reqUrl.pathname === '/auth/v1/token' && req.method === 'POST') {
+      if (apiKey !== publishableKey) return send(401, { msg: 'Invalid API key' });
+      const grantType = reqUrl.searchParams.get('grant_type');
+      if (grantType === 'password') {
+        const email = String(body.email || '').trim().toLowerCase();
+        const entry = usersByEmail.get(email);
+        if (!entry || entry.password !== body.password) {
+          return send(400, { msg: 'Invalid login credentials' });
+        }
+        const { accessToken, refreshToken } = issueTokensForUser(entry.user);
+        return send(200, {
+          access_token: accessToken,
+          refresh_token: refreshToken,
+          expires_in: 3600,
+          user: entry.user,
+        });
+      }
+      if (grantType === 'refresh_token') {
+        const user = usersByRefreshToken.get(body.refresh_token);
+        if (!user) return send(401, { msg: 'Invalid Refresh Token' });
+        const { accessToken, refreshToken } = issueTokensForUser(user);
+        return send(200, {
+          access_token: accessToken,
+          refresh_token: refreshToken,
+          expires_in: 3600,
+          user,
+        });
+      }
+      return send(400, { msg: 'Unsupported grant_type' });
+    }
+
+    if (reqUrl.pathname === '/auth/v1/user' && req.method === 'GET') {
+      if (apiKey !== publishableKey) return send(401, { msg: 'Invalid API key' });
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+      const user = usersByAccessToken.get(token);
+      if (!user) return send(401, { msg: 'Invalid JWT' });
+      return send(200, user);
+    }
+
+    if (reqUrl.pathname === '/auth/v1/logout' && req.method === 'POST') {
+      if (apiKey !== publishableKey) return send(401, { msg: 'Invalid API key' });
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+      signOutCalls.push(token);
+      usersByAccessToken.delete(token);
+      res.writeHead(204);
+      return res.end();
+    }
+
+    if (reqUrl.pathname === '/realtime/v1/api/broadcast' && req.method === 'POST') {
+      if (apiKey !== secretKey || authHeader) {
+        return send(401, { error: 'Must use apikey secretKey without Bearer' });
+      }
+      for (const msg of body.messages || []) {
+        broadcasts.push(msg);
+      }
+      res.writeHead(202);
+      return res.end();
+    }
+
+    if (reqUrl.pathname.startsWith('/rest/v1/')) {
+      if (apiKey !== secretKey || authHeader) {
+        return send(401, { message: 'Server REST calls require apikey secretKey without Bearer' });
+      }
+      const table = reqUrl.pathname.slice('/rest/v1/'.length);
+      const store = getTableStore(table);
+      if (!store) return send(404, { message: 'Table not found' });
+
+      if (req.method === 'GET') {
+        const matched = applyFilter(store.map.values(), reqUrl);
+        return send(200, matched);
+      }
+
+      if (req.method === 'POST') {
+        const items = Array.isArray(body) ? body : [body];
+        const inserted = [];
+        for (const rawRow of items) {
+          const pkVal = rawRow[store.pk];
+          const exists = store.map.has(pkVal);
+          if (exists && prefer.includes('resolution=ignore-duplicates')) {
+            continue;
+          }
+          if (exists && !prefer.includes('resolution=merge-duplicates')) {
+            return send(409, { code: '23505', message: 'duplicate key value' });
+          }
+          const nextRow = {
+            version: 1,
+            ...(exists ? store.map.get(pkVal) : {}),
+            ...rawRow,
+          };
+          store.map.set(pkVal, nextRow);
+          inserted.push(nextRow);
+        }
+        return send(201, inserted);
+      }
+
+      if (req.method === 'PATCH') {
+        const matched = applyFilter(store.map.values(), reqUrl);
+        const updated = [];
+        for (const row of matched) {
+          const next = { ...row, ...body };
+          store.map.set(row[store.pk], next);
+          updated.push(next);
+        }
+        return send(200, updated);
+      }
+
+      if (req.method === 'DELETE') {
+        const matched = applyFilter(store.map.values(), reqUrl);
+        for (const row of matched) {
+          store.map.delete(row[store.pk]);
+        }
+        return send(200, matched);
+      }
+    }
+
+    return send(404, { error: 'Not found' });
+  });
+
+  return {
+    server,
+    secretKey,
+    publishableKey,
+    kvRows,
+    sessionRows,
+    watchlistRows,
+    roomRows,
+    broadcasts,
+    signOutCalls,
+    setAutoConfirm(val) {
+      autoConfirm = Boolean(val);
+    },
+    seedUser({ email, password }) {
+      const user = { id: `00000000-0000-4000-8000-${String(userSeq++).padStart(12, '0')}`, email };
+      usersByEmail.set(email.toLowerCase(), { user, password });
+      const { accessToken, refreshToken } = issueTokensForUser(user);
+      return { user, accessToken, refreshToken };
+    },
+  };
+}
+
+describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
+  const closers = [];
+
+  afterEach(async () => {
+    while (closers.length > 0) {
+      const fn = closers.pop();
+      await fn();
+    }
+  });
+
+  async function startMockedServer(extraOptions = {}) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-sb-int-'));
+    const statePath = path.join(tmpDir, 'state.json');
+    const recommendationsPath = path.join(tmpDir, 'recommendations.json');
+    const sessionsDir = path.join(tmpDir, 'sessions');
+    const publicDir = path.join(tmpDir, 'public');
+    fs.mkdirSync(publicDir, { recursive: true });
+    fs.writeFileSync(path.join(publicDir, 'index.html'), '<!doctype html><title>Test</title>', 'utf8');
+
+    const srv = createAppServer({
+      catalogPath: path.resolve('underrated_recommendations.txt'),
+      statePath,
+      recommendationsPath,
+      sessionsDir,
+      publicDir,
+      ...extraOptions,
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const { port } = srv.address();
+    closers.push(async () => {
+      srv.closeAllConnections?.();
+      await new Promise((resolve) => srv.close(resolve));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+    return { base: `http://127.0.0.1:${port}`, tmpDir };
+  }
+
+  async function startSupabaseMock() {
+    const mock = createMockSupabaseHttpServer();
+    await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+    const { port } = mock.server.address();
+    const url = `http://127.0.0.1:${port}`;
+    closers.push(async () => {
+      mock.server.closeAllConnections?.();
+      await new Promise((resolve) => mock.server.close(resolve));
+    });
+    return { ...mock, url };
+  }
+
+  it('serves GET /api/config without secrets, enforces dynamic connect-src CSP, and rejects partial Supabase config', async () => {
+    const plain = await startMockedServer();
+    const offConfigRes = await fetch(`${plain.base}/api/config`);
+    assert.equal(offConfigRes.status, 200);
+    const offConfig = await offConfigRes.json();
+    assert.deepEqual(offConfig, {
+      supabaseConfigured: false,
+      supabaseUrl: '',
+      realtimeWsUrl: '',
+      supabasePublishableKey: '',
+    });
+
+    const offIndex = await fetch(`${plain.base}/`);
+    const offCsp = offIndex.headers.get('content-security-policy') || '';
+    assert.match(offCsp, /^default-src 'self';/);
+    assert.match(offCsp, /img-src 'self' data: https:\/\/image\.tmdb\.org;/);
+    assert.match(offCsp, /connect-src 'self';/);
+
+    assert.equal(buildContentSecurityPolicy({ supabaseUrl: '' }), offCsp);
+    const httpsCsp = buildContentSecurityPolicy({
+      supabaseUrl: 'https://jyrjssongqkmdviodlpv.supabase.co/rest/v1',
+    });
+    assert.match(httpsCsp, /default-src 'self';/);
+    assert.match(httpsCsp, /img-src 'self' data: https:\/\/image\.tmdb\.org;/);
+    assert.match(
+      httpsCsp,
+      /connect-src 'self' https:\/\/jyrjssongqkmdviodlpv\.supabase\.co wss:\/\/jyrjssongqkmdviodlpv\.supabase\.co;/,
+    );
+
+    const mock = await startSupabaseMock();
+    const sb = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+    });
+
+    const onConfigRes = await fetch(`${sb.base}/api/config`);
+    assert.equal(onConfigRes.status, 200);
+    const onConfigText = await onConfigRes.text();
+    assert.equal(onConfigText.includes(mock.secretKey), false);
+    const onConfig = JSON.parse(onConfigText);
+    assert.deepEqual(onConfig, {
+      supabaseConfigured: true,
+      supabaseUrl: mock.url,
+      realtimeWsUrl: `${mock.url.replace(/^http:/, 'ws:')}/realtime/v1/websocket`,
+      supabasePublishableKey: mock.publishableKey,
+    });
+
+    const onIndex = await fetch(`${sb.base}/`);
+    const onCsp = onIndex.headers.get('content-security-policy') || '';
+    const expectedWsOrigin = mock.url.replace(/^http:/, 'ws:');
+    assert.match(onCsp, /default-src 'self';/);
+    assert.match(onCsp, /img-src 'self' data: https:\/\/image\.tmdb\.org;/);
+    assert.match(
+      onCsp,
+      new RegExp(`connect-src 'self' ${mock.url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} ${expectedWsOrigin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')};`),
+    );
+
+    assert.throws(
+      () =>
+        createAppServer({
+          catalogPath: path.resolve('underrated_recommendations.txt'),
+          statePath: path.join(os.tmpdir(), 'unused-partial-state.json'),
+          publicDir: path.resolve('public'),
+          supabaseUrl: 'https://example.supabase.co',
+        }),
+      (err) => err.statusCode === 500,
+    );
+  });
+
+  it('supports Supabase Auth lifecycle, mutual-exclusion cookies, rate limits, and isolated user_watchlists routing', async () => {
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+      loginRateLimit: { maxAttempts: 2, windowMs: 60_000 },
+    });
+
+    const health = await (await fetch(`${base}/api/health`)).json();
+    assert.equal(health.storageBackend, 'supabase');
+
+    // CSRF non-JSON check
+    const nonJson = await fetch(`${base}/api/supabase-auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: '{}',
+    });
+    assert.equal(nonJson.status, 415);
+
+    // 1. Signup confirmation-required (no cookie set)
+    const signupPending = await fetch(`${base}/api/supabase-auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@example.com', password: 'password123' }),
+    });
+    assert.equal(signupPending.status, 200);
+    const pendingData = await signupPending.json();
+    assert.equal(pendingData.status, 'confirmation_required');
+    assert.equal(pendingData.authenticated, false);
+    assert.equal(signupPending.headers.getSetCookie().length, 0);
+
+    // 2. Complete email confirmation token flow (invalid -> 401; valid -> sets cr_sb_auth & clears cr_session)
+    const badComplete = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: 'invalid-jwt-token' }),
+    });
+    assert.equal(badComplete.status, 401);
+
+    // First register a private session so cr_session exists, then switch to Supabase
+    const regSess = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'switch-test-sess', password: 'strong-password-1' }),
+    });
+    assert.equal(regSess.status, 201);
+    const sessCookies = regSess.headers.getSetCookie();
+    const sessCookiePair = extractCookiePair(sessCookies, 'cr_session');
+    assert.ok(sessCookiePair);
+    assert.match(findSetCookie(sessCookies, 'cr_sb_auth'), /Max-Age=0/);
+
+    const seededAlice = mock.seedUser({ email: 'alice-confirmed@example.com', password: 'password123' });
+    const completeRes = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookiePair },
+      body: JSON.stringify({
+        accessToken: seededAlice.accessToken,
+        refreshToken: seededAlice.refreshToken,
+        expiresIn: 3600,
+      }),
+    });
+    assert.equal(completeRes.status, 200);
+    const completeSetCookies = completeRes.headers.getSetCookie();
+    const aliceSbCookie = extractCookiePair(completeSetCookies, 'cr_sb_auth');
+    assert.ok(aliceSbCookie);
+    assert.match(findSetCookie(completeSetCookies, 'cr_sb_auth'), /HttpOnly/i);
+    assert.match(findSetCookie(completeSetCookies, 'cr_session'), /Max-Age=0/);
+
+    // 3. Auto-confirm signup for Bob sets cr_sb_auth & clears cr_session
+    mock.setAutoConfirm(true);
+    const signupBob = await fetch(`${base}/api/supabase-auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookiePair },
+      body: JSON.stringify({ email: 'bob@example.com', password: 'password123' }),
+    });
+    assert.equal(signupBob.status, 201);
+    const bobData = await signupBob.json();
+    assert.equal(bobData.status, 'signed_in');
+    const bobCookies = signupBob.headers.getSetCookie();
+    const bobSbCookie = extractCookiePair(bobCookies, 'cr_sb_auth');
+    assert.ok(bobSbCookie);
+    assert.match(findSetCookie(bobCookies, 'cr_session'), /Max-Age=0/);
+
+    // 4. Rate limit on /api/supabase-auth/login (maxAttempts = 2)
+    for (let i = 0; i < 2; i += 1) {
+      const badLogin = await fetch(`${base}/api/supabase-auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'bob@example.com', password: 'wrong-password' }),
+      });
+      assert.equal(badLogin.status, 400);
+    }
+    const throttledLogin = await fetch(`${base}/api/supabase-auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'bob@example.com', password: 'password123' }),
+    });
+    assert.equal(throttledLogin.status, 429);
+    assert.ok(Number(throttledLogin.headers.get('retry-after')) >= 1);
+
+    // 5. Alice login succeeds and clears cr_session; Session login clears cr_sb_auth
+    const aliceLogin = await fetch(`${base}/api/supabase-auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookiePair },
+      body: JSON.stringify({ email: 'alice-confirmed@example.com', password: 'password123' }),
+    });
+    assert.equal(aliceLogin.status, 200);
+    const aliceLoginCookies = aliceLogin.headers.getSetCookie();
+    const aliceFreshCookie = extractCookiePair(aliceLoginCookies, 'cr_sb_auth');
+    assert.ok(aliceFreshCookie);
+    assert.match(findSetCookie(aliceLoginCookies, 'cr_session'), /Max-Age=0/);
+
+    const sessLogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceFreshCookie },
+      body: JSON.stringify({ sessionId: 'switch-test-sess', password: 'strong-password-1' }),
+    });
+    assert.equal(sessLogin.status, 200);
+    assert.match(findSetCookie(sessLogin.headers.getSetCookie(), 'cr_sb_auth'), /Max-Age=0/);
+
+    // 6. Auth precedence (cr_sb_auth wins over cr_session) & user_watchlists mutations isolated across Alice vs Bob
+    const authMe = await (
+      await fetch(`${base}/api/auth/session`, {
+        headers: { Cookie: `${aliceFreshCookie}; ${sessCookiePair}` },
+      })
+    ).json();
+    assert.equal(authMe.authenticated, true);
+    assert.equal(authMe.authMode, 'supabase');
+    assert.equal(authMe.supabaseUser.email, 'alice-confirmed@example.com');
+
+    const aliceSpin = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceFreshCookie },
+      body: JSON.stringify({
+        filters: { search: 'Beyond the Infinite Two Minutes' },
+        excludeIds: ['999'],
+      }),
+    });
+    assert.equal(aliceSpin.status, 200);
+    assert.equal((await aliceSpin.json()).selected.id, '001');
+
+    const aliceSelect = await fetch(`${base}/api/select`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceFreshCookie },
+      body: JSON.stringify({ id: '002' }),
+    });
+    assert.equal(aliceSelect.status, 200);
+    assert.equal((await aliceSelect.json()).activeQueue.length, 2);
+
+    const aliceArchive = await fetch(`${base}/api/archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceFreshCookie },
+      body: JSON.stringify({ id: '002', rating: 4, note: 'Sharp thriller' }),
+    });
+    assert.equal(aliceArchive.status, 200);
+    assert.equal((await aliceArchive.json()).archived[0].rating, 4);
+
+    const aliceRate = await fetch(`${base}/api/rate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceFreshCookie },
+      body: JSON.stringify({ id: '002', rating: 5, note: 'Masterclass' }),
+    });
+    assert.equal(aliceRate.status, 200);
+    assert.equal((await aliceRate.json()).archived[0].rating, 5);
+
+    const aliceRegion = await fetch(`${base}/api/region`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceFreshCookie },
+      body: JSON.stringify({ region: 'in' }),
+    });
+    assert.equal(aliceRegion.status, 200);
+    assert.equal((await aliceRegion.json()).region, 'IN');
+
+    const aliceState = await (
+      await fetch(`${base}/api/state`, { headers: { Cookie: aliceFreshCookie } })
+    ).json();
+    assert.equal(aliceState.authMode, 'supabase');
+    assert.equal(aliceState.region, 'IN');
+    assert.equal(aliceState.activeQueue.length, 1);
+    assert.equal(aliceState.archived.length, 1);
+
+    const aliceRestore = await fetch(`${base}/api/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceFreshCookie },
+      body: JSON.stringify({ id: '002' }),
+    });
+    assert.equal(aliceRestore.status, 200);
+    assert.equal((await aliceRestore.json()).archived.length, 0);
+
+    // Bob's watchlist remains completely isolated
+    const bobState = await (
+      await fetch(`${base}/api/state`, { headers: { Cookie: bobSbCookie } })
+    ).json();
+    assert.equal(bobState.authMode, 'supabase');
+    assert.equal(bobState.supabaseUser.email, 'bob@example.com');
+    assert.deepEqual(bobState.activeQueue, []);
+    assert.deepEqual(bobState.archived, []);
+    assert.equal(bobState.region, 'US');
+
+    // Guest cannot persist /api/region
+    const guestRegion = await fetch(`${base}/api/region`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ region: 'GB' }),
+    });
+    assert.equal(guestRegion.status, 401);
+
+    // 7. Logout revokes & clears cr_sb_auth
+    const logoutRes = await fetch(`${base}/api/supabase-auth/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceFreshCookie },
+      body: '{}',
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.match(findSetCookie(logoutRes.headers.getSetCookie(), 'cr_sb_auth'), /Max-Age=0/);
+    assert.equal(mock.signOutCalls.length, 1);
+
+    const guestAfterLogout = await (await fetch(`${base}/api/auth/session`)).json();
+    assert.equal(guestAfterLogout.authenticated, false);
+    assert.equal(guestAfterLogout.authMode, 'guest');
+    assert.equal(guestAfterLogout.supabaseUser, null);
+  });
+
+  it('supports Watch Room HTTP lifecycle, Host-only 403 enforcement, Broadcasts, and room close 404', async () => {
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+    });
+
+    // Create Room A & Room B
+    const createA = await fetch(`${base}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hostName: 'Director' }),
+    });
+    assert.equal(createA.status, 201);
+    const hostCookieA = extractCookiePair(createA.headers.getSetCookie(), 'cr_room_host');
+    assert.ok(hostCookieA);
+    const roomA = (await createA.json()).room;
+    assert.match(roomA.code, /^[A-Z0-9]{6}$/);
+    assert.equal(roomA.isHost, true);
+    assert.equal(roomA.hostTokenHash, undefined);
+
+    const createB = await fetch(`${base}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hostName: 'OtherHost' }),
+    });
+    const hostCookieB = extractCookiePair(createB.headers.getSetCookie(), 'cr_room_host');
+
+    // GET room as Host vs Guest vs Missing
+    const getHost = await (
+      await fetch(`${base}/api/rooms/${roomA.code}`, { headers: { Cookie: hostCookieA } })
+    ).json();
+    assert.equal(getHost.room.isHost, true);
+
+    const getGuest = await (await fetch(`${base}/api/rooms/${roomA.code}`)).json();
+    assert.equal(getGuest.room.isHost, false);
+
+    const getMissing = await fetch(`${base}/api/rooms/ZZZZ99`);
+    assert.equal(getMissing.status, 404);
+
+    // Guest & wrong-room host get 403 on every mutation
+    for (const cookieHdr of ['', hostCookieB]) {
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(cookieHdr ? { Cookie: cookieHdr } : {}),
+      };
+      assert.equal(
+        (
+          await fetch(`${base}/api/rooms/${roomA.code}/filters`, {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ filters: { pool: 'movie', types: ['movie'] } }),
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (await fetch(`${base}/api/rooms/${roomA.code}/spin`, { method: 'POST', headers, body: '{}' }))
+          .status,
+        403,
+      );
+      assert.equal(
+        (
+          await fetch(`${base}/api/rooms/${roomA.code}/knockout`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ action: 'start' }),
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await fetch(`${base}/api/rooms/${roomA.code}`, {
+            method: 'DELETE',
+            headers: cookieHdr ? { Cookie: cookieHdr } : {},
+          })
+        ).status,
+        403,
+      );
+    }
+
+    // Host updates filters
+    const patchFilters = await fetch(`${base}/api/rooms/${roomA.code}/filters`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },
+      body: JSON.stringify({
+        filters: { pool: 'movie', types: ['anime_movie'], tiers: ['essential'] },
+      }),
+    });
+    assert.equal(patchFilters.status, 200);
+    const patchedRoom = (await patchFilters.json()).room;
+    assert.deepEqual(patchedRoom.filters.types, ['anime_movie']);
+
+    // Host spins room -> authoritative pick + spin_started broadcast; empty filter -> 400
+    const spinRes = await fetch(`${base}/api/rooms/${roomA.code}/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },
+      body: '{}',
+    });
+    assert.equal(spinRes.status, 200);
+    const spinData = await spinRes.json();
+    assert.equal(spinData.spin.selected.type, 'anime_movie');
+    assert.equal(spinData.spin.selected.tier, 'essential');
+    assert.ok(
+      mock.broadcasts.some(
+        (b) => b.topic === roomA.topic && b.event === 'spin_started' && b.payload.spin.id === spinData.spin.id,
+      ),
+    );
+
+    const emptySpin = await fetch(`${base}/api/rooms/${roomA.code}/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },
+      body: JSON.stringify({ filters: { pool: 'all', types: [], search: 'zzz_missing_room_999' } }),
+    });
+    assert.equal(emptySpin.status, 400);
+
+    // Host knockout bracket: start -> rounds to champion -> reset
+    const koStart = await fetch(`${base}/api/rooms/${roomA.code}/knockout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },
+      body: JSON.stringify({ action: 'start' }),
+    });
+    assert.equal(koStart.status, 200);
+    let koState = (await koStart.json()).knockout;
+    assert.equal(koState.status, 'active');
+    assert.ok(koState.pool.length >= 1 && koState.pool.length <= 5);
+    assert.ok(koState.pool.every((c) => c.type === 'anime_movie' && c.tier === 'essential'));
+
+    while (koState.status === 'active') {
+      const roundRes = await fetch(`${base}/api/rooms/${roomA.code}/knockout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },
+        body: JSON.stringify({ action: 'round' }),
+      });
+      assert.equal(roundRes.status, 200);
+      koState = (await roundRes.json()).knockout;
+    }
+    assert.equal(koState.status, 'completed');
+    assert.ok(koState.champion?.id);
+
+    const koReset = await fetch(`${base}/api/rooms/${roomA.code}/knockout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },
+      body: JSON.stringify({ action: 'reset' }),
+    });
+    assert.equal(koReset.status, 200);
+    assert.equal((await koReset.json()).knockout, null);
+
+    // Host closes room -> clears cookie, broadcasts room_closed, subsequent GET/POST return 404
+    const closeRes = await fetch(`${base}/api/rooms/${roomA.code}`, {
+      method: 'DELETE',
+      headers: { Cookie: hostCookieA },
+    });
+    assert.equal(closeRes.status, 200);
+    assert.match(findSetCookie(closeRes.headers.getSetCookie(), 'cr_room_host'), /Max-Age=0/);
+    assert.ok(mock.broadcasts.some((b) => b.topic === roomA.topic && b.event === 'room_closed'));
+
+    const afterCloseGet = await fetch(`${base}/api/rooms/${roomA.code}`);
+    assert.equal(afterCloseGet.status, 404);
+    const afterCloseSpin = await fetch(`${base}/api/rooms/${roomA.code}/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },
+      body: '{}',
+    });
+    assert.equal(afterCloseSpin.status, 404);
+  });
+
+  it('forwards refresh/clear cookies, routes /api/sessions/* for Supabase users, and supports fs-backed Watch Rooms', async () => {
+    const plain = await startMockedServer();
+    // Unconfigured /api/supabase-auth/* returns 501
+    const unconfiguredSignup = await fetch(`${plain.base}/api/supabase-auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'a@example.com', password: 'password123' }),
+    });
+    assert.equal(unconfiguredSignup.status, 501);
+
+    // Watch Rooms work cleanly on fs backend when Supabase is not configured
+    const fsRoomCreate = await fetch(`${plain.base}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hostName: 'LocalHost', filters: { pool: 'series' } }),
+    });
+    assert.equal(fsRoomCreate.status, 201);
+    const fsHostCookie = extractCookiePair(fsRoomCreate.headers.getSetCookie(), 'cr_room_host');
+    const fsRoom = (await fsRoomCreate.json()).room;
+
+    const fsSpin = await fetch(`${plain.base}/api/rooms/${fsRoom.code}/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: fsHostCookie },
+      body: JSON.stringify({ sliceIds: ['001', '200'] }),
+    });
+    assert.equal(fsSpin.status, 200);
+    const fsSpinData = await fsSpin.json();
+    assert.ok(['tv', 'anime_series'].includes(fsSpinData.spin.selected.type));
+    assert.equal(fsSpinData.spin.winnerIndex, ['001', '200'].indexOf(fsSpinData.spin.selected.id));
+
+    // Supabase cookie refresh, tampered cookie cleanup, /api/sessions/* dual routing, & complete rate limit
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+      loginRateLimit: { maxAttempts: 2, windowMs: 60_000 },
+    });
+
+    // Tampered cr_sb_auth clears cookie while still falling back to valid cr_session
+    const regSess = await fetch(`${base}/api/sessions/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'fallback-sess', password: 'strong-password-1' }),
+    });
+    const sessCookie = extractCookiePair(regSess.headers.getSetCookie(), 'cr_session');
+    const tamperedRes = await fetch(`${base}/api/auth/session`, {
+      headers: { Cookie: `cr_sb_auth=tampered.cookie.value; ${sessCookie}` },
+    });
+    assert.equal(tamperedRes.status, 200);
+    assert.match(findSetCookie(tamperedRes.headers.getSetCookie(), 'cr_sb_auth'), /Max-Age=0/);
+    assert.equal((await tamperedRes.json()).authMode, 'session');
+
+    // Expiring cr_sb_auth (expiresIn: 10 < 60s window) auto-refreshes and forwards Set-Cookie
+    const seeded = mock.seedUser({ email: 'refresh@example.com', password: 'password123' });
+    const shortComplete = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accessToken: seeded.accessToken,
+        refreshToken: seeded.refreshToken,
+        expiresIn: 10,
+      }),
+    });
+    const shortCookie = extractCookiePair(shortComplete.headers.getSetCookie(), 'cr_sb_auth');
+    const refreshedStateRes = await fetch(`${base}/api/state`, {
+      headers: { Cookie: shortCookie },
+    });
+    assert.equal(refreshedStateRes.status, 200);
+    const refreshedSbSetCookie = findSetCookie(refreshedStateRes.headers.getSetCookie(), 'cr_sb_auth');
+    assert.ok(refreshedSbSetCookie);
+    assert.doesNotMatch(refreshedSbSetCookie, /Max-Age=0/);
+    const rotatedCookie = extractCookiePair(refreshedStateRes.headers.getSetCookie(), 'cr_sb_auth');
+
+    // /api/sessions/* endpoints route to user_watchlists for Supabase users
+    const sessSpin = await fetch(`${base}/api/sessions/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: rotatedCookie },
+      body: JSON.stringify({ filters: { search: 'Beyond the Infinite Two Minutes' } }),
+    });
+    assert.equal(sessSpin.status, 200);
+    const sessSpinData = await sessSpin.json();
+    assert.equal(sessSpinData.selected.id, '001');
+    assert.equal(sessSpinData.session.authProvider, 'supabase');
+    assert.equal(sessSpinData.session.activeQueue.length, 1);
+
+    const sessArch = await fetch(`${base}/api/sessions/archive-now`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: rotatedCookie },
+      body: JSON.stringify({ id: '001', rating: 5, note: 'Rewatched' }),
+    });
+    assert.equal(sessArch.status, 200);
+    assert.equal((await sessArch.json()).session.archived[0].rating, 5);
+
+    // /api/supabase-auth/complete rate limits repeated bad tokens
+    for (let i = 0; i < 2; i += 1) {
+      assert.equal(
+        (
+          await fetch(`${base}/api/supabase-auth/complete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accessToken: 'bad-token' }),
+          })
+        ).status,
+        401,
+      );
+    }
+    const complete429 = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: seeded.accessToken }),
+    });
+    assert.equal(complete429.status, 429);
+  });
+
+  it('reads SUPABASE_* env vars in createRuntimeHandler without leaking secrets', async () => {
+    const mock = await startSupabaseMock();
+    const prevEnv = {
+      SUPABASE_URL: process.env.SUPABASE_URL,
+      SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY,
+      SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY,
+      SUPABASE_KEY_PREFIX: process.env.SUPABASE_KEY_PREFIX,
+    };
+    process.env.SUPABASE_URL = mock.url;
+    process.env.SUPABASE_SECRET_KEY = mock.secretKey;
+    process.env.SUPABASE_PUBLISHABLE_KEY = mock.publishableKey;
+    process.env.SUPABASE_KEY_PREFIX = 'rt-prefix:';
+
+    try {
+      const { createRuntimeHandler } = await import('../src/server.js');
+      const handler = createRuntimeHandler();
+      const invoke = (req) =>
+        new Promise((resolve) => {
+          let status = 200;
+          const res = {
+            headersSent: false,
+            writeHead(code) {
+              status = code;
+              res.headersSent = true;
+            },
+            end(body = '') {
+              resolve({ status, body: String(body) });
+            },
+          };
+          handler(req, res);
+        });
+
+      const cfgRes = await invoke({ method: 'GET', url: '/api/config', headers: {} });
+      assert.equal(cfgRes.status, 200);
+      assert.equal(cfgRes.body.includes(mock.secretKey), false);
+      const cfg = JSON.parse(cfgRes.body);
+      assert.equal(cfg.supabaseConfigured, true);
+      assert.equal(cfg.supabaseUrl, mock.url);
+      assert.equal(cfg.supabasePublishableKey, mock.publishableKey);
+
+      const healthRes = await invoke({ method: 'GET', url: '/api/health', headers: {} });
+      assert.equal(healthRes.status, 200);
+      assert.equal(JSON.parse(healthRes.body).storageBackend, 'supabase');
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
   });
 });

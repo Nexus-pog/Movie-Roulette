@@ -37,6 +37,12 @@ import {
   createGeminiAutofillService,
 } from './geminiAutofill.js';
 import { createGeminiMoodService } from './geminiMood.js';
+import { createSupabaseClient } from './supabaseClient.js';
+import {
+  COOKIE_NAME as SB_COOKIE_NAME,
+  createSupabaseAuthManager,
+} from './supabaseAuth.js';
+import { createRoomManager, normalizeRoomCode } from './rooms.js';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -131,6 +137,42 @@ const SECURITY_HEADERS = {
 
 const STATIC_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://image.tmdb.org; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+/**
+ * Build the response Content-Security-Policy header, dynamically appending the configured
+ * Supabase HTTP and WebSocket origins to connect-src without weakening any other directives.
+ * @param {{ supabaseUrl?: string }} [options]
+ * @returns {string}
+ */
+export function buildContentSecurityPolicy({ supabaseUrl = '' } = {}) {
+  const cleanUrl = typeof supabaseUrl === 'string' ? supabaseUrl.trim() : '';
+  if (!cleanUrl) {
+    return STATIC_CSP;
+  }
+  let parsed;
+  try {
+    parsed = new URL(cleanUrl);
+  } catch {
+    return STATIC_CSP;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return STATIC_CSP;
+  }
+  const origin = parsed.origin;
+  const wsOrigin = origin.replace(/^http(s?):/i, 'ws$1:');
+  return STATIC_CSP.replace(
+    "connect-src 'self';",
+    `connect-src 'self' ${origin} ${wsOrigin};`,
+  );
+}
+
+function buildSetCookieHeaderMap(...cookieHeaders) {
+  const valid = cookieHeaders
+    .flat(Infinity)
+    .filter((val) => typeof val === 'string' && val.length > 0);
+  if (valid.length === 0) return {};
+  return { 'Set-Cookie': valid.length === 1 ? valid[0] : valid };
+}
 
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
@@ -234,6 +276,137 @@ async function readJsonBody(req) {
     throw err;
   }
   return parsed;
+}
+
+function createAuthRateLimiter({
+  maxAttempts = 10,
+  maxRegistrations = 15,
+  windowMs = 5 * 60 * 1000,
+} = {}) {
+  const buckets = new Map();
+  const MAX_KEYS = 2000;
+
+  function prune(key, nowMs) {
+    const cutoff = nowMs - windowMs;
+    const recent = (buckets.get(key) || []).filter((ts) => ts > cutoff);
+    if (recent.length > 0) {
+      buckets.delete(key);
+      buckets.set(key, recent);
+    } else {
+      buckets.delete(key);
+    }
+    while (buckets.size > MAX_KEYS) {
+      const oldestKey = buckets.keys().next().value;
+      buckets.delete(oldestKey);
+    }
+    return recent;
+  }
+
+  function checkLimit(key, limit, nowMs) {
+    const recent = prune(key, nowMs);
+    if (recent.length >= limit) {
+      const retryAfterMs = Math.max(1000, windowMs - (nowMs - recent[0]));
+      return { blocked: true, retryAfterMs };
+    }
+    return { blocked: false, retryAfterMs: 0 };
+  }
+
+  function record(key, nowMs) {
+    const recent = prune(key, nowMs);
+    recent.push(nowMs);
+    buckets.delete(key);
+    buckets.set(key, recent);
+  }
+
+  function normalizeIp(ip) {
+    return typeof ip === 'string' && ip.trim() ? ip.trim() : '127.0.0.1';
+  }
+
+  return {
+    checkSignup(ip, nowMs = Date.now()) {
+      return checkLimit(`sb-signup:${normalizeIp(ip)}`, maxRegistrations, nowMs);
+    },
+    recordSignup(ip, nowMs = Date.now()) {
+      record(`sb-signup:${normalizeIp(ip)}`, nowMs);
+    },
+    checkLogin(ip, email, nowMs = Date.now()) {
+      const cleanIp = normalizeIp(ip);
+      const ipGate = checkLimit(`sb-login-ip:${cleanIp}`, maxAttempts * 3, nowMs);
+      if (ipGate.blocked) return ipGate;
+      if (email) {
+        return checkLimit(`sb-login-pair:${cleanIp}::${email}`, maxAttempts, nowMs);
+      }
+      return { blocked: false, retryAfterMs: 0 };
+    },
+    recordLoginFailure(ip, email, nowMs = Date.now()) {
+      const cleanIp = normalizeIp(ip);
+      record(`sb-login-ip:${cleanIp}`, nowMs);
+      if (email) {
+        record(`sb-login-pair:${cleanIp}::${email}`, nowMs);
+      }
+    },
+    clearLoginFailures(ip, email) {
+      if (email) {
+        buckets.delete(`sb-login-pair:${normalizeIp(ip)}::${email}`);
+      }
+    },
+    checkComplete(ip, nowMs = Date.now()) {
+      const cleanIp = normalizeIp(ip);
+      const failGate = checkLimit(`sb-complete-fail:${cleanIp}`, maxAttempts, nowMs);
+      if (failGate.blocked) return failGate;
+      return checkLimit(`sb-complete-total:${cleanIp}`, maxAttempts * 3, nowMs);
+    },
+    recordCompleteFailure(ip, nowMs = Date.now()) {
+      const cleanIp = normalizeIp(ip);
+      record(`sb-complete-fail:${cleanIp}`, nowMs);
+      record(`sb-complete-total:${cleanIp}`, nowMs);
+    },
+    recordCompleteTotal(ip, nowMs = Date.now()) {
+      record(`sb-complete-total:${normalizeIp(ip)}`, nowMs);
+    },
+  };
+}
+
+function normalizeRoomFiltersInput(rawFilters) {
+  if (!isPlainObject(rawFilters)) return rawFilters;
+  if (rawFilters.mode === 'recommended' && rawFilters.recommendedOnly === undefined) {
+    return { ...rawFilters, recommendedOnly: true };
+  }
+  return rawFilters;
+}
+
+function mapRoomFiltersToCatalogFilters(roomFilters = {}) {
+  const mapped = {};
+  if (
+    roomFilters.recommendedOnly === true ||
+    roomFilters.wheelScope === 'recommended' ||
+    roomFilters.mode === 'recommended'
+  ) {
+    mapped.mode = 'recommended';
+  }
+  if (Array.isArray(roomFilters.types) && roomFilters.types.length > 0) {
+    mapped.types = roomFilters.types;
+  } else if (roomFilters.pool === 'movie') {
+    mapped.types = ['movie', 'anime_movie'];
+  } else if (roomFilters.pool === 'series') {
+    mapped.types = ['tv', 'anime_series'];
+  }
+  if (Array.isArray(roomFilters.tiers) && roomFilters.tiers.length > 0) {
+    mapped.tiers = roomFilters.tiers;
+  }
+  if (typeof roomFilters.subcategory === 'string' && roomFilters.subcategory !== 'all') {
+    mapped.subcategory = roomFilters.subcategory;
+  }
+  if (typeof roomFilters.decade === 'string' && roomFilters.decade !== 'all') {
+    mapped.decade = roomFilters.decade;
+  }
+  if (typeof roomFilters.language === 'string' && roomFilters.language !== 'all') {
+    mapped.language = roomFilters.language;
+  }
+  if (typeof roomFilters.search === 'string' && roomFilters.search.trim()) {
+    mapped.search = roomFilters.search.trim();
+  }
+  return mapped;
 }
 
 function createAdminPinLimiter({ maxFailures = 10, windowMs = 10 * 60 * 1000 } = {}) {
@@ -348,8 +521,13 @@ function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
  *   upstashUrl?: string,
  *   upstashToken?: string,
  *   keyPrefix?: string,
+ *   supabaseUrl?: string,
+ *   supabaseSecretKey?: string,
+ *   supabasePublishableKey?: string,
+ *   supabaseKeyPrefix?: string,
+ *   supabaseClient?: object,
  *   storage?: object,
- *   loginRateLimit?: { maxAttempts?: number, windowMs?: number },
+ *   loginRateLimit?: { maxAttempts?: number, maxRegistrations?: number, windowMs?: number },
  *   autofillRateLimit?: { maxAttempts?: number, windowMs?: number },
  *   watchProviderService?: { resolveWhereToWatch: (item: object, region?: string) => Promise<object> },
  *   geminiAutofillService?: { isConfigured: () => boolean, autofillTitle: (input: object) => Promise<object> },
@@ -372,6 +550,11 @@ export function createAppHandler({
   upstashUrl,
   upstashToken,
   keyPrefix,
+  supabaseUrl,
+  supabaseSecretKey,
+  supabasePublishableKey,
+  supabaseKeyPrefix,
+  supabaseClient,
   storage,
   loginRateLimit,
   autofillRateLimit,
@@ -386,6 +569,53 @@ export function createAppHandler({
     path.join(path.dirname(path.resolve(statePath)), 'recommendations.json');
   const resolvedSessionsDir =
     sessionsDir || path.join(path.dirname(path.resolve(statePath)), 'sessions');
+
+  const cleanSupabaseUrl = typeof supabaseUrl === 'string' ? supabaseUrl.trim() : '';
+  const cleanSupabaseSecret = typeof supabaseSecretKey === 'string' ? supabaseSecretKey.trim() : '';
+  const cleanSupabasePublishable =
+    typeof supabasePublishableKey === 'string' ? supabasePublishableKey.trim() : '';
+
+  if (!supabaseClient && Boolean(cleanSupabaseUrl) !== Boolean(cleanSupabaseSecret)) {
+    const err = new Error('Both SUPABASE_URL and SUPABASE_SECRET_KEY must be configured together.');
+    err.statusCode = 500;
+    throw err;
+  }
+
+  const resolvedSupabaseClient =
+    supabaseClient ||
+    (cleanSupabaseUrl && cleanSupabaseSecret
+      ? createSupabaseClient({
+          url: cleanSupabaseUrl,
+          secretKey: cleanSupabaseSecret,
+          publishableKey: cleanSupabasePublishable,
+        })
+      : null);
+
+  const effectiveSupabaseUrl = cleanSupabaseUrl || resolvedSupabaseClient?.url || '';
+  const resolvedPublishableKey =
+    cleanSupabasePublishable ||
+    (typeof resolvedSupabaseClient?.publishableKey === 'string'
+      ? resolvedSupabaseClient.publishableKey.trim()
+      : '');
+  const supabaseConfigured = Boolean(
+    resolvedSupabaseClient &&
+      (resolvedPublishableKey || resolvedSupabaseClient.hasPublishableKey),
+  );
+  const publicConfigPayload = supabaseConfigured
+    ? {
+        supabaseConfigured: true,
+        supabaseUrl: resolvedSupabaseClient.url || effectiveSupabaseUrl,
+        realtimeWsUrl: resolvedSupabaseClient.realtimeWsUrl || '',
+        supabasePublishableKey: resolvedPublishableKey,
+      }
+    : {
+        supabaseConfigured: false,
+        supabaseUrl: '',
+        realtimeWsUrl: '',
+        supabasePublishableKey: '',
+      };
+  const cspHeader = buildContentSecurityPolicy({ supabaseUrl: effectiveSupabaseUrl });
+
   const store =
     storage ||
     createStorageAdapter({
@@ -395,12 +625,29 @@ export function createAppHandler({
       upstashUrl,
       upstashToken,
       keyPrefix,
+      supabaseUrl: cleanSupabaseUrl,
+      supabaseSecretKey: cleanSupabaseSecret,
+      supabaseKeyPrefix,
+      supabaseClient: resolvedSupabaseClient,
     });
   const sessionManager = createSessionManager({
     sessionsDir: resolvedSessionsDir,
     authSecret,
     loginRateLimit,
     storage: store,
+  });
+  const supabaseAuthManager = resolvedSupabaseClient
+    ? createSupabaseAuthManager({
+        supabaseClient: resolvedSupabaseClient,
+        storage: store,
+        isSecureRequest,
+      })
+    : null;
+  const authRateLimiter = createAuthRateLimiter(loginRateLimit);
+  const roomManager = createRoomManager({
+    storage: store,
+    supabaseClient: resolvedSupabaseClient,
+    isSecureRequest,
   });
   const providerService =
     watchProviderService || createWatchProviderService({ apiKey: tmdbApiKey || '' });
@@ -527,36 +774,194 @@ export function createAppHandler({
     }));
   }
 
-  async function requireAuthSession(req, res, now) {
-    const session = await sessionManager.authenticateRequest(req, now);
-    if (!session) {
-      sendJson(res, 401, { error: 'Authentication required.' });
-      return null;
+  function clearSupabaseCookieHeader(req) {
+    if (supabaseAuthManager) {
+      return supabaseAuthManager.buildClearCookieHeader(req);
     }
-    return session;
+    const securePart = isSecureRequest(req) ? '; Secure' : '';
+    return `${SB_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${securePart}`;
   }
 
-  async function handleSessionItemMutation(req, res, buildMutator) {
+  function buildSupabaseSessionView(user, watchlist) {
+    return {
+      id: user.email,
+      userId: user.id,
+      email: user.email,
+      authProvider: 'supabase',
+      region: watchlist.region,
+      activeQueue: watchlist.state.activeQueue,
+      archived: watchlist.state.archived,
+    };
+  }
+
+  async function resolveRequestAccountContext(req, now, pendingCookies = null) {
+    const setCookies = [];
+    if (supabaseAuthManager) {
+      const sbAuth = await supabaseAuthManager.resolveAuthFromRequest(req);
+      if (sbAuth.refreshCookieHeader) setCookies.push(sbAuth.refreshCookieHeader);
+      if (sbAuth.clearedCookieHeader) setCookies.push(sbAuth.clearedCookieHeader);
+      if (pendingCookies && setCookies.length > 0) {
+        pendingCookies.push(...setCookies);
+      }
+      if (sbAuth.authenticated && sbAuth.user) {
+        return {
+          authMode: 'supabase',
+          authenticated: true,
+          supabaseUser: sbAuth.user,
+          session: null,
+          setCookies,
+        };
+      }
+    }
+    const session = await sessionManager.authenticateRequest(req, now);
+    if (session) {
+      return {
+        authMode: 'session',
+        authenticated: true,
+        supabaseUser: null,
+        session,
+        setCookies,
+      };
+    }
+    return {
+      authMode: 'guest',
+      authenticated: false,
+      supabaseUser: null,
+      session: null,
+      setCookies,
+    };
+  }
+
+  async function mutateForAccount(account, now, mutatorFn) {
+    if (account.authMode === 'supabase') {
+      const updated = await supabaseAuthManager.mutateUserState(
+        account.supabaseUser.id,
+        ({ state }) => ({ state: mutatorFn(state), changed: true }),
+      );
+      return {
+        activeQueue: updated.state.activeQueue,
+        archived: updated.state.archived,
+        region: updated.region,
+        state: updated.state,
+        session: buildSupabaseSessionView(account.supabaseUser, updated),
+        authMode: 'supabase',
+        supabaseUser: account.supabaseUser,
+      };
+    }
+    if (account.authMode === 'session') {
+      const updatedSession = await sessionManager.mutateSessionState(
+        account.session.id,
+        mutatorFn,
+        now,
+      );
+      return {
+        activeQueue: updatedSession.activeQueue,
+        archived: updatedSession.archived,
+        state: {
+          activeQueue: updatedSession.activeQueue,
+          archived: updatedSession.archived,
+        },
+        session: updatedSession,
+        authMode: 'session',
+        supabaseUser: null,
+      };
+    }
+    const updatedState = await updateLegacyStateCas(now, (currentState) => {
+      const next = mutatorFn(currentState);
+      return { changed: true, next, value: next };
+    });
+    return {
+      activeQueue: updatedState.activeQueue,
+      archived: updatedState.archived,
+      state: updatedState,
+      session: null,
+      authMode: 'guest',
+      supabaseUser: null,
+    };
+  }
+
+  async function handleWatchlistItemMutation(req, res, { requireAuth, sessionShape, buildMutator }, pendingCookies) {
     requireJsonContentType(req);
     const now = Date.now();
-    const session = await requireAuthSession(req, res, now);
-    if (!session) return;
+    const account = await resolveRequestAccountContext(req, now, pendingCookies);
+    if (requireAuth && account.authMode === 'guest') {
+      return sendJson(
+        res,
+        401,
+        { error: 'Authentication required.' },
+        buildSetCookieHeaderMap(account.setCookies),
+      );
+    }
 
     const body = await readJsonBody(req);
     const { effectiveCatalog } = await getFreshRecommendationsContext(now);
     if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
-      return sendJson(res, 400, { error: 'Invalid title id.' });
+      return sendJson(
+        res,
+        400,
+        { error: 'Invalid title id.' },
+        buildSetCookieHeaderMap(account.setCookies),
+      );
     }
 
-    const updatedSession = await sessionManager.mutateSessionState(
-      session.id,
-      buildMutator(body, now),
-      now,
+    const result = await mutateForAccount(account, now, buildMutator(body, now));
+    if (sessionShape) {
+      return sendJson(
+        res,
+        200,
+        { session: result.session, serverNow: now },
+        buildSetCookieHeaderMap(account.setCookies),
+      );
+    }
+    return sendJson(
+      res,
+      200,
+      {
+        ...result.state,
+        ...(result.region ? { region: result.region } : {}),
+        ...(result.session ? { session: result.session } : {}),
+        authMode: result.authMode,
+        supabaseUser: result.supabaseUser,
+        serverNow: now,
+      },
+      buildSetCookieHeaderMap(account.setCookies),
     );
-    return sendJson(res, 200, { session: updatedSession, serverNow: now });
+  }
+
+  function validateExcludeIds(excludeIds) {
+    if (
+      excludeIds !== undefined &&
+      (!Array.isArray(excludeIds) || excludeIds.some((id) => typeof id !== 'string'))
+    ) {
+      const err = new Error('Invalid excludeIds array.');
+      err.statusCode = 400;
+      throw err;
+    }
+    return Array.isArray(excludeIds) ? excludeIds : [];
+  }
+
+  async function executeAccountSpin({ account, now, effectiveCatalog, filters, callerExcluded }) {
+    let selected = null;
+    const result = await mutateForAccount(account, now, (currentState) => {
+      const excluded = new Set([
+        ...currentState.activeQueue.map((e) => e.id),
+        ...currentState.archived.map((e) => e.id),
+        ...callerExcluded,
+      ]);
+      const picked = pickRandomEligibleTitle(effectiveCatalog, filters, excluded);
+      if (!picked) {
+        const err = new Error(getEmptySpinMessage(filters, effectiveCatalog));
+        err.statusCode = 400;
+        throw err;
+      }
+      selected = picked;
+      return addSelection(currentState, picked.id, now);
+    });
+    return { selected, ...result };
   }
 
   return async (req, res) => {
+    const pendingSetCookies = [];
     try {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       let pathname;
@@ -577,6 +982,10 @@ export function createAppHandler({
           storageBackend: store.backend,
           serverNow: Date.now(),
         });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/config') {
+        return sendJson(res, 200, publicConfigPayload);
       }
 
       if (req.method === 'GET' && pathname === '/api/catalog') {
@@ -641,14 +1050,23 @@ export function createAppHandler({
 
         const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         const excluded = new Set(Array.isArray(body.excludeIds) ? body.excludeIds : []);
-        const session = await sessionManager.authenticateRequest(req, now);
-        if (session) {
-          for (const e of session.activeQueue || []) excluded.add(e.id);
-          for (const e of session.archived || []) excluded.add(e.id);
+        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
+        if (account.authMode === 'supabase') {
+          const { state } = await supabaseAuthManager.loadUserState(account.supabaseUser.id);
+          for (const e of state.activeQueue || []) excluded.add(e.id);
+          for (const e of state.archived || []) excluded.add(e.id);
+        } else if (account.authMode === 'session') {
+          for (const e of account.session.activeQueue || []) excluded.add(e.id);
+          for (const e of account.session.archived || []) excluded.add(e.id);
         }
         const eligible = getEligiblePool(effectiveCatalog, body.filters, excluded);
         if (eligible.length === 0) {
-          return sendJson(res, 400, { error: getEmptySpinMessage(body.filters, effectiveCatalog) });
+          return sendJson(
+            res,
+            400,
+            { error: getEmptySpinMessage(body.filters, effectiveCatalog) },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
 
         const result = await moodService.recommendMoodWheel({
@@ -656,11 +1074,16 @@ export function createAppHandler({
           count: body.count,
           candidates: eligible,
         });
-        return sendJson(res, 200, {
-          ...result,
-          mood: cleanMood,
-          serverNow: now,
-        });
+        return sendJson(
+          res,
+          200,
+          {
+            ...result,
+            mood: cleanMood,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'GET' && pathname === '/api/recommendations') {
@@ -853,8 +1276,48 @@ export function createAppHandler({
 
       if (req.method === 'GET' && pathname === '/api/state') {
         const now = Date.now();
+        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
+        if (account.authMode === 'supabase') {
+          const { state, region } = await supabaseAuthManager.loadUserState(account.supabaseUser.id);
+          return sendJson(
+            res,
+            200,
+            {
+              ...state,
+              region,
+              authMode: 'supabase',
+              supabaseUser: account.supabaseUser,
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
+        if (account.authMode === 'session') {
+          return sendJson(
+            res,
+            200,
+            {
+              activeQueue: account.session.activeQueue,
+              archived: account.session.archived,
+              authMode: 'session',
+              supabaseUser: null,
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
         const state = await getFreshState(now);
-        return sendJson(res, 200, { ...state, serverNow: now });
+        return sendJson(
+          res,
+          200,
+          {
+            ...state,
+            authMode: 'guest',
+            supabaseUser: null,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/spin') {
@@ -866,92 +1329,209 @@ export function createAppHandler({
         if (body.stateless !== undefined && typeof body.stateless !== 'boolean') {
           return sendJson(res, 400, { error: 'Invalid stateless flag.' });
         }
-        if (
-          body.excludeIds !== undefined
-          && (!Array.isArray(body.excludeIds) || body.excludeIds.some((id) => typeof id !== 'string'))
-        ) {
-          return sendJson(res, 400, { error: 'Invalid excludeIds array.' });
-        }
+        const callerExcluded = validateExcludeIds(body.excludeIds);
 
         const now = Date.now();
+        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
         const isStateless = body.stateless === true;
-        const callerExcluded = Array.isArray(body.excludeIds) ? body.excludeIds : [];
         const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         if (isStateless) {
           const selected = pickRandomEligibleTitle(effectiveCatalog, body.filters, new Set(callerExcluded));
           if (!selected) {
-            return sendJson(res, 400, { error: getEmptySpinMessage(body.filters, effectiveCatalog) });
+            return sendJson(
+              res,
+              400,
+              { error: getEmptySpinMessage(body.filters, effectiveCatalog) },
+              buildSetCookieHeaderMap(account.setCookies),
+            );
           }
-          return sendJson(res, 200, {
-            selected,
-            stateless: true,
-            serverNow: now,
-          });
+          return sendJson(
+            res,
+            200,
+            {
+              selected,
+              stateless: true,
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
 
-        const result = await updateLegacyStateCas(now, (currentState) => {
-          const excluded = new Set([
-            ...currentState.activeQueue.map((e) => e.id),
-            ...currentState.archived.map((e) => e.id),
-            ...callerExcluded,
-          ]);
-          const selected = pickRandomEligibleTitle(effectiveCatalog, body.filters, excluded);
-          if (!selected) return null;
-          const nextState = addSelection(currentState, selected.id, now);
-          return {
-            changed: true,
-            next: nextState,
-            value: { selected, state: { ...nextState, serverNow: now } },
-          };
+        const spinResult = await executeAccountSpin({
+          account,
+          now,
+          effectiveCatalog,
+          filters: body.filters,
+          callerExcluded,
         });
-
-        if (!result) {
-          return sendJson(res, 400, { error: getEmptySpinMessage(body.filters, effectiveCatalog) });
+        if (account.authMode === 'guest') {
+          return sendJson(
+            res,
+            200,
+            {
+              selected: spinResult.selected,
+              state: { ...spinResult.state, serverNow: now },
+            },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
-        return sendJson(res, 200, result);
+        return sendJson(
+          res,
+          200,
+          {
+            selected: spinResult.selected,
+            state: {
+              ...spinResult.state,
+              ...(spinResult.region ? { region: spinResult.region } : {}),
+              serverNow: now,
+            },
+            session: spinResult.session,
+            authMode: spinResult.authMode,
+            supabaseUser: spinResult.supabaseUser,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/select') {
+        return await handleWatchlistItemMutation(
+          req,
+          res,
+          { requireAuth: false, sessionShape: false, buildMutator: (body, now) => (st) => addSelection(st, body.id, now) },
+          pendingSetCookies,
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/restore') {
+        return await handleWatchlistItemMutation(
+          req,
+          res,
+          { requireAuth: false, sessionShape: false, buildMutator: (body) => (st) => restoreItem(st, body.id) },
+          pendingSetCookies,
+        );
+      }
+
+      if (req.method === 'POST' && (pathname === '/api/archive-now' || pathname === '/api/archive')) {
+        return await handleWatchlistItemMutation(
+          req,
+          res,
+          {
+            requireAuth: false,
+            sessionShape: false,
+            buildMutator: (body, now) => {
+              const hasRatingPayload = body.rating !== undefined || body.note !== undefined;
+              const ratingPayload = hasRatingPayload ? { rating: body.rating, note: body.note } : null;
+              return (st) => archiveNow(st, body.id, now, ratingPayload);
+            },
+          },
+          pendingSetCookies,
+        );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/rate') {
+        return await handleWatchlistItemMutation(
+          req,
+          res,
+          {
+            requireAuth: false,
+            sessionShape: false,
+            buildMutator: (body, now) => (st) =>
+              rateArchivedItem(st, body.id, { rating: body.rating, note: body.note }, now),
+          },
+          pendingSetCookies,
+        );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/region') {
         requireJsonContentType(req);
-        const body = await readJsonBody(req);
         const now = Date.now();
-        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
-        if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
-          return sendJson(res, 400, { error: 'Invalid title id.' });
+        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
+        if (account.authMode !== 'supabase') {
+          return sendJson(
+            res,
+            401,
+            { error: 'Supabase authentication required.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
-        const nextState = await updateLegacyStateCas(now, (currentState) => {
-          const updated = restoreItem(currentState, body.id);
-          return { changed: true, next: updated, value: updated };
-        });
-        return sendJson(res, 200, { ...nextState, serverNow: now });
-      }
-
-      if (req.method === 'POST' && pathname === '/api/archive-now') {
-        requireJsonContentType(req);
         const body = await readJsonBody(req);
-        const now = Date.now();
-        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
-        if (typeof body.id !== 'string' || !effectiveCatalog.allItemsById.has(body.id)) {
-          return sendJson(res, 400, { error: 'Invalid title id.' });
+        const validRegion = validateRegion(body.region);
+        if (!validRegion) {
+          return sendJson(
+            res,
+            400,
+            { error: 'Invalid watch region.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
-        const nextState = await updateLegacyStateCas(now, (currentState) => {
-          const updated = archiveNow(currentState, body.id, now);
-          return { changed: true, next: updated, value: updated };
-        });
-        return sendJson(res, 200, { ...nextState, serverNow: now });
+        const updated = await supabaseAuthManager.mutateUserState(
+          account.supabaseUser.id,
+          ({ state }) => ({ state, region: validRegion, changed: true }),
+        );
+        return sendJson(
+          res,
+          200,
+          {
+            region: updated.region,
+            state: updated.state,
+            session: buildSupabaseSessionView(account.supabaseUser, updated),
+            authMode: 'supabase',
+            supabaseUser: account.supabaseUser,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
-      if (req.method === 'GET' && pathname === '/api/sessions/me') {
+      if (req.method === 'GET' && (pathname === '/api/sessions/me' || pathname === '/api/auth/session')) {
         const now = Date.now();
-        const session = await sessionManager.authenticateRequest(req, now);
-        return sendJson(res, 200, {
-          authenticated: Boolean(session),
-          session: session || null,
-          serverNow: now,
-        });
+        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
+        if (account.authMode === 'supabase') {
+          const watchlist = await supabaseAuthManager.loadUserState(account.supabaseUser.id);
+          return sendJson(
+            res,
+            200,
+            {
+              authenticated: true,
+              authMode: 'supabase',
+              supabaseUser: account.supabaseUser,
+              session: buildSupabaseSessionView(account.supabaseUser, watchlist),
+              region: watchlist.region,
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
+        if (account.authMode === 'session') {
+          return sendJson(
+            res,
+            200,
+            {
+              authenticated: true,
+              authMode: 'session',
+              supabaseUser: null,
+              session: account.session,
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
+        return sendJson(
+          res,
+          200,
+          {
+            authenticated: false,
+            authMode: 'guest',
+            supabaseUser: null,
+            session: null,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
-      if (req.method === 'POST' && pathname === '/api/sessions/register') {
+      if (req.method === 'POST' && (pathname === '/api/sessions/register' || pathname === '/api/auth/register')) {
         requireJsonContentType(req);
         const body = await readJsonBody(req);
         const now = Date.now();
@@ -965,12 +1545,18 @@ export function createAppHandler({
         return sendJson(
           res,
           201,
-          { authenticated: true, session, serverNow: now },
-          { 'Set-Cookie': cookieHeader },
+          {
+            authenticated: true,
+            authMode: 'session',
+            supabaseUser: null,
+            session,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(cookieHeader, clearSupabaseCookieHeader(req)),
         );
       }
 
-      if (req.method === 'POST' && pathname === '/api/sessions/login') {
+      if (req.method === 'POST' && (pathname === '/api/sessions/login' || pathname === '/api/auth/login')) {
         requireJsonContentType(req);
         const body = await readJsonBody(req);
         const now = Date.now();
@@ -985,12 +1571,18 @@ export function createAppHandler({
         return sendJson(
           res,
           200,
-          { authenticated: true, session, serverNow: now },
-          { 'Set-Cookie': cookieHeader },
+          {
+            authenticated: true,
+            authMode: 'session',
+            supabaseUser: null,
+            session,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(cookieHeader, clearSupabaseCookieHeader(req)),
         );
       }
 
-      if (req.method === 'POST' && pathname === '/api/sessions/logout') {
+      if (req.method === 'POST' && (pathname === '/api/sessions/logout' || pathname === '/api/auth/logout')) {
         requireJsonContentType(req);
         await readJsonBody(req);
         const now = Date.now();
@@ -998,70 +1590,448 @@ export function createAppHandler({
         if (active) {
           await sessionManager.revokeSessionTokens(active.id);
         }
+        let sbClearedHeader = clearSupabaseCookieHeader(req);
+        if (supabaseAuthManager) {
+          const sbSignOut = await supabaseAuthManager.signOut(req);
+          sbClearedHeader = sbSignOut.clearedCookieHeader;
+        }
         return sendJson(
           res,
           200,
-          { authenticated: false, session: null, serverNow: now },
-          { 'Set-Cookie': sessionManager.buildLogoutCookieHeader(isSecureRequest(req)) },
+          {
+            authenticated: false,
+            authMode: 'guest',
+            supabaseUser: null,
+            session: null,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(
+            sessionManager.buildLogoutCookieHeader(isSecureRequest(req)),
+            sbClearedHeader,
+          ),
         );
       }
 
       if (req.method === 'POST' && pathname === '/api/sessions/spin') {
         requireJsonContentType(req);
         const now = Date.now();
-        const session = await requireAuthSession(req, res, now);
-        if (!session) return;
+        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
+        if (account.authMode === 'guest') {
+          return sendJson(
+            res,
+            401,
+            { error: 'Authentication required.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
 
         const body = await readJsonBody(req);
         if (body.filters !== undefined && !isPlainObject(body.filters)) {
-          return sendJson(res, 400, { error: 'Invalid filters object.' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Invalid filters object.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
-
+        const callerExcluded = validateExcludeIds(body.excludeIds);
         const { effectiveCatalog } = await getFreshRecommendationsContext(now);
-        let selected = null;
-        const updatedSession = await sessionManager.mutateSessionState(
-          session.id,
-          (currentState) => {
-            const excluded = new Set([
-              ...currentState.activeQueue.map((e) => e.id),
-              ...currentState.archived.map((e) => e.id),
-            ]);
-            const picked = pickRandomEligibleTitle(effectiveCatalog, body.filters, excluded);
-            if (!picked) {
-              const err = new Error(getEmptySpinMessage(body.filters, effectiveCatalog));
-              err.statusCode = 400;
-              throw err;
-            }
-            selected = picked;
-            return addSelection(currentState, picked.id, now);
-          },
+        const spinResult = await executeAccountSpin({
+          account,
           now,
+          effectiveCatalog,
+          filters: body.filters,
+          callerExcluded,
+        });
+        return sendJson(
+          res,
+          200,
+          { selected: spinResult.selected, session: spinResult.session, serverNow: now },
+          buildSetCookieHeaderMap(account.setCookies),
         );
-        return sendJson(res, 200, { selected, session: updatedSession, serverNow: now });
       }
 
       if (req.method === 'POST' && pathname === '/api/sessions/select') {
-        return await handleSessionItemMutation(req, res, (body, now) => (st) => addSelection(st, body.id, now));
+        return await handleWatchlistItemMutation(
+          req,
+          res,
+          { requireAuth: true, sessionShape: true, buildMutator: (body, now) => (st) => addSelection(st, body.id, now) },
+          pendingSetCookies,
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/sessions/archive-now') {
-        return await handleSessionItemMutation(req, res, (body, now) => {
-          const hasRatingPayload = body.rating !== undefined || body.note !== undefined;
-          const ratingPayload = hasRatingPayload ? { rating: body.rating, note: body.note } : null;
-          return (st) => archiveNow(st, body.id, now, ratingPayload);
-        });
+        return await handleWatchlistItemMutation(
+          req,
+          res,
+          {
+            requireAuth: true,
+            sessionShape: true,
+            buildMutator: (body, now) => {
+              const hasRatingPayload = body.rating !== undefined || body.note !== undefined;
+              const ratingPayload = hasRatingPayload ? { rating: body.rating, note: body.note } : null;
+              return (st) => archiveNow(st, body.id, now, ratingPayload);
+            },
+          },
+          pendingSetCookies,
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/sessions/restore') {
-        return await handleSessionItemMutation(req, res, (body) => (st) => restoreItem(st, body.id));
+        return await handleWatchlistItemMutation(
+          req,
+          res,
+          { requireAuth: true, sessionShape: true, buildMutator: (body) => (st) => restoreItem(st, body.id) },
+          pendingSetCookies,
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/sessions/rate') {
-        return await handleSessionItemMutation(
+        return await handleWatchlistItemMutation(
           req,
           res,
-          (body, now) => (st) => rateArchivedItem(st, body.id, { rating: body.rating, note: body.note }, now),
+          {
+            requireAuth: true,
+            sessionShape: true,
+            buildMutator: (body, now) => (st) =>
+              rateArchivedItem(st, body.id, { rating: body.rating, note: body.note }, now),
+          },
+          pendingSetCookies,
         );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/supabase-auth/signup') {
+        requireJsonContentType(req);
+        if (!supabaseAuthManager) {
+          return sendJson(res, 501, { error: 'Supabase authentication is not configured.' });
+        }
+        const now = Date.now();
+        const clientIp = getClientIp(req);
+        const gate = authRateLimiter.checkSignup(clientIp, now);
+        if (gate.blocked) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Too many signup attempts. Please wait a few minutes.' },
+            { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+          );
+        }
+        const body = await readJsonBody(req);
+        authRateLimiter.recordSignup(clientIp, now);
+        const result = await supabaseAuthManager.signUp({
+          email: body.email,
+          password: body.password,
+          redirectTo: body.redirectTo,
+          req,
+        });
+        if (result.status === 'confirmation_required') {
+          return sendJson(res, 200, {
+            status: 'confirmation_required',
+            authenticated: false,
+            pendingEmailConfirmation: true,
+            email: result.email,
+            user: null,
+            message: 'Check your email to confirm your account, then sign in.',
+            serverNow: now,
+          });
+        }
+        return sendJson(
+          res,
+          201,
+          {
+            status: 'signed_in',
+            authenticated: true,
+            authMode: 'supabase',
+            email: result.email,
+            user: result.user,
+            supabaseUser: result.user,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(
+            result.cookieHeader,
+            sessionManager.buildLogoutCookieHeader(isSecureRequest(req)),
+          ),
+        );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/supabase-auth/login') {
+        requireJsonContentType(req);
+        if (!supabaseAuthManager) {
+          return sendJson(res, 501, { error: 'Supabase authentication is not configured.' });
+        }
+        const body = await readJsonBody(req);
+        const now = Date.now();
+        const clientIp = getClientIp(req);
+        const emailKey = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        const gate = authRateLimiter.checkLogin(clientIp, emailKey, now);
+        if (gate.blocked) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Too many login attempts. Please wait a few minutes.' },
+            { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+          );
+        }
+        try {
+          const result = await supabaseAuthManager.signIn({
+            email: body.email,
+            password: body.password,
+            req,
+          });
+          authRateLimiter.clearLoginFailures(clientIp, emailKey);
+          return sendJson(
+            res,
+            200,
+            {
+              authenticated: true,
+              authMode: 'supabase',
+              user: result.user,
+              supabaseUser: result.user,
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(
+              result.cookieHeader,
+              sessionManager.buildLogoutCookieHeader(isSecureRequest(req)),
+            ),
+          );
+        } catch (err) {
+          if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+            authRateLimiter.recordLoginFailure(clientIp, emailKey, now);
+          }
+          throw err;
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/supabase-auth/complete') {
+        requireJsonContentType(req);
+        if (!supabaseAuthManager) {
+          return sendJson(res, 501, { error: 'Supabase authentication is not configured.' });
+        }
+        const body = await readJsonBody(req);
+        const now = Date.now();
+        const clientIp = getClientIp(req);
+        const gate = authRateLimiter.checkComplete(clientIp, now);
+        if (gate.blocked) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Too many authentication attempts. Please wait a few minutes.' },
+            { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+          );
+        }
+        try {
+          const result = await supabaseAuthManager.completeFromTokens({
+            accessToken: body.accessToken ?? body.access_token ?? '',
+            refreshToken: body.refreshToken ?? body.refresh_token ?? '',
+            expiresIn: body.expiresIn ?? body.expires_in,
+            req,
+          });
+          authRateLimiter.recordCompleteTotal(clientIp, now);
+          return sendJson(
+            res,
+            200,
+            {
+              authenticated: true,
+              authMode: 'supabase',
+              user: result.user,
+              supabaseUser: result.user,
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(
+              result.cookieHeader,
+              sessionManager.buildLogoutCookieHeader(isSecureRequest(req)),
+            ),
+          );
+        } catch (err) {
+          if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+            authRateLimiter.recordCompleteFailure(clientIp, now);
+          }
+          throw err;
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/supabase-auth/logout') {
+        requireJsonContentType(req);
+        await readJsonBody(req);
+        const now = Date.now();
+        const clearedCookieHeader = supabaseAuthManager
+          ? (await supabaseAuthManager.signOut(req)).clearedCookieHeader
+          : clearSupabaseCookieHeader(req);
+        return sendJson(
+          res,
+          200,
+          {
+            authenticated: false,
+            authMode: 'guest',
+            user: null,
+            supabaseUser: null,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(clearedCookieHeader),
+        );
+      }
+
+      if (req.method === 'POST' && pathname === '/api/rooms') {
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        const now = Date.now();
+        const { room, hostCookieHeader } = await roomManager.createRoom({
+          hostName: body.hostName,
+          filters: normalizeRoomFiltersInput(body.filters),
+          req,
+        });
+        return sendJson(
+          res,
+          201,
+          {
+            room,
+            shareUrl: `/?room=${room.code}`,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(hostCookieHeader),
+        );
+      }
+
+      const roomMatch = pathname.match(/^\/api\/rooms\/([^/]+)$/);
+      if (roomMatch) {
+        const rawCode = roomMatch[1];
+        if (req.method === 'GET') {
+          const now = Date.now();
+          const room = await roomManager.getRoom(rawCode, req);
+          if (!room) {
+            return sendJson(res, 404, { error: 'Watch room not found or expired.' });
+          }
+          return sendJson(res, 200, { room, serverNow: now });
+        }
+        if (req.method === 'DELETE') {
+          const now = Date.now();
+          const { closed, clearedCookieHeader } = await roomManager.closeRoom({ rawCode, req });
+          return sendJson(
+            res,
+            200,
+            {
+              closed,
+              code: normalizeRoomCode(rawCode),
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(clearedCookieHeader),
+          );
+        }
+      }
+
+      const roomActionMatch = pathname.match(/^\/api\/rooms\/([^/]+)\/(filters|spin|knockout)$/);
+      if (roomActionMatch) {
+        const rawCode = roomActionMatch[1];
+        const actionRoute = roomActionMatch[2];
+
+        if (req.method === 'PATCH' && actionRoute === 'filters') {
+          requireJsonContentType(req);
+          const body = await readJsonBody(req);
+          const now = Date.now();
+          const room = await roomManager.updateRoomFilters({
+            rawCode,
+            req,
+            filters: normalizeRoomFiltersInput(body.filters),
+          });
+          return sendJson(res, 200, { room, serverNow: now });
+        }
+
+        if (req.method === 'POST' && actionRoute === 'spin') {
+          requireJsonContentType(req);
+          const body = await readJsonBody(req);
+          if (body.filters !== undefined && !isPlainObject(body.filters)) {
+            return sendJson(res, 400, { error: 'Invalid filters object.' });
+          }
+          const callerExcluded = validateExcludeIds(body.excludeIds);
+          if (
+            body.sliceIds !== undefined &&
+            (!Array.isArray(body.sliceIds) || body.sliceIds.some((id) => typeof id !== 'string'))
+          ) {
+            return sendJson(res, 400, { error: 'Invalid sliceIds array.' });
+          }
+          const sliceIds = Array.isArray(body.sliceIds) ? body.sliceIds : null;
+          const now = Date.now();
+          const { effectiveCatalog } = await getFreshRecommendationsContext(now);
+          const { room, spin } = await roomManager.spinRoom({
+            rawCode,
+            req,
+            filtersOverride: normalizeRoomFiltersInput(body.filters ?? null),
+            pickTitleFn: ({ filters: effectiveFilters }) => {
+              const mappedFilters = mapRoomFiltersToCatalogFilters(effectiveFilters);
+              let eligible = getEligiblePool(
+                effectiveCatalog,
+                mappedFilters,
+                new Set(callerExcluded),
+              );
+              if (sliceIds && sliceIds.length > 0) {
+                const sliceSet = new Set(sliceIds);
+                eligible = eligible.filter((item) => sliceSet.has(item.id));
+              }
+              if (eligible.length === 0) {
+                const err = new Error(getEmptySpinMessage(mappedFilters, effectiveCatalog));
+                err.statusCode = 400;
+                throw err;
+              }
+              const selected = eligible[crypto.randomInt(0, eligible.length)];
+              if (sliceIds && sliceIds.length > 0) {
+                return {
+                  selected,
+                  winnerIndex: sliceIds.indexOf(selected.id),
+                  sliceIds,
+                };
+              }
+              return {
+                selected,
+                winnerIndex: eligible.indexOf(selected),
+              };
+            },
+          });
+          return sendJson(res, 200, {
+            room,
+            spin,
+            selected: spin.selected,
+            serverNow: now,
+          });
+        }
+
+        if (req.method === 'POST' && actionRoute === 'knockout') {
+          requireJsonContentType(req);
+          const body = await readJsonBody(req);
+          if (body.filters !== undefined && !isPlainObject(body.filters)) {
+            return sendJson(res, 400, { error: 'Invalid filters object.' });
+          }
+          const callerExcluded = validateExcludeIds(body.excludeIds);
+          const now = Date.now();
+          let poolTitles = [];
+          if (body.action === 'start') {
+            const existingRoom = await roomManager.getRoom(rawCode, req);
+            if (existingRoom?.isHost) {
+              const { effectiveCatalog } = await getFreshRecommendationsContext(now);
+              const activeFilters =
+                body.filters !== undefined
+                  ? normalizeRoomFiltersInput(body.filters)
+                  : existingRoom.filters;
+              const mappedFilters = mapRoomFiltersToCatalogFilters(activeFilters);
+              poolTitles = getEligiblePool(
+                effectiveCatalog,
+                mappedFilters,
+                new Set(callerExcluded),
+              );
+            }
+          }
+          const room = await roomManager.updateKnockout({
+            rawCode,
+            req,
+            action: body.action,
+            poolTitles,
+            contestantIds: body.contestantIds ?? null,
+          });
+          return sendJson(res, 200, {
+            room,
+            knockout: room.knockout,
+            serverNow: now,
+          });
+        }
       }
 
       if (req.method === 'GET' && pathname === '/api/where-to-watch') {
@@ -1120,7 +2090,7 @@ export function createAppHandler({
             'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
             'Cache-Control': 'no-store',
             ...SECURITY_HEADERS,
-            'Content-Security-Policy': STATIC_CSP,
+            'Content-Security-Policy': cspHeader,
           });
           const stream = fs.createReadStream(realFilePath);
           stream.on('error', () => {
@@ -1139,7 +2109,7 @@ export function createAppHandler({
         console.error(`[server] ${req.method} ${req.url} failed:`, err);
       }
       const message = status >= 500 ? 'Internal Server Error' : err.message || 'Request failed.';
-      return sendJson(res, status, { error: message });
+      return sendJson(res, status, { error: message }, buildSetCookieHeaderMap(pendingSetCookies));
     }
   };
 }
@@ -1240,6 +2210,10 @@ export function createRuntimeHandler() {
     upstashUrl: process.env.UPSTASH_REDIS_REST_URL || '',
     upstashToken: process.env.UPSTASH_REDIS_REST_TOKEN || '',
     keyPrefix: process.env.UPSTASH_KEY_PREFIX || undefined,
+    supabaseUrl: process.env.SUPABASE_URL || '',
+    supabaseSecretKey: process.env.SUPABASE_SECRET_KEY || '',
+    supabasePublishableKey: process.env.SUPABASE_PUBLISHABLE_KEY || '',
+    supabaseKeyPrefix: process.env.SUPABASE_KEY_PREFIX || undefined,
     autofillRateLimit,
   });
 }
