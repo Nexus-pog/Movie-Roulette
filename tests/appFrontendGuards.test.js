@@ -61,6 +61,7 @@ function createMockElement(id = '', tagName = 'div') {
     focus: () => {
       if (typeof el._onFocus === 'function') el._onFocus(el);
     },
+    click: () => el.dispatch('click'),
     showModal: () => {
       el.open = true;
     },
@@ -100,10 +101,72 @@ function createMockElement(id = '', tagName = 'div') {
   return el;
 }
 
-function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch = '' }) {
+function createMockWebSocketClass() {
+  const instances = [];
+  class MockWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+
+    constructor(url) {
+      this.url = url;
+      this.readyState = MockWebSocket.CONNECTING;
+      this.sentFrames = [];
+      this.closed = false;
+      instances.push(this);
+    }
+
+    send(data) {
+      this.sentFrames.push(JSON.parse(data));
+    }
+
+    close() {
+      this.closed = true;
+      this.readyState = MockWebSocket.CLOSED;
+      if (typeof this.onclose === 'function') {
+        this.onclose({ code: 1000, reason: 'closed' });
+      }
+    }
+
+    triggerOpen() {
+      this.readyState = MockWebSocket.OPEN;
+      if (typeof this.onopen === 'function') {
+        this.onopen({});
+      }
+    }
+
+    triggerMessage(payload) {
+      if (typeof this.onmessage === 'function') {
+        this.onmessage({
+          data: typeof payload === 'string' ? payload : JSON.stringify(payload),
+        });
+      }
+    }
+
+    triggerClose() {
+      this.readyState = MockWebSocket.CLOSED;
+      if (typeof this.onclose === 'function') {
+        this.onclose({ code: 1006, reason: 'dropped' });
+      }
+    }
+  }
+  MockWebSocket.instances = instances;
+  return MockWebSocket;
+}
+
+function bootApp({
+  initialCatalog,
+  initialRecs,
+  onFetch,
+  initialLocationSearch = '',
+  initialLocationHash = '',
+  WebSocketImpl = null,
+}) {
   const byId = new Map();
   const docListeners = new Map();
-  const intervalCallbacks = [];
+  const intervalEntries = [];
+  const historyReplaceCalls = [];
   let wheelIsSpinning = false;
   let setSlicesCalls = 0;
   let spinCalls = 0;
@@ -125,6 +188,9 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
 
   // Pre-seed critical elements
   for (const id of [
+    'filter-pools',
+    'pool-all-btn',
+    'filter-tiers',
     'filter-subcategory',
     'subcategory-trigger-label',
     'subcategory-options-list',
@@ -188,6 +254,18 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
     'winner-trailer-link',
     'winner-watch-content',
     'winner-watch-region',
+    'winner-keep-btn',
+    'winner-watched-btn',
+    'winner-restore-btn',
+    'winner-signin-btn',
+    'winner-rating-box',
+    'winner-rating-stars',
+    'winner-rating-note',
+    'winner-countdown-box',
+    'winner-countdown-label',
+    'winner-timer-readout',
+    'winner-track',
+    'winner-progress-fill',
     'mood-modal',
     'mood-presets',
     'mood-form',
@@ -195,16 +273,136 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
     'mood-count-select',
     'mood-build-btn',
     'mood-feedback',
+    'session-btn',
+    'session-modal',
+    'session-modal-title',
+    'session-close-btn',
+    'session-auth-view',
+    'session-auth-lead',
+    'auth-method-tabs',
+    'auth-method-email',
+    'auth-method-session',
+    'auth-tab-login',
+    'auth-tab-register',
+    'session-auth-form',
+    'auth-email-field',
+    'auth-email',
+    'auth-email-hint',
+    'auth-session-id-field',
+    'auth-session-id',
+    'generate-session-id-btn',
+    'auth-password',
+    'toggle-password-btn',
+    'auth-confirm-row',
+    'auth-password-confirm',
+    'auth-confirm-banner',
+    'auth-confirm-title',
+    'auth-confirm-body',
+    'auth-submit-btn',
+    'auth-back-to-active-btn',
+    'session-active-view',
+    'active-session-kicker',
+    'active-session-id-label',
+    'active-session-watching-count',
+    'active-session-watched-count',
+    'active-session-avg-rating',
+    'session-watch-region',
+    'session-logout-btn',
+    'session-switch-btn',
+    'session-feedback',
+    'dossier-session-name',
+    'dossier-watching-count',
+    'dossier-watched-count',
+    'dossier-avg-rating',
+    'dossier-eligible-count',
+    'open-session-drawer-btn',
+    'restore-all-watched-btn',
+    'room-nav-btn',
+    'room-nav-dot',
+    'room-nav-label',
+    'room-nav-badge',
+    'live-room-bar',
+    'room-role-badge',
+    'room-code-badge',
+    'room-conn-badge',
+    'room-viewers-pill',
+    'room-presence-chips',
+    'room-copy-link-btn',
+    'room-manage-btn',
+    'room-leave-btn',
+    'room-modal',
+    'room-close-btn',
+    'room-lobby-view',
+    'room-tab-create',
+    'room-tab-join',
+    'room-create-panel',
+    'room-create-form',
+    'room-host-name-input',
+    'room-create-submit-btn',
+    'room-join-panel',
+    'room-join-form',
+    'room-join-code-input',
+    'room-guest-name-input',
+    'room-join-submit-btn',
+    'room-active-view',
+    'room-active-role-kicker',
+    'room-active-code-label',
+    'room-invite-url-label',
+    'room-modal-copy-btn',
+    'room-active-viewers-count',
+    'room-modal-members-list',
+    'room-modal-leave-btn',
+    'room-feedback',
+    'toast-banner',
+    'program-watch-btn',
   ]) {
     getOrCreateEl(
       id,
-      id.includes('input') || id === 'filter-search' ? 'input' : id.includes('form') ? 'form' : 'div',
+      id.includes('input') || id === 'filter-search' || id === 'auth-email' || id === 'auth-session-id' || id === 'auth-password' || id === 'auth-password-confirm'
+        ? 'input'
+        : id.includes('form')
+          ? 'form'
+          : id.endsWith('-btn') || id.startsWith('auth-tab-') || id.startsWith('auth-method-') || id.startsWith('room-tab-')
+            ? 'button'
+            : 'div',
     );
   }
-  getOrCreateEl('subcategory-popover').hidden = true;
-  getOrCreateEl('mood-banner').hidden = true;
-  getOrCreateEl('knockout-hud').hidden = true;
-  getOrCreateEl('winner-media-card').hidden = true;
+  for (const hiddenId of [
+    'subcategory-popover',
+    'mood-banner',
+    'knockout-hud',
+    'winner-media-card',
+    'winner-signin-btn',
+    'winner-rating-box',
+    'auth-method-tabs',
+    'auth-email-field',
+    'auth-confirm-row',
+    'auth-confirm-banner',
+    'session-active-view',
+    'live-room-bar',
+    'room-nav-dot',
+    'room-nav-badge',
+    'room-join-panel',
+    'room-active-view',
+    'toast-banner',
+  ]) {
+    getOrCreateEl(hiddenId).hidden = true;
+  }
+
+  for (const typeKey of ['movie', 'tv', 'anime_series', 'anime_movie', 'other']) {
+    const b = createMockElement(`pool-${typeKey}`, 'button');
+    b.dataset.type = typeKey;
+    b._onFocus = (targetEl) => { doc.activeElement = targetEl; };
+    byId.set(b.id, b);
+    byId.get('filter-pools').append(b);
+  }
+  for (const tierKey of ['underrated', 'essential']) {
+    const b = createMockElement(`tier-${tierKey}`, 'button');
+    b.dataset.tier = tierKey;
+    b._onFocus = (targetEl) => { doc.activeElement = targetEl; };
+    byId.set(b.id, b);
+    byId.get('filter-tiers').append(b);
+  }
 
   for (const dec of ['all', 'pre90s', '90s', '00s', '10s', '20s']) {
     const b = createMockElement(`decade-${dec}`, 'button');
@@ -265,8 +463,15 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
     setTimeout,
     clearTimeout,
     setInterval: (fn) => {
-      intervalCallbacks.push(fn);
-      return intervalCallbacks.length;
+      const entry = { fn, active: true };
+      intervalEntries.push(entry);
+      return intervalEntries.length;
+    },
+    clearInterval: (id) => {
+      const idx = Number(id) - 1;
+      if (idx >= 0 && intervalEntries[idx]) {
+        intervalEntries[idx].active = false;
+      }
     },
     localStorage: {
       getItem: () => null,
@@ -278,9 +483,40 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
       origin: 'http://127.0.0.1:3000',
       pathname: '/',
       search: initialLocationSearch,
-      href: `http://127.0.0.1:3000/${initialLocationSearch}`,
+      hash: initialLocationHash,
+      href: `http://127.0.0.1:3000/${initialLocationSearch}${initialLocationHash}`,
     },
-    fetch: async (url, options = {}) => onFetch(url, options, { initialCatalog, initialRecs }),
+    history: {
+      replaceState: (_state, _title, nextUrl) => {
+        historyReplaceCalls.push(String(nextUrl || '/'));
+        const raw = String(nextUrl || '/');
+        const hashIdx = raw.indexOf('#');
+        const pathAndSearch = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+        const nextHash = hashIdx >= 0 ? raw.slice(hashIdx) : '';
+        const qIdx = pathAndSearch.indexOf('?');
+        sandbox.location.pathname = qIdx >= 0 ? (pathAndSearch.slice(0, qIdx) || '/') : (pathAndSearch || '/');
+        sandbox.location.search = qIdx >= 0 ? pathAndSearch.slice(qIdx) : '';
+        sandbox.location.hash = nextHash;
+        sandbox.location.href = `http://127.0.0.1:3000${raw}`;
+      },
+    },
+    ...(WebSocketImpl ? { WebSocket: WebSocketImpl } : {}),
+    fetch: async (url, options = {}) => {
+      const res = await onFetch(url, options, { initialCatalog, initialRecs });
+      if (url === '/api/config' && res && res.status === 404) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            supabaseConfigured: false,
+            supabaseUrl: '',
+            realtimeWsUrl: '',
+            supabasePublishableKey: '',
+          }),
+        };
+      }
+      return res;
+    },
     CR: {
       createWheel: () => ({
         setSlices(slices) {
@@ -329,13 +565,22 @@ function bootApp({ initialCatalog, initialRecs, onFetch, initialLocationSearch =
   };
   sandbox.window = sandbox;
 
+  const realtimePath = path.resolve('public/realtime.js');
+  if (fs.existsSync(realtimePath)) {
+    const realtimeSource = fs.readFileSync(realtimePath, 'utf8');
+    vm.runInNewContext(realtimeSource, sandbox, { filename: 'public/realtime.js' });
+  }
   const source = fs.readFileSync(path.resolve('public/app.js'), 'utf8');
   vm.runInNewContext(source, sandbox, { filename: 'public/app.js' });
 
   return {
     byId,
     doc,
-    intervalCallbacks,
+    sandbox,
+    historyReplaceCalls,
+    get intervalCallbacks() {
+      return intervalEntries.filter((entry) => entry.active).map((entry) => entry.fn);
+    },
     setSpinning(val) {
       wheelIsSpinning = val;
     },
@@ -431,6 +676,29 @@ describe('public/app.js frontend guards', () => {
             json: async () => ({ removed: true, serverNow: Date.now() }),
           };
         }
+        if (url === '/api/region') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              region: 'GB',
+              authMode: 'supabase',
+              session: {
+                id: 'cinephile@example.com',
+                email: 'cinephile@example.com',
+                authProvider: 'supabase',
+                region: 'GB',
+                activeQueue: [],
+                archived: [],
+              },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/logout') {
+          completed = false;
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
+        }
         if (url === '/api/sessions/me') {
           return { ok: true, status: 200, json: async () => ({ authenticated: false, session: null, serverNow: Date.now() }) };
         }
@@ -499,6 +767,29 @@ describe('public/app.js frontend guards', () => {
             }),
           };
         }
+        if (url === '/api/region') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              region: 'GB',
+              authMode: 'supabase',
+              session: {
+                id: 'cinephile@example.com',
+                email: 'cinephile@example.com',
+                authProvider: 'supabase',
+                region: 'GB',
+                activeQueue: [],
+                archived: [],
+              },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/logout') {
+          completed = false;
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
+        }
         if (url === '/api/sessions/me') {
           return { ok: true, status: 200, json: async () => ({ authenticated: false, session: null, serverNow: Date.now() }) };
         }
@@ -554,6 +845,29 @@ describe('public/app.js frontend guards', () => {
         }
         if (url === '/api/spin') {
           return { ok: true, status: 200, json: async () => ({ selected: items[0], stateless: true, serverNow: Date.now() }) };
+        }
+        if (url === '/api/region') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              region: 'GB',
+              authMode: 'supabase',
+              session: {
+                id: 'cinephile@example.com',
+                email: 'cinephile@example.com',
+                authProvider: 'supabase',
+                region: 'GB',
+                activeQueue: [],
+                archived: [],
+              },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/logout') {
+          completed = false;
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
         }
         if (url === '/api/sessions/me') {
           return { ok: true, status: 200, json: async () => ({ authenticated: false, session: null, serverNow: Date.now() }) };
@@ -647,6 +961,29 @@ describe('public/app.js frontend guards', () => {
         }
         if (url === '/api/recommendations') {
           return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
+        }
+        if (url === '/api/region') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              region: 'GB',
+              authMode: 'supabase',
+              session: {
+                id: 'cinephile@example.com',
+                email: 'cinephile@example.com',
+                authProvider: 'supabase',
+                region: 'GB',
+                activeQueue: [],
+                archived: [],
+              },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/logout') {
+          completed = false;
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
         }
         if (url === '/api/sessions/me') {
           return { ok: true, status: 200, json: async () => ({ authenticated: false, session: null, serverNow: Date.now() }) };
@@ -742,5 +1079,723 @@ describe('public/app.js frontend guards', () => {
     await appHarness.byId.get('mood-exit-btn').dispatch('click');
     assert.equal(appHarness.byId.get('mood-banner').hidden, true);
     assert.equal(appHarness.getWheelSlices().length, 0);
+  });
+
+  it('completes #access_token email confirmation hash, scrubs URL hash, and signs in cleanly', async () => {
+    const baseItem = {
+      id: '001',
+      title: 'Beyond the Infinite Two Minutes',
+      year: '2020',
+      language: 'Japanese',
+      type: 'movie',
+      tier: 'underrated',
+      subcategory: 'Sci-Fi',
+      synopsis: 'Time loop film.',
+    };
+    const fetchCalls = [];
+    let completed = false;
+
+    const appHarness = bootApp({
+      initialLocationHash: '#access_token=abc&refresh_token=def&expires_in=3600&type=signup',
+      onFetch: async (url, options = {}) => {
+        const body = options.body ? JSON.parse(options.body) : null;
+        fetchCalls.push({ url, method: options.method || 'GET', body });
+        if (url === '/api/config') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              supabaseConfigured: true,
+              supabaseUrl: 'https://proj.supabase.co',
+              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
+              supabasePublishableKey: 'sb_publishable_test',
+            }),
+          };
+        }
+        if (url === '/api/catalog') {
+          return { ok: true, status: 200, json: async () => ({ items: [baseItem], recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
+        }
+        if (url === '/api/recommendations') {
+          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
+        }
+        if (url === '/api/supabase-auth/complete') {
+          completed = true;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              authenticated: true,
+              authMode: 'supabase',
+              user: { id: 'user-1', email: 'cinephile@example.com' },
+              supabaseUser: { id: 'user-1', email: 'cinephile@example.com' },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/region') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              region: 'GB',
+              authMode: 'supabase',
+              session: {
+                id: 'cinephile@example.com',
+                email: 'cinephile@example.com',
+                authProvider: 'supabase',
+                region: 'GB',
+                activeQueue: [],
+                archived: [],
+              },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/logout') {
+          completed = false;
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
+        }
+        if (url === '/api/sessions/me') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              completed
+                ? {
+                    authenticated: true,
+                    authMode: 'supabase',
+                    supabaseUser: { id: 'user-1', email: 'cinephile@example.com' },
+                    region: 'IN',
+                    session: {
+                      id: 'cinephile@example.com',
+                      email: 'cinephile@example.com',
+                      authProvider: 'supabase',
+                      region: 'IN',
+                      activeQueue: [],
+                      archived: [],
+                    },
+                    serverNow: Date.now(),
+                  }
+                : { authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() },
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    const completeCall = fetchCalls.find((c) => c.url === '/api/supabase-auth/complete');
+    assert.ok(completeCall, 'expected POST /api/supabase-auth/complete');
+    assert.equal(completeCall.body.accessToken, 'abc');
+    assert.equal(completeCall.body.refreshToken, 'def');
+    assert.equal(completeCall.body.expiresIn, 3600);
+    assert.equal(appHarness.sandbox.location.hash, '');
+    assert.ok(appHarness.historyReplaceCalls.length >= 1);
+    assert.match(appHarness.byId.get('session-btn').textContent, /cinephile@example\.com/);
+    assert.match(appHarness.byId.get('dossier-session-name').textContent, /cinephile@example\.com/);
+    assert.equal(appHarness.sandbox.CR.app.getSessionState().authMode, 'supabase');
+
+    // Active session view displays Supabase email, syncs watch region via POST /api/region, and signs out
+    await appHarness.byId.get('session-btn').dispatch('click');
+    assert.equal(appHarness.byId.get('session-active-view').hidden, false);
+    assert.equal(appHarness.byId.get('active-session-id-label').textContent, 'cinephile@example.com');
+    appHarness.byId.get('session-watch-region').value = 'GB';
+    await appHarness.byId.get('session-watch-region').dispatch('change');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(fetchCalls.some((c) => c.url === '/api/region' && c.body?.region === 'GB'));
+
+    await appHarness.byId.get('session-logout-btn').dispatch('click');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(fetchCalls.some((c) => c.url === '/api/supabase-auth/logout'));
+    assert.equal(appHarness.sandbox.CR.app.getSessionState().authenticated, false);
+  });
+
+  it('exposes dual auth methods in #session-modal and keeps UI signed-out on confirmation_required signup', async () => {
+    const baseItem = {
+      id: '001',
+      title: 'Base Film',
+      year: '2020',
+      language: 'English',
+      type: 'movie',
+      tier: 'underrated',
+      subcategory: 'Sci-Fi',
+      synopsis: 'Synopsis.',
+    };
+    const fetchCalls = [];
+
+    const appHarness = bootApp({
+      onFetch: async (url, options = {}) => {
+        const body = options.body ? JSON.parse(options.body) : null;
+        fetchCalls.push({ url, body });
+        if (url === '/api/config') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              supabaseConfigured: true,
+              supabaseUrl: 'https://proj.supabase.co',
+              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
+              supabasePublishableKey: 'sb_publishable_test',
+            }),
+          };
+        }
+        if (url === '/api/catalog') {
+          return { ok: true, status: 200, json: async () => ({ items: [baseItem], recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
+        }
+        if (url === '/api/recommendations') {
+          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
+        }
+        if (url === '/api/region') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              region: 'GB',
+              authMode: 'supabase',
+              session: {
+                id: 'cinephile@example.com',
+                email: 'cinephile@example.com',
+                authProvider: 'supabase',
+                region: 'GB',
+                activeQueue: [],
+                archived: [],
+              },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/logout') {
+          completed = false;
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
+        }
+        if (url === '/api/sessions/me') {
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() }) };
+        }
+        if (url === '/api/supabase-auth/signup') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              status: 'confirmation_required',
+              authenticated: false,
+              pendingEmailConfirmation: true,
+              email: 'newbie@example.com',
+              user: null,
+              message: 'Check your email to confirm your account, then sign in.',
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    await appHarness.byId.get('session-btn').dispatch('click');
+    assert.equal(appHarness.byId.get('session-modal').open, true);
+    assert.equal(appHarness.byId.get('auth-method-tabs').hidden, false);
+    assert.equal(appHarness.byId.get('auth-method-email').classList.contains('is-active'), true);
+    assert.equal(appHarness.byId.get('auth-email-field').hidden, false);
+    assert.equal(appHarness.byId.get('auth-session-id-field').hidden, true);
+
+    // Toggle to Private Session ID and back to Email Account
+    await appHarness.byId.get('auth-method-session').dispatch('click');
+    assert.equal(appHarness.byId.get('auth-email-field').hidden, true);
+    assert.equal(appHarness.byId.get('auth-session-id-field').hidden, false);
+
+    await appHarness.byId.get('auth-method-email').dispatch('click');
+    await appHarness.byId.get('auth-tab-register').dispatch('click');
+    appHarness.byId.get('auth-email').value = 'newbie@example.com';
+    appHarness.byId.get('auth-password').value = 'securePass99';
+    appHarness.byId.get('auth-password-confirm').value = 'securePass99';
+    await appHarness.byId.get('session-auth-form').dispatch('submit');
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.ok(fetchCalls.some((c) => c.url === '/api/supabase-auth/signup' && c.body.email === 'newbie@example.com'));
+    assert.equal(appHarness.byId.get('auth-confirm-banner').hidden, false);
+    assert.match(appHarness.byId.get('auth-confirm-body').textContent, /confirm/i);
+    assert.equal(appHarness.byId.get('session-modal').open, true);
+    assert.equal(appHarness.sandbox.CR.app.getSessionState().authenticated, false);
+    assert.equal(appHarness.byId.get('dossier-session-name').textContent, 'Guest Mode (Signed Out)');
+  });
+
+  it('locks Guest room controls on ?room=CODE, animates spin_started, and auto-opens Guest-safe #winner-modal without Restore to Reel', async () => {
+    const items = [
+      { id: '001', title: 'Room Pick Alpha', year: '2020', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Sci-Fi', synopsis: 'First.' },
+      { id: '002', title: 'Room Pick Beta', year: '2021', language: 'Japanese', type: 'movie', tier: 'essential', subcategory: 'Sci-Fi', synopsis: 'Second.' },
+    ];
+    const MockWS = createMockWebSocketClass();
+    const fetchCalls = [];
+    let authenticatedGuest = false;
+    let personalSession = {
+      id: 'viewer@example.com',
+      email: 'viewer@example.com',
+      authProvider: 'supabase',
+      region: 'US',
+      activeQueue: [],
+      archived: [],
+    };
+
+    let currentRoomSnapshot = {
+      code: 'K7M9PQ',
+      hostName: 'Director',
+      topic: 'cr-room-k7m9pq-abc123',
+      filters: { pool: 'all', types: ['movie'], tiers: ['underrated', 'essential'], subcategory: 'all', decade: 'all', language: 'all', search: '', recommendedOnly: false, wheelMode: 'sample', wheelScope: 'all' },
+      activeSpin: null,
+      knockout: null,
+      version: 1,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 86_400_000,
+      isHost: false,
+    };
+
+    const appHarness = bootApp({
+      initialLocationSearch: '?room=K7M9PQ',
+      WebSocketImpl: MockWS,
+      onFetch: async (url, options = {}) => {
+        const body = options.body ? JSON.parse(options.body) : null;
+        fetchCalls.push({ url, method: options.method || 'GET', body });
+        if (url === '/api/config') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              supabaseConfigured: true,
+              supabaseUrl: 'https://proj.supabase.co',
+              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
+              supabasePublishableKey: 'sb_publishable_test',
+            }),
+          };
+        }
+        if (url === '/api/catalog') {
+          return { ok: true, status: 200, json: async () => ({ items, recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
+        }
+        if (url === '/api/recommendations') {
+          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
+        }
+        if (url === '/api/region') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              region: 'GB',
+              authMode: 'supabase',
+              session: {
+                id: 'cinephile@example.com',
+                email: 'cinephile@example.com',
+                authProvider: 'supabase',
+                region: 'GB',
+                activeQueue: [],
+                archived: [],
+              },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/logout') {
+          completed = false;
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
+        }
+        if (url === '/api/sessions/me') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              authenticatedGuest
+                ? { authenticated: true, authMode: 'supabase', supabaseUser: { id: 'u-guest', email: 'viewer@example.com' }, session: personalSession, region: 'US', serverNow: Date.now() }
+                : { authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() },
+          };
+        }
+        if (url === '/api/rooms/K7M9PQ') {
+          return { ok: true, status: 200, json: async () => ({ room: currentRoomSnapshot, serverNow: Date.now() }) };
+        }
+        if (String(url).startsWith('/api/where-to-watch')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              id: '002',
+              region: 'US',
+              mode: 'tmdb_plus_links',
+              tmdb: { justWatchUrl: null, flatrate: [{ id: 8, name: 'Netflix' }], free: [], ads: [], rent: [], buy: [] },
+              links: [{ label: 'JustWatch', url: 'https://www.justwatch.com/us/search?q=Room' }],
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/login') {
+          authenticatedGuest = true;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              authenticated: true,
+              authMode: 'supabase',
+              user: { id: 'u-guest', email: 'viewer@example.com' },
+              supabaseUser: { id: 'u-guest', email: 'viewer@example.com' },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/sessions/select') {
+          personalSession = {
+            ...personalSession,
+            activeQueue: [{ id: body.id, selectedAt: Date.now(), expiresAt: Date.now() + 86_400_000 }],
+          };
+          return { ok: true, status: 200, json: async () => ({ session: personalSession, serverNow: Date.now() }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Guest HUD & Host-only control locks
+    assert.equal(appHarness.byId.get('live-room-bar').hidden, false);
+    assert.match(appHarness.byId.get('room-code-badge').textContent, /K7M9PQ/);
+    assert.match(appHarness.byId.get('room-role-badge').textContent, /Guest/i);
+    assert.equal(appHarness.byId.get('spin-btn').disabled, true);
+    assert.equal(appHarness.byId.get('reshuffle-btn').disabled, true);
+    assert.equal(appHarness.byId.get('mode-sample-btn').disabled, true);
+    assert.equal(appHarness.byId.get('mode-full-btn').disabled, true);
+    assert.equal(appHarness.byId.get('mode-knockout-btn').disabled, true);
+    assert.equal(appHarness.byId.get('mood-builder-btn').disabled, true);
+    assert.equal(appHarness.byId.get('reset-filters-btn').disabled, true);
+    assert.equal(appHarness.byId.get('filter-search').disabled, true);
+    assert.equal(appHarness.byId.get('subcategory-trigger-btn').disabled, true);
+    assert.equal(appHarness.byId.get('decade-90s').disabled, true);
+    assert.equal(appHarness.byId.get('lang-english').disabled, true);
+    assert.equal(appHarness.byId.get('program-watch-btn').disabled, false);
+
+    // Realtime WS joined; simulate spin_started broadcast
+    assert.equal(MockWS.instances.length, 1);
+    const ws = MockWS.instances[0];
+    ws.triggerOpen();
+    const joinFrame = ws.sentFrames.find((f) => f.event === 'phx_join');
+    assert.ok(joinFrame);
+    ws.triggerMessage({ topic: joinFrame.topic, event: 'phx_reply', ref: joinFrame.ref, payload: { status: 'ok', response: {} } });
+
+    ws.triggerMessage({
+      topic: joinFrame.topic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'spin_started',
+        payload: {
+          code: 'K7M9PQ',
+          version: 2,
+          spin: {
+            spinId: 'spin-101',
+            id: '002',
+            selected: items[1],
+            winnerIndex: 1,
+            sliceIds: ['001', '002'],
+          },
+          room: { ...currentRoomSnapshot, version: 2 },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(appHarness.getSpinCalls(), 1);
+    assert.equal(appHarness.byId.get('winner-modal').open, true);
+    assert.match(appHarness.byId.get('winner-modal-title').textContent, /Room Pick Beta/);
+    // Anonymous Guest sees Sign In to Save Pick, NEVER Restore to Reel
+    assert.equal(appHarness.byId.get('winner-signin-btn').hidden, false);
+    assert.match(appHarness.byId.get('winner-signin-btn').textContent, /Sign In to Save Pick/);
+    assert.equal(appHarness.byId.get('winner-keep-btn').hidden, true);
+    assert.equal(appHarness.byId.get('winner-watched-btn').hidden, true);
+    assert.equal(appHarness.byId.get('winner-restore-btn').hidden, true);
+
+    // Clicking Sign In to Save Pick opens #session-modal, signs in, and saves pick '002' personally
+    await appHarness.byId.get('winner-signin-btn').dispatch('click');
+    assert.equal(appHarness.byId.get('session-modal').open, true);
+    appHarness.byId.get('auth-email').value = 'viewer@example.com';
+    appHarness.byId.get('auth-password').value = 'password123';
+    await appHarness.byId.get('session-auth-form').dispatch('submit');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(fetchCalls.some((c) => c.url === '/api/sessions/select' && c.body?.id === '002'));
+
+    // Guest keyboard shortcuts Space/R are locked out in Watch Room
+    appHarness.resetSetSlicesCalls();
+    await appHarness.doc.dispatch('keydown', { key: 'r' });
+    await appHarness.doc.dispatch('keydown', { key: ' ', code: 'Space' });
+    assert.equal(appHarness.getSetSlicesCalls(), 0);
+    assert.equal(appHarness.getSpinCalls(), 1);
+
+    // Next spin settled for SIGNED-IN Guest via reconnect GET /api/rooms/K7M9PQ catch-up
+    currentRoomSnapshot = {
+      ...currentRoomSnapshot,
+      version: 3,
+      activeSpin: {
+        spinId: 'spin-102',
+        id: '001',
+        selected: items[0],
+        winnerIndex: 0,
+        sliceIds: ['001', '002'],
+      },
+    };
+    ws.triggerClose();
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal(MockWS.instances.length, 2);
+    const reconnectedWs = MockWS.instances[1];
+    reconnectedWs.triggerOpen();
+    const reconJoin = reconnectedWs.sentFrames.find((f) => f.event === 'phx_join');
+    reconnectedWs.triggerMessage({ topic: reconJoin.topic, event: 'phx_reply', ref: reconJoin.ref, payload: { status: 'ok', response: {} } });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(appHarness.getSpinCalls(), 2);
+    assert.equal(appHarness.byId.get('winner-modal').open, true);
+    assert.equal(appHarness.byId.get('winner-keep-btn').hidden, false);
+    assert.match(appHarness.byId.get('winner-keep-btn').textContent, /Save to My Watching \(24h\)/);
+    assert.equal(appHarness.byId.get('winner-watched-btn').hidden, false);
+    assert.equal(appHarness.byId.get('winner-signin-btn').hidden, true);
+    assert.equal(appHarness.byId.get('winner-restore-btn').hidden, true);
+
+    await appHarness.byId.get('winner-keep-btn').dispatch('click');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(fetchCalls.some((c) => c.url === '/api/sessions/select' && c.body?.id === '001'));
+  });
+
+  it('sends Phoenix phx_join & heartbeat as Host and settles Guest #winner-modal on knockout_updated champion', async () => {
+    const items = [
+      { id: '001', title: 'KO Alpha', year: '2020', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Sci-Fi', synopsis: 'A.' },
+      { id: '002', title: 'KO Beta', year: '2021', language: 'English', type: 'movie', tier: 'essential', subcategory: 'Sci-Fi', synopsis: 'B.' },
+    ];
+
+    // 1. Host creates a room -> verifies WebSocket URL, phx_join topic/config, heartbeat, and presence
+    const HostWS = createMockWebSocketClass();
+    const hostRoom = {
+      code: 'H8N3RT',
+      hostName: 'HostOne',
+      topic: 'cr-room-h8n3rt-9988',
+      filters: { pool: 'all', types: ['movie'], tiers: ['underrated', 'essential'], subcategory: 'all', decade: 'all', language: 'all', search: '', recommendedOnly: false },
+      activeSpin: null,
+      knockout: null,
+      version: 1,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 86_400_000,
+      isHost: true,
+    };
+
+    const hostHarness = bootApp({
+      WebSocketImpl: HostWS,
+      onFetch: async (url) => {
+        if (url === '/api/config') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              supabaseConfigured: true,
+              supabaseUrl: 'https://proj.supabase.co',
+              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
+              supabasePublishableKey: 'sb_publishable_test',
+            }),
+          };
+        }
+        if (url === '/api/catalog') {
+          return { ok: true, status: 200, json: async () => ({ items, recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
+        }
+        if (url === '/api/recommendations') {
+          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
+        }
+        if (url === '/api/region') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              region: 'GB',
+              authMode: 'supabase',
+              session: {
+                id: 'cinephile@example.com',
+                email: 'cinephile@example.com',
+                authProvider: 'supabase',
+                region: 'GB',
+                activeQueue: [],
+                archived: [],
+              },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/logout') {
+          completed = false;
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
+        }
+        if (url === '/api/sessions/me') {
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() }) };
+        }
+        if (url === '/api/rooms') {
+          return { ok: true, status: 201, json: async () => ({ room: hostRoom, shareUrl: '/?room=H8N3RT', serverNow: Date.now() }) };
+        }
+        if (url === '/api/rooms/H8N3RT') {
+          return { ok: true, status: 200, json: async () => ({ room: hostRoom, serverNow: Date.now() }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    await hostHarness.byId.get('room-nav-btn').dispatch('click');
+    assert.equal(hostHarness.byId.get('room-modal').open, true);
+    hostHarness.byId.get('room-host-name-input').value = 'HostOne';
+    await hostHarness.byId.get('room-create-form').dispatch('submit');
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(HostWS.instances.length, 1);
+    const hws = HostWS.instances[0];
+    assert.equal(hws.url, 'wss://proj.supabase.co/realtime/v1/websocket?apikey=sb_publishable_test&vsn=1.0.0');
+    hws.triggerOpen();
+
+    const joinFrame = hws.sentFrames.find((f) => f.event === 'phx_join');
+    assert.ok(joinFrame);
+    assert.equal(joinFrame.topic, 'realtime:cr-room-h8n3rt-9988');
+    assert.equal(joinFrame.payload.config.broadcast.self, true);
+    assert.equal(joinFrame.payload.config.broadcast.ack, false);
+    assert.ok(joinFrame.payload.config.presence.key);
+
+    for (const cb of hostHarness.intervalCallbacks) cb();
+    const hbFrame = hws.sentFrames.find((f) => f.topic === 'phoenix' && f.event === 'heartbeat');
+    assert.ok(hbFrame, 'expected Phoenix heartbeat frame');
+
+    // Presence state + presence_diff joins/leaves update viewer pill deterministically
+    hws.triggerMessage({
+      topic: joinFrame.topic,
+      event: 'presence_state',
+      payload: {
+        host1: { metas: [{ phx_ref: 'r1', name: 'HostOne', isHost: true, role: 'host' }] },
+        guest1: { metas: [{ phx_ref: 'r2', name: 'Maya', isHost: false, role: 'guest' }] },
+      },
+    });
+    assert.match(hostHarness.byId.get('room-viewers-pill').textContent, /2/);
+    hws.triggerMessage({
+      topic: joinFrame.topic,
+      event: 'presence_diff',
+      payload: {
+        joins: { guest2: { metas: [{ phx_ref: 'r3', name: 'Sam', isHost: false, role: 'guest' }] } },
+        leaves: { guest1: { metas: [{ phx_ref: 'r2' }] } },
+      },
+    });
+    assert.match(hostHarness.byId.get('room-viewers-pill').textContent, /2/);
+
+    // 2. Guest joins via full ?room= invite link in #room-modal and receives knockout_updated champion
+    const GuestWS = createMockWebSocketClass();
+    const guestRoom = { ...hostRoom, isHost: false };
+    const guestHarness = bootApp({
+      WebSocketImpl: GuestWS,
+      onFetch: async (url) => {
+        if (url === '/api/config') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              supabaseConfigured: true,
+              supabaseUrl: 'https://proj.supabase.co',
+              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
+              supabasePublishableKey: 'sb_publishable_test',
+            }),
+          };
+        }
+        if (url === '/api/catalog') {
+          return { ok: true, status: 200, json: async () => ({ items, recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
+        }
+        if (url === '/api/recommendations') {
+          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
+        }
+        if (url === '/api/region') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              region: 'GB',
+              authMode: 'supabase',
+              session: {
+                id: 'cinephile@example.com',
+                email: 'cinephile@example.com',
+                authProvider: 'supabase',
+                region: 'GB',
+                activeQueue: [],
+                archived: [],
+              },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (url === '/api/supabase-auth/logout') {
+          completed = false;
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
+        }
+        if (url === '/api/sessions/me') {
+          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() }) };
+        }
+        if (url === '/api/rooms/H8N3RT') {
+          return { ok: true, status: 200, json: async () => ({ room: guestRoom, serverNow: Date.now() }) };
+        }
+        if (String(url).startsWith('/api/where-to-watch')) {
+          return { ok: true, status: 200, json: async () => ({ id: '002', region: 'US', mode: 'links_only', tmdb: null, links: [{ label: 'JustWatch', url: 'https://www.justwatch.com/us/search?q=KO' }] }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    await guestHarness.byId.get('room-nav-btn').dispatch('click');
+    await guestHarness.byId.get('room-tab-join').dispatch('click');
+    guestHarness.byId.get('room-join-code-input').value = 'https://cinema.example.com/?room=h8n3rt';
+    guestHarness.byId.get('room-guest-name-input').value = 'Maya';
+    await guestHarness.byId.get('room-join-form').dispatch('submit');
+    await new Promise((r) => setTimeout(r, 25));
+
+    const gws = GuestWS.instances[0];
+    gws.triggerOpen();
+    const gJoin = gws.sentFrames.find((f) => f.event === 'phx_join');
+    gws.triggerMessage({ topic: gJoin.topic, event: 'phx_reply', ref: gJoin.ref, payload: { status: 'ok', response: {} } });
+
+    gws.triggerMessage({
+      topic: gJoin.topic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'knockout_updated',
+        payload: {
+          code: 'H8N3RT',
+          action: 'round',
+          knockout: {
+            status: 'completed',
+            round: 1,
+            order: items,
+            pool: [items[1]],
+            eliminated: [items[0]],
+            eliminatedIds: ['001'],
+            champion: items[1],
+            championId: '002',
+            lastEliminated: items[0],
+            lastEliminatedIndex: 0,
+            updatedAt: Date.now(),
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(guestHarness.getLastStageView().view, 'contact');
+    assert.equal(guestHarness.getLastStageView().payload.championId, '002');
+    assert.equal(guestHarness.byId.get('winner-modal').open, true);
+    assert.match(guestHarness.byId.get('winner-kicker').textContent, /KNOCKOUT CHAMPION/);
+    assert.match(guestHarness.byId.get('winner-modal-title').textContent, /KO Beta/);
+    assert.equal(guestHarness.byId.get('winner-signin-btn').hidden, false);
+    assert.equal(guestHarness.byId.get('winner-restore-btn').hidden, true);
+
+    // Incoming room_closed cleans up Guest HUD and unlocks controls
+    gws.triggerMessage({
+      topic: gJoin.topic,
+      event: 'broadcast',
+      payload: { type: 'broadcast', event: 'room_closed', payload: { code: 'H8N3RT' } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(guestHarness.byId.get('live-room-bar').hidden, true);
+    assert.equal(guestHarness.byId.get('spin-btn').disabled, false);
   });
 });

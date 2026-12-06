@@ -87,6 +87,16 @@
           <span class="nav-count-badge tabular" id="add-movie-pending-badge" hidden>0/5</span>
         </button>
 
+        <button type="button" class="room-nav-btn" id="room-nav-btn" aria-haspopup="dialog" title="Host or join a synchronized live Watch Room">
+          <span class="room-live-dot" id="room-nav-dot" aria-hidden="true" hidden></span>
+          <svg class="room-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="5" width="19" height="13" rx="2.5"/>
+            <path d="M8 21h8M12 18v3"/>
+          </svg>
+          <span class="room-nav-label" id="room-nav-label">Watch Room</span>
+          <span class="nav-count-badge tabular" id="room-nav-badge" hidden>0</span>
+        </button>
+
         <button type="button" class="session-btn" id="session-btn" aria-haspopup="dialog">
           <svg class="session-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="8.5" r="3.5"/>
@@ -153,6 +163,21 @@
           <button type="button" class="pill-mini" data-language="english" aria-pressed="false">English</button>
           <button type="button" class="pill-mini" data-language="subtitled" aria-pressed="false">Subtitled</button>
         </div>
+      </div>
+    </section>
+
+    <section class="live-room-bar" id="live-room-bar" aria-label="Live watch room status" hidden>
+      <div class="live-room-meta">
+        <span class="room-role-badge" id="room-role-badge">Host Controlling</span>
+        <span class="room-code-pill tabular" id="room-code-badge">LIVE · —</span>
+        <span class="room-conn-badge" id="room-conn-badge">Connecting…</span>
+        <span class="room-viewers-pill tabular" id="room-viewers-pill">1 watching</span>
+      </div>
+      <ul class="room-presence-chips" id="room-presence-chips" aria-label="Connected viewers"></ul>
+      <div class="live-room-actions">
+        <button type="button" class="btn-outline stage-banner-exit" id="room-copy-link-btn">Copy Invite Link</button>
+        <button type="button" class="btn-outline stage-banner-exit" id="room-manage-btn">Room Info</button>
+        <button type="button" class="btn-outline stage-banner-exit room-leave-btn" id="room-leave-btn">Leave Room</button>
       </div>
     </section>
 
@@ -452,15 +477,31 @@
       </header>
 
       <div id="session-auth-view">
-        <p class="dialog-lead">Sign in or create a private Session ID with a password to store your isolated 24-hour watchlist, watched history, and ratings.</p>
+        <p class="dialog-lead" id="session-auth-lead">Sign in or create a private Session ID with a password to store your isolated 24-hour watchlist, watched history, and ratings.</p>
+
+        <div class="auth-tabs auth-method-tabs" id="auth-method-tabs" role="group" aria-label="Authentication method" hidden>
+          <button type="button" class="auth-tab is-active" id="auth-method-email" aria-pressed="true">Email Account</button>
+          <button type="button" class="auth-tab" id="auth-method-session" aria-pressed="false">Private Session ID</button>
+        </div>
 
         <div class="auth-tabs" role="group" aria-label="Session authentication mode">
           <button type="button" class="auth-tab is-active" id="auth-tab-login" aria-pressed="true">Sign In</button>
           <button type="button" class="auth-tab" id="auth-tab-register" aria-pressed="false">Create Session</button>
         </div>
 
+        <div class="auth-confirm-banner" id="auth-confirm-banner" role="status" aria-live="polite" hidden>
+          <strong class="auth-confirm-title" id="auth-confirm-title">Confirm your email address</strong>
+          <p class="auth-confirm-body" id="auth-confirm-body"></p>
+        </div>
+
         <form class="auth-form" id="session-auth-form" novalidate>
-          <div class="auth-field">
+          <div class="auth-field" id="auth-email-field" hidden>
+            <label class="auth-label" for="auth-email">Email Address</label>
+            <input type="email" id="auth-email" class="dialog-input" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" placeholder="you@example.com">
+            <p class="auth-hint" id="auth-email-hint">Your 24-hour watchlist, ratings, and watch region sync privately to your account.</p>
+          </div>
+
+          <div class="auth-field" id="auth-session-id-field">
             <label class="auth-label" for="auth-session-id">Session ID</label>
             <div class="auth-id-row">
               <input type="text" id="auth-session-id" class="dialog-input" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9_-]{2,31}" placeholder="e.g. friday-noir-reel" required>
@@ -472,7 +513,7 @@
           <div class="auth-field">
             <label class="auth-label" for="auth-password">Password</label>
             <div class="password-field-wrap">
-              <input type="password" id="auth-password" class="dialog-input password-input" autocomplete="current-password" minlength="8" maxlength="128" placeholder="Minimum 8 characters" required>
+              <input type="password" id="auth-password" class="dialog-input password-input" autocomplete="current-password" minlength="6" maxlength="128" placeholder="Minimum 8 characters" required>
               <button type="button" class="password-toggle-btn" id="toggle-password-btn" aria-label="Show password" aria-pressed="false">
                 <svg class="icon-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z"/>
@@ -490,7 +531,7 @@
 
           <div class="auth-field" id="auth-confirm-row" hidden>
             <label class="auth-label" for="auth-password-confirm">Confirm Password</label>
-            <input type="password" id="auth-password-confirm" class="dialog-input" autocomplete="new-password" minlength="8" maxlength="128" placeholder="Re-enter password">
+            <input type="password" id="auth-password-confirm" class="dialog-input" autocomplete="new-password" minlength="6" maxlength="128" placeholder="Re-enter password">
           </div>
 
           <div class="auth-submit-row">
@@ -502,7 +543,7 @@
 
       <div id="session-active-view" hidden>
         <div class="session-active-plate">
-          <span class="session-active-kicker">Active Private Session</span>
+          <span class="session-active-kicker" id="active-session-kicker">Active Private Session</span>
           <div class="session-active-id" id="active-session-id-label"></div>
           <dl class="session-active-stats">
             <div class="stat-pair">
@@ -606,6 +647,7 @@
 
       <div class="winner-actions">
         <button type="button" class="btn-vermilion" id="winner-keep-btn">Keep Currently Watching (24h)</button>
+        <button type="button" class="btn-vermilion" id="winner-signin-btn" hidden>Sign In to Save Pick</button>
         <button type="button" class="btn-outline" id="winner-watched-btn">Mark Watched</button>
         <button type="button" class="btn-outline" id="winner-restore-btn">Restore to Reel</button>
       </div>
@@ -860,6 +902,82 @@
     </div>
   </dialog>
 
+  <!-- Live Watch Room Modal -->
+  <dialog class="repertory-dialog room-dialog" id="room-modal" aria-labelledby="room-modal-title">
+    <div class="dialog-sheet">
+      <header class="dialog-header">
+        <div class="dialog-heading-group">
+          <span class="dialog-eyebrow">Synchronized Screening</span>
+          <h2 class="dialog-title" id="room-modal-title">Live Watch Room</h2>
+        </div>
+        <button type="button" class="dialog-close-btn" id="room-close-btn" aria-label="Close live watch room">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </header>
+
+      <div id="room-lobby-view">
+        <p class="dialog-lead">Host a live screening room and share the 6-character code or link so friends can watch every spin, Knockout elimination, and filter change together in real time.</p>
+
+        <div class="auth-tabs" role="group" aria-label="Watch room action">
+          <button type="button" class="auth-tab is-active" id="room-tab-create" aria-pressed="true">Create Room</button>
+          <button type="button" class="auth-tab" id="room-tab-join" aria-pressed="false">Join Room</button>
+        </div>
+
+        <div id="room-create-panel">
+          <form class="auth-form" id="room-create-form" novalidate>
+            <div class="auth-field">
+              <label class="auth-label" for="room-host-name-input">Host Display Name (Optional)</label>
+              <input type="text" id="room-host-name-input" class="dialog-input" maxlength="24" placeholder="e.g. Director" autocomplete="off">
+              <p class="auth-hint">Only you control filters, spins, and Knockouts. Viewers join passwordlessly.</p>
+            </div>
+            <div class="auth-submit-row">
+              <button type="submit" class="btn-vermilion" id="room-create-submit-btn">Create Live Room</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="room-join-panel" hidden>
+          <form class="auth-form" id="room-join-form" novalidate>
+            <div class="auth-field">
+              <label class="auth-label" for="room-join-code-input">Room Code or Invite Link</label>
+              <input type="text" id="room-join-code-input" class="dialog-input" maxlength="200" autocapitalize="characters" spellcheck="false" placeholder="e.g. K7M9PQ or ?room=K7M9PQ" autocomplete="off" required>
+              <p class="auth-hint">Enter the 6-character code or paste the full Watch Room URL.</p>
+            </div>
+            <div class="auth-field">
+              <label class="auth-label" for="room-guest-name-input">Your Display Name (Optional)</label>
+              <input type="text" id="room-guest-name-input" class="dialog-input" maxlength="24" placeholder="e.g. Maya" autocomplete="off">
+            </div>
+            <div class="auth-submit-row">
+              <button type="submit" class="btn-vermilion" id="room-join-submit-btn">Join Watch Room</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div id="room-active-view" hidden>
+        <div class="session-active-plate">
+          <span class="session-active-kicker" id="room-active-role-kicker">Live Watch Room</span>
+          <div class="room-active-code-row">
+            <span class="session-active-id tabular" id="room-active-code-label">------</span>
+            <button type="button" class="btn-outline" id="room-modal-copy-btn">Copy Invite Link</button>
+          </div>
+          <p class="auth-hint room-invite-url-label" id="room-invite-url-label"></p>
+          <div class="room-roster-block">
+            <span class="session-stat-label">Connected Viewers (<span class="tabular" id="room-active-viewers-count">1</span>)</span>
+            <ul class="room-presence-chips" id="room-modal-members-list"></ul>
+          </div>
+        </div>
+        <div class="session-active-actions">
+          <button type="button" class="btn-vermilion" id="room-modal-leave-btn">Leave Watch Room</button>
+        </div>
+      </div>
+
+      <p class="dialog-feedback" id="room-feedback" role="status" aria-live="polite"></p>
+    </div>
+  </dialog>
+
   <div class="toast-banner" id="toast-banner" role="status" aria-live="polite" hidden></div>
 
   <script defer src="vendor/gsap.min.js"></script>
@@ -867,6 +985,7 @@
   <script defer src="audio.js"></script>
   <script defer src="wheel.js"></script>
   <script defer src="animations.js"></script>
+  <script defer src="realtime.js"></script>
   <script defer src="app.js"></script>
   <script defer src="/_vercel/insights/script.js"></script>
 </body>

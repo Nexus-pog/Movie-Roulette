@@ -8,6 +8,8 @@
   const PREFS_STORAGE_KEY = 'cinema-roulette:prefs:v1';
   const SUPPORTED_WATCH_REGIONS = ['US', 'IN', 'GB', 'CA', 'AU', 'DE', 'JP'];
   const SESSION_ID_REGEX = /^[a-z0-9][a-z0-9_-]{2,31}$/;
+  const EMAIL_REGEX = /^[^\s@]+@([^\s@.]+\.)+[^\s@.]{2,}$/;
+  const ROOM_CODE_REGEX = /^[A-Z0-9]{6}$/;
   const ID_PREFIXES = ['reel', 'noir', 'frame', 'lens', 'kino', 'spool', 'print', 'matte'];
 
   const OFFLINE_PREVIEW_SLICES = [
@@ -135,9 +137,20 @@
     sessionModalTitle: document.getElementById('session-modal-title'),
     sessionCloseBtn: document.getElementById('session-close-btn'),
     sessionAuthView: document.getElementById('session-auth-view'),
+    sessionAuthLead: document.getElementById('session-auth-lead'),
+    authMethodTabs: document.getElementById('auth-method-tabs'),
+    authMethodEmail: document.getElementById('auth-method-email'),
+    authMethodSession: document.getElementById('auth-method-session'),
     authTabLogin: document.getElementById('auth-tab-login'),
     authTabRegister: document.getElementById('auth-tab-register'),
+    authConfirmBanner: document.getElementById('auth-confirm-banner'),
+    authConfirmTitle: document.getElementById('auth-confirm-title'),
+    authConfirmBody: document.getElementById('auth-confirm-body'),
     sessionAuthForm: document.getElementById('session-auth-form'),
+    authEmailField: document.getElementById('auth-email-field'),
+    authEmail: document.getElementById('auth-email'),
+    authEmailHint: document.getElementById('auth-email-hint'),
+    authSessionIdField: document.getElementById('auth-session-id-field'),
     authSessionId: document.getElementById('auth-session-id'),
     generateSessionIdBtn: document.getElementById('generate-session-id-btn'),
     authPassword: document.getElementById('auth-password'),
@@ -147,6 +160,7 @@
     authSubmitBtn: document.getElementById('auth-submit-btn'),
     authBackToActiveBtn: document.getElementById('auth-back-to-active-btn'),
     sessionActiveView: document.getElementById('session-active-view'),
+    activeSessionKicker: document.getElementById('active-session-kicker'),
     activeSessionIdLabel: document.getElementById('active-session-id-label'),
     activeSessionWatchingCount: document.getElementById('active-session-watching-count'),
     activeSessionWatchedCount: document.getElementById('active-session-watched-count'),
@@ -174,8 +188,45 @@
     winnerRatingStars: document.getElementById('winner-rating-stars'),
     winnerRatingNote: document.getElementById('winner-rating-note'),
     winnerKeepBtn: document.getElementById('winner-keep-btn'),
+    winnerSigninBtn: document.getElementById('winner-signin-btn'),
     winnerWatchedBtn: document.getElementById('winner-watched-btn'),
     winnerRestoreBtn: document.getElementById('winner-restore-btn'),
+    roomNavBtn: document.getElementById('room-nav-btn'),
+    roomNavDot: document.getElementById('room-nav-dot'),
+    roomNavLabel: document.getElementById('room-nav-label'),
+    roomNavBadge: document.getElementById('room-nav-badge'),
+    liveRoomBar: document.getElementById('live-room-bar'),
+    roomRoleBadge: document.getElementById('room-role-badge'),
+    roomCodeBadge: document.getElementById('room-code-badge'),
+    roomConnBadge: document.getElementById('room-conn-badge'),
+    roomViewersPill: document.getElementById('room-viewers-pill'),
+    roomPresenceChips: document.getElementById('room-presence-chips'),
+    roomCopyLinkBtn: document.getElementById('room-copy-link-btn'),
+    roomManageBtn: document.getElementById('room-manage-btn'),
+    roomLeaveBtn: document.getElementById('room-leave-btn'),
+    roomModal: document.getElementById('room-modal'),
+    roomCloseBtn: document.getElementById('room-close-btn'),
+    roomLobbyView: document.getElementById('room-lobby-view'),
+    roomTabCreate: document.getElementById('room-tab-create'),
+    roomTabJoin: document.getElementById('room-tab-join'),
+    roomCreatePanel: document.getElementById('room-create-panel'),
+    roomCreateForm: document.getElementById('room-create-form'),
+    roomHostNameInput: document.getElementById('room-host-name-input'),
+    roomCreateSubmitBtn: document.getElementById('room-create-submit-btn'),
+    roomJoinPanel: document.getElementById('room-join-panel'),
+    roomJoinForm: document.getElementById('room-join-form'),
+    roomJoinCodeInput: document.getElementById('room-join-code-input'),
+    roomGuestNameInput: document.getElementById('room-guest-name-input'),
+    roomJoinSubmitBtn: document.getElementById('room-join-submit-btn'),
+    roomActiveView: document.getElementById('room-active-view'),
+    roomActiveRoleKicker: document.getElementById('room-active-role-kicker'),
+    roomActiveCodeLabel: document.getElementById('room-active-code-label'),
+    roomInviteUrlLabel: document.getElementById('room-invite-url-label'),
+    roomModalCopyBtn: document.getElementById('room-modal-copy-btn'),
+    roomActiveViewersCount: document.getElementById('room-active-viewers-count'),
+    roomModalMembersList: document.getElementById('room-modal-members-list'),
+    roomModalLeaveBtn: document.getElementById('room-modal-leave-btn'),
+    roomFeedback: document.getElementById('room-feedback'),
     winnerWatchPanel: document.getElementById('winner-watch-panel'),
     winnerWatchRegion: document.getElementById('winner-watch-region'),
     winnerWatchContent: document.getElementById('winner-watch-content'),
@@ -277,7 +328,13 @@
   let lastDupKind = 'none';
   let lastDupTarget = null;
   let catalogById = new Map();
-  let sessionState = { authenticated: false, session: null };
+  let publicConfig = {
+    supabaseConfigured: false,
+    supabaseUrl: '',
+    realtimeWsUrl: '',
+    supabasePublishableKey: '',
+  };
+  let sessionState = { authenticated: false, authMode: 'guest', supabaseUser: null, session: null };
   let offlinePreviewSession = null;
   let prefs = { muted: sound.isMuted(), watchRegion: 'US', theme: 'light' };
   let toastTimer = null;
@@ -287,9 +344,25 @@
   let currentWinnerId = null;
   let currentWatchModalItem = null;
   let activeNoteItem = OFFLINE_PREVIEW_SLICES[0];
+  let authMethod = 'session';
   let authMode = 'login';
+  let pendingEmailConfirmation = null;
   let showAuthViewWhileSignedIn = false;
   let authInFlight = false;
+  let activeRoom = null;
+  let roomRealtimeClient = null;
+  let roomStatus = 'idle';
+  let roomPresence = { count: 0, members: [] };
+  let roomModalTab = 'create';
+  let roomInFlight = false;
+  let roomPollTimer = null;
+  let roomFilterSyncTimer = null;
+  let roomUserKey = '';
+  let roomDisplayName = '';
+  let roomLastSettledSpinId = null;
+  let roomActiveAnimatingSpinId = null;
+  let roomLastKnockoutKey = null;
+  let roomActiveAnimatingKnockoutKey = null;
   let mutationInFlight = false;
   let expirySyncInFlight = false;
   let lastExpirySyncAt = 0;
@@ -466,6 +539,28 @@
     savePrefs();
     syncRegionSelects(prefs.watchRegion);
     return prefs.watchRegion;
+  }
+
+  async function persistSupabaseWatchRegion(regionCode) {
+    const resolved = setWatchRegion(regionCode);
+    if (!apiAvailable || !sessionState.authenticated || sessionState.authMode !== 'supabase') {
+      return resolved;
+    }
+    try {
+      const data = await apiJson('/api/region', {
+        method: 'POST',
+        body: JSON.stringify({ region: resolved }),
+      });
+      if (data?.session) {
+        sessionState.session = data.session;
+      }
+      if (data?.region) {
+        setWatchRegion(data.region);
+      }
+    } catch {
+      // Region preference still saved locally in cr prefs if network call fails
+    }
+    return getWatchRegion();
   }
 
   function extractStartYear(yearStr) {
@@ -930,9 +1025,51 @@
     return offlinePreviewSession;
   }
 
+  function applySessionResponse(data) {
+    if (data?.authenticated && (data?.session || data?.supabaseUser || data?.user)) {
+      const sbUser =
+        data.supabaseUser ||
+        data.user ||
+        (data.authMode === 'supabase' && data.session
+          ? { id: data.session.userId, email: data.session.email || data.session.id }
+          : null);
+      const nextMode = data.authMode === 'supabase' || Boolean(sbUser) ? 'supabase' : 'session';
+      const normalizedSession =
+        data.session ||
+        (sbUser
+          ? {
+              id: sbUser.email,
+              userId: sbUser.id,
+              email: sbUser.email,
+              authProvider: 'supabase',
+              region: data.region || prefs.watchRegion,
+              activeQueue: [],
+              archived: [],
+            }
+          : null);
+      sessionState = {
+        authenticated: true,
+        authMode: nextMode,
+        supabaseUser: sbUser,
+        session: normalizedSession,
+      };
+      if (nextMode === 'supabase' && (data.region || normalizedSession?.region)) {
+        setWatchRegion(data.region || normalizedSession.region);
+      }
+      return;
+    }
+    sessionState = {
+      authenticated: false,
+      authMode: 'guest',
+      supabaseUser: null,
+      session: null,
+    };
+  }
+
   function clearPrivateViewState() {
-    sessionState = { authenticated: false, session: null };
+    sessionState = { authenticated: false, authMode: 'guest', supabaseUser: null, session: null };
     pendingSaveId = null;
+    pendingEmailConfirmation = null;
     currentWinnerId = null;
     guestExcludedIds.clear();
     showAuthViewWhileSignedIn = false;
@@ -942,6 +1079,7 @@
     openNoteEditorIds.clear();
     noteDraftById.clear();
     ratingErrorById.clear();
+    if (els.authEmail) els.authEmail.value = '';
     if (els.authSessionId) els.authSessionId.value = '';
     if (els.authPassword) els.authPassword.value = '';
     if (els.authPasswordConfirm) els.authPasswordConfirm.value = '';
@@ -1182,12 +1320,14 @@
 
   function getFilteredEligible() {
     const session = getActiveSessionRecord();
-    const excluded = session
-      ? new Set([
-          ...session.activeQueue.map((e) => e.id),
-          ...session.archived.map((e) => e.id),
-        ])
-      : guestExcludedIds;
+    const excluded = activeRoom
+      ? new Set()
+      : session
+        ? new Set([
+            ...session.activeQueue.map((e) => e.id),
+            ...session.archived.map((e) => e.id),
+          ])
+        : guestExcludedIds;
     const query = activeFilters.search.trim().toLowerCase();
     const sourceItems = getActiveSourceItems();
 
@@ -1269,7 +1409,7 @@
       ? recommendationsState.pending.length
       : 0;
     const quota = Number.isFinite(recommendationsState.quota) ? recommendationsState.quota : 5;
-    const unlocked = apiAvailable && activeCount > 0;
+    const unlocked = apiAvailable && activeCount > 0 && !isRoomGuest();
 
     if (els.recommendedModeCount) {
       els.recommendedModeCount.textContent = String(activeCount);
@@ -1277,13 +1417,15 @@
     if (els.recommendedModeBtn) {
       els.recommendedModeBtn.disabled = !unlocked;
       els.recommendedModeBtn.setAttribute('aria-pressed', String(unlocked && wheelScope === 'recommended'));
-      els.recommendedModeBtn.title = !apiAvailable
-        ? 'Start local server (npm start) to use Friend Recommendations'
-        : activeCount === 0
-          ? 'Add & sync at least 1 friend recommendation to unlock'
-          : wheelScope === 'recommended'
-            ? 'Showing Friend Recommendations only — click to return to full catalog'
-            : 'Click to spin Friend Recommendations only';
+      els.recommendedModeBtn.title = isRoomGuest()
+        ? 'Room Host controls Watch Room filters'
+        : !apiAvailable
+          ? 'Start local server (npm start) to use Friend Recommendations'
+          : activeCount === 0
+            ? 'Add & sync at least 1 friend recommendation to unlock'
+            : wheelScope === 'recommended'
+              ? 'Showing Friend Recommendations only — click to return to full catalog'
+              : 'Click to spin Friend Recommendations only';
     }
     if (els.addMoviePendingBadge) {
       els.addMoviePendingBadge.hidden = pendingCount === 0;
@@ -1309,12 +1451,20 @@
       return;
     }
     if (sessionState.authenticated && sessionState.session) {
-      labelSpan.textContent = `Session: ${sessionState.session.id}`;
-      els.sessionBtn.title = `Signed in as ${sessionState.session.id}`;
+      if (sessionState.authMode === 'supabase') {
+        const emailLabel = sessionState.supabaseUser?.email || sessionState.session.email || sessionState.session.id;
+        labelSpan.textContent = emailLabel;
+        els.sessionBtn.title = `Signed in as ${emailLabel}`;
+      } else {
+        labelSpan.textContent = `Session: ${sessionState.session.id}`;
+        els.sessionBtn.title = `Signed in as ${sessionState.session.id}`;
+      }
       return;
     }
-    labelSpan.textContent = 'Private · Sign In';
-    els.sessionBtn.title = 'Sign in or create a private Session ID';
+    labelSpan.textContent = publicConfig.supabaseConfigured ? 'Sign In' : 'Private · Sign In';
+    els.sessionBtn.title = publicConfig.supabaseConfigured
+      ? 'Sign in with Email or a private Session ID'
+      : 'Sign in or create a private Session ID';
   }
 
   function renderPoolFilterButtons() {
@@ -1958,13 +2108,14 @@
 
       btn.append(label, check);
       btn.addEventListener('click', () => {
-        if (spinInFlight || wheel.isSpinning()) return;
+        if (isRoomGuest() || spinInFlight || wheel.isSpinning()) return;
         els.filterSubcategory.value = opt.value;
         activeFilters.subcategory = opt.value || 'all';
         syncSubcategoryTriggerLabel();
         closeSubcategoryPopover();
         renderPoolAndWheel(false);
         motion.animateFilterChange(els.wheelShell);
+        scheduleHostRoomFilterSync(true);
       });
       li.append(btn);
       els.subcategoryOptionsList.append(li);
@@ -2022,7 +2173,10 @@
       if (!apiAvailable && onlineMode) {
         els.dossierSessionName.textContent = 'Offline Preview · Server required for Private Sessions';
       } else if (session) {
-        els.dossierSessionName.textContent = `Private Session: ${session.id}`;
+        els.dossierSessionName.textContent =
+          sessionState.authMode === 'supabase'
+            ? `Email Account: ${sessionState.supabaseUser?.email || session.email || session.id}`
+            : `Private Session: ${session.id}`;
       } else {
         els.dossierSessionName.textContent = 'Guest Mode (Signed Out)';
       }
@@ -2042,7 +2196,8 @@
       if (!apiAvailable && onlineMode) {
         els.openSessionDrawerBtn.textContent = 'Offline Preview';
       } else if (session) {
-        els.openSessionDrawerBtn.textContent = 'Session & Region';
+        els.openSessionDrawerBtn.textContent =
+          sessionState.authMode === 'supabase' ? 'Account & Region' : 'Session & Region';
       } else {
         els.openSessionDrawerBtn.textContent = 'Sign In / Create Session';
       }
@@ -2094,7 +2249,7 @@
         const und = items.filter((i) => i.tier === 'underrated').length;
         const ess = items.filter((i) => i.tier === 'essential').length;
         countEl.textContent = `${items.length} Titles · ${und} Underrated / ${ess} Essential`;
-        if (rowBtn) rowBtn.disabled = false;
+        if (rowBtn) rowBtn.disabled = isRoomGuest();
       }
     }
   }
@@ -2213,10 +2368,12 @@
         : wheelMode === 'knockout'
           ? knockoutState.pool.length > 0 && !knockoutFinished
           : eligible.length > 0;
-    const locked = !hasSpinnablePool || spinInFlight || wheel.isSpinning();
+    const guestLocked = isRoomGuest();
+    const locked = guestLocked || !hasSpinnablePool || spinInFlight || wheel.isSpinning();
     if (els.spinBtn) els.spinBtn.disabled = locked;
     if (els.reshuffleBtn) {
       els.reshuffleBtn.disabled =
+        guestLocked ||
         wheelMode === 'full' ||
         wheelMode === 'mood' ||
         wheelMode === 'knockout' ||
@@ -2227,6 +2384,7 @@
 
     renderBrowseList(eligible);
     renderSecondaryDossier(eligible.length);
+    applyRoomControlLocks();
   }
 
   function renderAllPrivateViews() {
@@ -2263,7 +2421,7 @@
       savingRatingIds.delete(id);
       renderQueueList();
       renderArchiveList();
-      renderPoolAndWheel(false);
+      renderPoolAndWheel(Boolean(activeRoom));
     } catch (err) {
       if (!err.handledAuth) {
         reportActionError(err.message || 'Unable to restore title.');
@@ -2329,7 +2487,7 @@
       }
       renderQueueList();
       renderArchiveList();
-      renderPoolAndWheel(false);
+      renderPoolAndWheel(Boolean(activeRoom));
     } catch (err) {
       if (!err.handledAuth) {
         reportActionError(err.message || 'Unable to mark title watched.');
@@ -2445,7 +2603,7 @@
       }
     } finally {
       renderArchiveList();
-      renderPoolAndWheel(false);
+      renderPoolAndWheel(Boolean(activeRoom));
       mutationInFlight = false;
       renderSecondaryDossier(getFilteredEligible().length);
     }
@@ -2475,22 +2633,71 @@
     if (eyeOff) eyeOff.hidden = !isVisible;
   }
 
+  function renderAuthConfirmBanner() {
+    if (!els.authConfirmBanner) return;
+    const show = Boolean(pendingEmailConfirmation && authMethod === 'email');
+    els.authConfirmBanner.hidden = !show;
+    if (show && els.authConfirmBody) {
+      els.authConfirmBody.textContent = pendingEmailConfirmation.message;
+    }
+  }
+
+  function setAuthMethod(nextMethod) {
+    const canUseEmail = Boolean(publicConfig.supabaseConfigured);
+    authMethod = nextMethod === 'email' && canUseEmail ? 'email' : 'session';
+    const isEmail = authMethod === 'email';
+
+    if (els.authMethodTabs) {
+      els.authMethodTabs.hidden = !canUseEmail;
+    }
+    els.authMethodEmail?.classList.toggle('is-active', isEmail);
+    els.authMethodEmail?.setAttribute('aria-pressed', String(isEmail));
+    els.authMethodSession?.classList.toggle('is-active', !isEmail);
+    els.authMethodSession?.setAttribute('aria-pressed', String(!isEmail));
+
+    if (els.authEmailField) els.authEmailField.hidden = !isEmail;
+    if (els.authSessionIdField) els.authSessionIdField.hidden = isEmail;
+    if (els.sessionAuthLead) {
+      els.sessionAuthLead.textContent = isEmail
+        ? 'Sign in or create an account with your email to store your synced 24-hour watchlist, watched history, ratings, and watch region.'
+        : 'Sign in or create a private Session ID with a password to store your isolated 24-hour watchlist, watched history, and ratings.';
+    }
+    if (els.authTabRegister) {
+      els.authTabRegister.textContent = isEmail ? 'Create Account' : 'Create Session';
+    }
+    if (els.authPassword) {
+      els.authPassword.placeholder = isEmail ? 'Minimum 6 characters' : 'Minimum 8 characters';
+    }
+    if (!isEmail) {
+      pendingEmailConfirmation = null;
+    }
+    renderAuthConfirmBanner();
+    setAuthMode(authMode);
+  }
+
   function setAuthMode(nextMode) {
     authMode = nextMode === 'register' ? 'register' : 'login';
     const isRegister = authMode === 'register';
+    const isEmail = authMethod === 'email';
 
     els.authTabLogin?.classList.toggle('is-active', !isRegister);
     els.authTabLogin?.setAttribute('aria-pressed', String(!isRegister));
     els.authTabRegister?.classList.toggle('is-active', isRegister);
     els.authTabRegister?.setAttribute('aria-pressed', String(isRegister));
 
-    if (els.generateSessionIdBtn) els.generateSessionIdBtn.hidden = !isRegister || !apiAvailable;
+    if (els.generateSessionIdBtn) {
+      els.generateSessionIdBtn.hidden = isEmail || !isRegister || !apiAvailable;
+    }
     if (els.authConfirmRow) els.authConfirmRow.hidden = !isRegister;
     if (els.authPassword) {
       els.authPassword.autocomplete = isRegister ? 'new-password' : 'current-password';
     }
     if (els.authSubmitBtn) {
-      els.authSubmitBtn.textContent = isRegister ? 'Create Private Session' : 'Sign In';
+      if (isEmail) {
+        els.authSubmitBtn.textContent = isRegister ? 'Create Email Account' : 'Sign In with Email';
+      } else {
+        els.authSubmitBtn.textContent = isRegister ? 'Create Private Session' : 'Sign In';
+      }
     }
     if (els.sessionFeedback && apiAvailable) {
       els.sessionFeedback.textContent = '';
@@ -2499,16 +2706,32 @@
 
   function renderSessionModalView() {
     const showActive = apiAvailable && sessionState.authenticated && sessionState.session && !showAuthViewWhileSignedIn;
+    const isSupabaseAccount = sessionState.authMode === 'supabase';
 
     if (els.sessionAuthView) els.sessionAuthView.hidden = showActive;
     if (els.sessionActiveView) els.sessionActiveView.hidden = !showActive;
 
     if (els.sessionModalTitle) {
-      els.sessionModalTitle.textContent = showActive ? 'Active Private Session' : 'Private Screening Session';
+      if (showActive) {
+        els.sessionModalTitle.textContent = isSupabaseAccount ? 'Active Email Account' : 'Active Private Session';
+      } else {
+        els.sessionModalTitle.textContent = publicConfig.supabaseConfigured
+          ? 'Sign In or Create Account'
+          : 'Private Screening Session';
+      }
     }
 
     if (showActive && sessionState.session) {
-      if (els.activeSessionIdLabel) els.activeSessionIdLabel.textContent = sessionState.session.id;
+      if (els.activeSessionKicker) {
+        els.activeSessionKicker.textContent = isSupabaseAccount
+          ? 'Synced Email Account'
+          : 'Active Private Session';
+      }
+      if (els.activeSessionIdLabel) {
+        els.activeSessionIdLabel.textContent = isSupabaseAccount
+          ? sessionState.supabaseUser?.email || sessionState.session.email || sessionState.session.id
+          : sessionState.session.id;
+      }
       if (els.activeSessionWatchingCount) {
         els.activeSessionWatchingCount.textContent = String(sessionState.session.activeQueue.length);
       }
@@ -2522,7 +2745,7 @@
       return;
     }
 
-    setAuthMode(authMode);
+    setAuthMethod(authMethod);
     if (els.authBackToActiveBtn) {
       els.authBackToActiveBtn.hidden = !(apiAvailable && sessionState.authenticated && showAuthViewWhileSignedIn);
     }
@@ -2540,8 +2763,11 @@
 
   function openSessionModal(defaultTab = 'login', nextPendingPickId = null, initialFeedback = '') {
     pendingSaveId = nextPendingPickId || null;
+    pendingEmailConfirmation = null;
     showAuthViewWhileSignedIn = false;
     authMode = defaultTab === 'register' ? 'register' : 'login';
+    authMethod = publicConfig.supabaseConfigured ? 'email' : 'session';
+    if (els.authEmail) els.authEmail.value = '';
     if (els.authSessionId) els.authSessionId.value = '';
     if (els.authPassword) els.authPassword.value = '';
     if (els.authPasswordConfirm) els.authPasswordConfirm.value = '';
@@ -2551,7 +2777,7 @@
       if (initialFeedback) {
         els.sessionFeedback.textContent = initialFeedback;
       } else if (pendingSaveId && apiAvailable) {
-        els.sessionFeedback.textContent = `Sign in or create a session to save title #${pendingSaveId} to Currently Watching.`;
+        els.sessionFeedback.textContent = `Sign in or create an account to save title #${pendingSaveId} to Currently Watching.`;
       } else if (apiAvailable) {
         els.sessionFeedback.textContent = '';
       }
@@ -2559,63 +2785,156 @@
     openDialog(els.sessionModal);
   }
 
+  async function hydrateSessionMeAfterAuth() {
+    try {
+      const meData = await apiJson('/api/sessions/me', { method: 'GET' });
+      if (meData?.authenticated) {
+        applySessionResponse(meData);
+      }
+    } catch {
+      // Keep provisional sessionState if /api/sessions/me is unavailable
+    }
+  }
+
   async function handleAuthSubmit(e) {
     e.preventDefault();
     if (!apiAvailable || authInFlight) return;
 
-    const rawId = els.authSessionId?.value || '';
-    const sessionId = rawId.trim().toLowerCase();
+    const isEmail = authMethod === 'email' && publicConfig.supabaseConfigured;
     const password = els.authPassword?.value || '';
     const confirmPassword = els.authPasswordConfirm?.value || '';
+    let email = '';
+    let sessionId = '';
 
-    if (!SESSION_ID_REGEX.test(sessionId)) {
-      if (els.sessionFeedback) {
-        els.sessionFeedback.textContent =
-          'Session ID must be 3–32 characters (lowercase letters, numbers, hyphens, or underscores, starting with a letter or number).';
-      }
-      els.authSessionId?.focus();
-      return;
-    }
+    pendingEmailConfirmation = null;
+    renderAuthConfirmBanner();
 
-    if (authMode === 'register') {
-      if (password.trim().length === 0 || password.length < 8 || password.length > 128) {
+    if (isEmail) {
+      email = (els.authEmail?.value || '').trim().toLowerCase();
+      if (!EMAIL_REGEX.test(email) || email.length > 254) {
         if (els.sessionFeedback) {
-          els.sessionFeedback.textContent = 'Password must be 8–128 characters and not whitespace only.';
+          els.sessionFeedback.textContent = 'Enter a valid email address.';
+        }
+        els.authEmail?.focus();
+        return;
+      }
+      if (authMode === 'register') {
+        if (password.trim().length === 0 || password.length < 6 || password.length > 128) {
+          if (els.sessionFeedback) {
+            els.sessionFeedback.textContent = 'Password must be 6–128 characters and not whitespace only.';
+          }
+          els.authPassword?.focus();
+          return;
+        }
+        if (password !== confirmPassword) {
+          if (els.sessionFeedback) {
+            els.sessionFeedback.textContent = 'Passwords do not match.';
+          }
+          els.authPasswordConfirm?.focus();
+          return;
+        }
+      } else if (password.trim().length === 0 || password.length > 128) {
+        if (els.sessionFeedback) {
+          els.sessionFeedback.textContent = 'Enter your account password.';
         }
         els.authPassword?.focus();
         return;
       }
-      if (password !== confirmPassword) {
+    } else {
+      sessionId = (els.authSessionId?.value || '').trim().toLowerCase();
+      if (!SESSION_ID_REGEX.test(sessionId)) {
         if (els.sessionFeedback) {
-          els.sessionFeedback.textContent = 'Passwords do not match.';
+          els.sessionFeedback.textContent =
+            'Session ID must be 3–32 characters (lowercase letters, numbers, hyphens, or underscores, starting with a letter or number).';
         }
-        els.authPasswordConfirm?.focus();
+        els.authSessionId?.focus();
         return;
       }
-    } else if (password.trim().length === 0 || password.length > 128) {
-      if (els.sessionFeedback) {
-        els.sessionFeedback.textContent = 'Enter your session password.';
+
+      if (authMode === 'register') {
+        if (password.trim().length === 0 || password.length < 8 || password.length > 128) {
+          if (els.sessionFeedback) {
+            els.sessionFeedback.textContent = 'Password must be 8–128 characters and not whitespace only.';
+          }
+          els.authPassword?.focus();
+          return;
+        }
+        if (password !== confirmPassword) {
+          if (els.sessionFeedback) {
+            els.sessionFeedback.textContent = 'Passwords do not match.';
+          }
+          els.authPasswordConfirm?.focus();
+          return;
+        }
+      } else if (password.trim().length === 0 || password.length > 128) {
+        if (els.sessionFeedback) {
+          els.sessionFeedback.textContent = 'Enter your session password.';
+        }
+        els.authPassword?.focus();
+        return;
       }
-      els.authPassword?.focus();
-      return;
     }
 
     authInFlight = true;
     if (els.authSubmitBtn) els.authSubmitBtn.disabled = true;
     if (els.sessionFeedback) {
-      els.sessionFeedback.textContent = authMode === 'register' ? 'Creating private session…' : 'Signing in…';
+      if (isEmail) {
+        els.sessionFeedback.textContent = authMode === 'register' ? 'Creating account…' : 'Signing in…';
+      } else {
+        els.sessionFeedback.textContent = authMode === 'register' ? 'Creating private session…' : 'Signing in…';
+      }
     }
 
     try {
-      const endpoint = authMode === 'register' ? '/api/sessions/register' : '/api/sessions/login';
-      const data = await apiJson(endpoint, {
-        method: 'POST',
-        body: JSON.stringify({ sessionId, password }),
-      });
+      let data;
+      if (isEmail) {
+        const endpoint = authMode === 'register' ? '/api/supabase-auth/signup' : '/api/supabase-auth/login';
+        const redirectTo = global.location?.origin
+          ? `${global.location.origin}${global.location.pathname || '/'}`
+          : '';
+        data = await apiJson(endpoint, {
+          method: 'POST',
+          body: JSON.stringify(
+            authMode === 'register'
+              ? { email, password, redirectTo }
+              : { email, password },
+          ),
+        });
 
-      sessionState = { authenticated: true, session: data.session };
+        if (
+          data?.status === 'confirmation_required' ||
+          data?.pendingEmailConfirmation ||
+          !data?.authenticated
+        ) {
+          const confirmMsg =
+            data?.message || 'Check your email to confirm your account, then sign in.';
+          pendingEmailConfirmation = {
+            email: data?.email || email,
+            message: confirmMsg,
+          };
+          if (els.authPassword) els.authPassword.value = '';
+          if (els.authPasswordConfirm) els.authPasswordConfirm.value = '';
+          setPasswordVisibility(false);
+          renderAuthConfirmBanner();
+          if (els.sessionFeedback) els.sessionFeedback.textContent = confirmMsg;
+          return;
+        }
+
+        applySessionResponse(data);
+        await hydrateSessionMeAfterAuth();
+      } else {
+        const endpoint = authMode === 'register' ? '/api/sessions/register' : '/api/sessions/login';
+        data = await apiJson(endpoint, {
+          method: 'POST',
+          body: JSON.stringify({ sessionId, password }),
+        });
+        applySessionResponse(data);
+      }
+
       guestExcludedIds.clear();
       showAuthViewWhileSignedIn = false;
+      pendingEmailConfirmation = null;
+      if (els.authEmail) els.authEmail.value = '';
       if (els.authSessionId) els.authSessionId.value = '';
       if (els.authPassword) els.authPassword.value = '';
       if (els.authPasswordConfirm) els.authPasswordConfirm.value = '';
@@ -2638,7 +2957,7 @@
           renderSessionButton();
           renderQueueList();
           renderArchiveList();
-          renderPoolAndWheel(false);
+          renderPoolAndWheel(Boolean(activeRoom));
           renderSessionModalView();
           motion.animateLedgerUnlock(els.panelQueue);
           motion.animateLedgerUnlock(els.panelArchive);
@@ -2652,11 +2971,12 @@
       renderSessionButton();
       renderQueueList();
       renderArchiveList();
-      renderPoolAndWheel(false);
+      renderPoolAndWheel(Boolean(activeRoom));
       await closeDialog(els.sessionModal);
 
       if (pickSaved) {
-        els.tabQueue?.click();
+        els.tabQueue?.click?.();
+        showToast('Saved pick to My Watching (24h)!');
       } else {
         motion.animateLedgerUnlock(els.panelQueue);
       }
@@ -2679,8 +2999,10 @@
     if (!apiAvailable || authInFlight) return;
     authInFlight = true;
     if (els.sessionLogoutBtn) els.sessionLogoutBtn.disabled = true;
+    const endpoint =
+      sessionState.authMode === 'supabase' ? '/api/supabase-auth/logout' : '/api/sessions/logout';
     try {
-      await apiJson('/api/sessions/logout', {
+      await apiJson(endpoint, {
         method: 'POST',
         body: JSON.stringify({}),
       });
@@ -2691,7 +3013,7 @@
       if (els.sessionLogoutBtn) els.sessionLogoutBtn.disabled = false;
       clearPrivateViewState();
       await closeDialog(els.sessionModal);
-      renderPoolAndWheel(false);
+      renderPoolAndWheel(Boolean(activeRoom));
       motion.animateLedgerUnlock(els.panelQueue);
       motion.animateLedgerUnlock(els.panelArchive);
     }
@@ -2733,18 +3055,23 @@
     currentWinnerId = selected.id;
     winnerDraftRating = null;
     if (els.winnerRatingNote) els.winnerRatingNote.value = '';
+    const inWatchRoom = Boolean(activeRoom);
+    const isRoomGuestViewer = Boolean(activeRoom && !activeRoom.isHost);
     const isGuestHttp = apiAvailable && !sessionState.authenticated;
     const session = getActiveSessionRecord();
     const alreadyArchived = Boolean(session?.archived?.some((e) => e.id === selected.id));
 
     if (els.winnerKicker) {
       const prefix = isKnockoutChampion ? 'KNOCKOUT CHAMPION · ' : '';
-      if (isGuestHttp) {
+      if (inWatchRoom) {
+        els.winnerKicker.textContent = `${prefix}WATCH ROOM ${activeRoom.code} · ${selected.id}`;
+      } else if (isGuestHttp) {
         els.winnerKicker.textContent = `${prefix}GUEST SCREENING · ${selected.id} · UNLISTED`;
       } else if (!apiAvailable) {
         els.winnerKicker.textContent = `${prefix}OFFLINE PREVIEW · ${selected.id}`;
       } else {
-        els.winnerKicker.textContent = `${prefix}SELECTED SCREENING · ${selected.id} · SESSION: ${session.id.toUpperCase()}`;
+        const acctPrefix = sessionState.authMode === 'supabase' ? 'ACCOUNT' : 'SESSION';
+        els.winnerKicker.textContent = `${prefix}SELECTED SCREENING · ${selected.id} · ${acctPrefix}: ${String(session.id || '').toUpperCase()}`;
       }
     }
 
@@ -2792,17 +3119,25 @@
     if (isGuestHttp) {
       els.winnerCountdownBox?.classList.add('is-guest');
       if (els.winnerCountdownLabel) {
-        els.winnerCountdownLabel.textContent = 'GUEST SPIN · NOT SAVED TO A PRIVATE SESSION';
+        els.winnerCountdownLabel.textContent = inWatchRoom
+          ? 'WATCH ROOM PICK · SIGN IN TO SAVE TO YOUR WATCHLIST'
+          : 'GUEST SPIN · NOT SAVED TO A PRIVATE SESSION';
       }
       if (els.winnerTimerReadout) els.winnerTimerReadout.hidden = true;
       if (els.winnerTrack) els.winnerTrack.hidden = true;
-      if (els.winnerKeepBtn) els.winnerKeepBtn.textContent = 'Sign In to Save Pick';
+      if (els.winnerKeepBtn) els.winnerKeepBtn.hidden = true;
+      if (els.winnerSigninBtn) {
+        els.winnerSigninBtn.hidden = false;
+        els.winnerSigninBtn.textContent = 'Sign In to Save Pick';
+      }
       if (els.winnerWatchedBtn) els.winnerWatchedBtn.hidden = true;
-      if (els.winnerRestoreBtn) els.winnerRestoreBtn.hidden = true;
+      if (els.winnerRestoreBtn) els.winnerRestoreBtn.hidden = !Boolean(activeRoom?.isHost);
     } else {
       els.winnerCountdownBox?.classList.remove('is-guest');
       if (els.winnerCountdownLabel) {
-        els.winnerCountdownLabel.textContent = '24-HOUR SCREENING HOLD · AUTO-ARCHIVES ON EXPIRY';
+        els.winnerCountdownLabel.textContent = inWatchRoom
+          ? 'SAVE TO YOUR PERSONAL 24-HOUR WATCHLIST'
+          : '24-HOUR SCREENING HOLD · AUTO-ARCHIVES ON EXPIRY';
       }
       if (els.winnerTimerReadout) els.winnerTimerReadout.hidden = false;
       if (els.winnerTrack) els.winnerTrack.hidden = false;
@@ -2814,9 +3149,15 @@
       if (els.winnerProgressFill) {
         els.winnerProgressFill.style.transform = `scaleX(${Math.max(0, Math.min(1, remaining / DAY_MS)).toFixed(4)})`;
       }
-      if (els.winnerKeepBtn) els.winnerKeepBtn.textContent = 'Keep Currently Watching (24h)';
+      if (els.winnerKeepBtn) {
+        els.winnerKeepBtn.hidden = false;
+        els.winnerKeepBtn.textContent = inWatchRoom
+          ? 'Save to My Watching (24h)'
+          : 'Keep Currently Watching (24h)';
+      }
+      if (els.winnerSigninBtn) els.winnerSigninBtn.hidden = true;
       if (els.winnerWatchedBtn) els.winnerWatchedBtn.hidden = false;
-      if (els.winnerRestoreBtn) els.winnerRestoreBtn.hidden = false;
+      if (els.winnerRestoreBtn) els.winnerRestoreBtn.hidden = isRoomGuestViewer;
     }
 
     if (els.winnerRatingBox) {
@@ -2845,6 +3186,864 @@
     loadAndRenderWatchPanel(selected, els.winnerWatchContent, 'winner');
   }
 
+  function isRoomGuest() {
+    return Boolean(activeRoom && !activeRoom.isHost);
+  }
+
+  function getPersonalQueueEntry(itemId) {
+    const session = getActiveSessionRecord();
+    if (!session || !Array.isArray(session.activeQueue)) return null;
+    return session.activeQueue.find((e) => e.id === itemId) || null;
+  }
+
+  function extractRoomCodeFromInput(rawInput) {
+    if (typeof rawInput !== 'string') return '';
+    const trimmed = rawInput.trim();
+    if (!trimmed) return '';
+    let candidate = trimmed;
+    if (trimmed.includes('://') || trimmed.includes('?') || /room=/i.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed, global.location?.origin || 'http://127.0.0.1');
+        const paramCode = parsed.searchParams.get('room');
+        if (paramCode) candidate = paramCode;
+      } catch {
+        const match = trimmed.match(/[?&]room=([a-z0-9-]+)/i);
+        if (match) candidate = match[1];
+      }
+    }
+    const normalized = candidate.trim().toUpperCase().replace(/-/g, '');
+    return ROOM_CODE_REGEX.test(normalized) ? normalized : '';
+  }
+
+  function buildRoomUrl(code) {
+    const origin = global.location?.origin || '';
+    const pathname = global.location?.pathname || '/';
+    return `${origin}${pathname}?room=${encodeURIComponent(code)}`;
+  }
+
+  function getKnockoutSettlementKey(ko) {
+    if (!ko || typeof ko !== 'object') return 'none';
+    const elimIds = Array.isArray(ko.eliminatedIds)
+      ? ko.eliminatedIds.join(',')
+      : Array.isArray(ko.eliminated)
+        ? ko.eliminated.map((x) => x.id).join(',')
+        : '';
+    return [
+      ko.status || '',
+      ko.round ?? '',
+      ko.championId || ko.champion?.id || '',
+      ko.lastEliminated?.id || '',
+      elimIds,
+      ko.updatedAt ?? '',
+    ].join('|');
+  }
+
+  function buildRoomFiltersPayload() {
+    return {
+      pool: 'all',
+      types: [...activeFilters.types],
+      tiers: [...activeFilters.tiers],
+      subcategory: activeFilters.subcategory || 'all',
+      decade: activeFilters.decade || 'all',
+      language: activeFilters.language || 'all',
+      search: activeFilters.search || '',
+      recommendedOnly: wheelScope === 'recommended',
+      wheelScope,
+      wheelMode,
+      mood: moodState?.mood || null,
+    };
+  }
+
+  function applyRoomFiltersToLocalState(roomFilters) {
+    if (!roomFilters || typeof roomFilters !== 'object') return;
+    if (Array.isArray(roomFilters.types) && roomFilters.types.length > 0) {
+      activeFilters.types = roomFilters.types.filter((t) => ALL_TYPES.includes(t));
+    } else if (roomFilters.pool === 'movie') {
+      activeFilters.types = ['movie', 'anime_movie'];
+    } else if (roomFilters.pool === 'series') {
+      activeFilters.types = ['tv', 'anime_series'];
+    } else {
+      activeFilters.types = [...ALL_TYPES];
+    }
+
+    if (Array.isArray(roomFilters.tiers)) {
+      activeFilters.tiers = roomFilters.tiers.filter((t) => ALL_TIERS.includes(t));
+    }
+    if (typeof roomFilters.subcategory === 'string') {
+      activeFilters.subcategory = roomFilters.subcategory || 'all';
+      if (els.filterSubcategory) els.filterSubcategory.value = activeFilters.subcategory;
+      syncSubcategoryTriggerLabel();
+    }
+    if (typeof roomFilters.decade === 'string') {
+      activeFilters.decade = roomFilters.decade || 'all';
+    }
+    if (typeof roomFilters.language === 'string') {
+      activeFilters.language = roomFilters.language || 'all';
+    }
+    if (typeof roomFilters.search === 'string') {
+      activeFilters.search = roomFilters.search;
+      if (els.filterSearch) els.filterSearch.value = roomFilters.search;
+      syncSearchClearButton();
+    }
+
+    wheelScope =
+      roomFilters.recommendedOnly === true || roomFilters.wheelScope === 'recommended'
+        ? 'recommended'
+        : 'all';
+    if (
+      typeof roomFilters.wheelMode === 'string' &&
+      ['sample', 'full', 'knockout'].includes(roomFilters.wheelMode)
+    ) {
+      wheelMode = roomFilters.wheelMode;
+    }
+
+    renderPoolFilterButtons();
+    renderRecommendedNavControls();
+  }
+
+  function applyRoomControlLocks() {
+    const guestLocked = isRoomGuest();
+    const controls = [
+      els.modeSampleBtn,
+      els.modeFullBtn,
+      els.modeKnockoutBtn,
+      els.moodBuilderBtn,
+      els.moodExitBtn,
+      els.knockoutResetBtn,
+      els.resetFiltersBtn,
+      els.subcategoryTriggerBtn,
+      els.filterSubcategory,
+      els.filterSearch,
+      els.searchClearBtn,
+      els.poolAllBtn,
+    ];
+    for (const el of controls) {
+      if (el) el.disabled = guestLocked;
+    }
+
+    for (const btn of els.filterPools?.querySelectorAll('button[data-type]') || []) {
+      btn.disabled = guestLocked;
+    }
+    for (const btn of els.filterTiers?.querySelectorAll('button[data-tier]') || []) {
+      btn.disabled = guestLocked;
+    }
+    for (const btn of els.filterDecade?.querySelectorAll('button[data-decade]') || []) {
+      btn.disabled = guestLocked;
+    }
+    for (const btn of els.filterLanguage?.querySelectorAll('button[data-language]') || []) {
+      btn.disabled = guestLocked;
+    }
+    if (guestLocked) {
+      if (els.spinBtn) els.spinBtn.disabled = true;
+      if (els.reshuffleBtn) els.reshuffleBtn.disabled = true;
+      if (els.recommendedModeBtn) els.recommendedModeBtn.disabled = true;
+      for (const cardBtn of els.mediumIndexGrid?.querySelectorAll('button[data-jump-type]') || []) {
+        cardBtn.disabled = true;
+      }
+    }
+  }
+
+  function renderPresenceList(listEl, members) {
+    if (!listEl) return;
+    listEl.innerHTML = '';
+    for (const member of members) {
+      const li = document.createElement('li');
+      li.className = member.isHost ? 'room-presence-chip is-host' : 'room-presence-chip';
+      li.textContent = member.isHost ? `${member.name} (Host)` : member.name;
+      listEl.append(li);
+    }
+  }
+
+  function renderRoomUi() {
+    const inRoom = Boolean(activeRoom);
+    const members =
+      roomPresence.members.length > 0
+        ? roomPresence.members
+        : inRoom
+          ? [
+              {
+                key: 'self',
+                name: activeRoom.isHost
+                  ? activeRoom.hostName || 'Host'
+                  : roomDisplayName || 'Guest',
+                isHost: Boolean(activeRoom.isHost),
+              },
+            ]
+          : [];
+    const viewerCount = inRoom ? Math.max(1, roomPresence.count || members.length || 1) : 0;
+
+    if (els.roomNavBtn) {
+      els.roomNavBtn.classList?.toggle('is-live', inRoom);
+    }
+    if (els.roomNavDot) els.roomNavDot.hidden = !inRoom;
+    if (els.roomNavLabel) {
+      els.roomNavLabel.textContent = inRoom ? `Room · ${activeRoom.code}` : 'Watch Room';
+    }
+    if (els.roomNavBadge) {
+      els.roomNavBadge.hidden = !inRoom;
+      els.roomNavBadge.textContent = String(viewerCount);
+    }
+
+    if (els.liveRoomBar) {
+      els.liveRoomBar.hidden = !inRoom;
+    }
+
+    if (inRoom) {
+      if (els.roomRoleBadge) {
+        els.roomRoleBadge.textContent = activeRoom.isHost
+          ? 'Host Controlling'
+          : 'Guest View · Host Controls';
+        els.roomRoleBadge.classList?.toggle('is-guest', !activeRoom.isHost);
+      }
+      if (els.roomCodeBadge) {
+        els.roomCodeBadge.textContent = `LIVE · ${activeRoom.code}`;
+      }
+      if (els.roomConnBadge) {
+        const isLive = roomStatus === 'connected' || roomStatus === 'polling';
+        els.roomConnBadge.classList?.toggle('is-connected', isLive);
+        if (roomStatus === 'connected') els.roomConnBadge.textContent = 'Live';
+        else if (roomStatus === 'polling') els.roomConnBadge.textContent = 'Live Poll';
+        else if (roomStatus === 'reconnecting') els.roomConnBadge.textContent = 'Reconnecting…';
+        else if (roomStatus === 'error' || roomStatus === 'unavailable') {
+          els.roomConnBadge.textContent = 'Offline Sync';
+        } else {
+          els.roomConnBadge.textContent = 'Connecting…';
+        }
+      }
+      if (els.roomViewersPill) {
+        els.roomViewersPill.textContent = `${viewerCount} watching`;
+      }
+      renderPresenceList(els.roomPresenceChips, members);
+      if (els.roomLeaveBtn) {
+        els.roomLeaveBtn.textContent = activeRoom.isHost ? 'End Room' : 'Leave Room';
+      }
+    }
+
+    if (els.roomLobbyView) els.roomLobbyView.hidden = inRoom;
+    if (els.roomActiveView) els.roomActiveView.hidden = !inRoom;
+
+    if (inRoom) {
+      if (els.roomActiveRoleKicker) {
+        els.roomActiveRoleKicker.textContent = activeRoom.isHost
+          ? 'Hosting Live Watch Room'
+          : `Watching ${activeRoom.hostName || 'Host'}'s Room`;
+      }
+      if (els.roomActiveCodeLabel) els.roomActiveCodeLabel.textContent = activeRoom.code;
+      if (els.roomInviteUrlLabel) els.roomInviteUrlLabel.textContent = buildRoomUrl(activeRoom.code);
+      if (els.roomActiveViewersCount) els.roomActiveViewersCount.textContent = String(viewerCount);
+      renderPresenceList(els.roomModalMembersList, members);
+      if (els.roomModalLeaveBtn) {
+        els.roomModalLeaveBtn.textContent = activeRoom.isHost
+          ? 'End Room for Everyone'
+          : 'Leave Watch Room';
+      }
+    } else {
+      setRoomModalTab(roomModalTab);
+    }
+  }
+
+  function setRoomModalTab(nextTab) {
+    roomModalTab = nextTab === 'join' ? 'join' : 'create';
+    const isJoin = roomModalTab === 'join';
+    els.roomTabCreate?.classList.toggle('is-active', !isJoin);
+    els.roomTabCreate?.setAttribute('aria-pressed', String(!isJoin));
+    els.roomTabJoin?.classList.toggle('is-active', isJoin);
+    els.roomTabJoin?.setAttribute('aria-pressed', String(isJoin));
+    if (els.roomCreatePanel) els.roomCreatePanel.hidden = isJoin;
+    if (els.roomJoinPanel) els.roomJoinPanel.hidden = !isJoin;
+  }
+
+  function openRoomModal(defaultTab = 'create') {
+    if (!els.roomModal) return;
+    if (!activeRoom) {
+      roomModalTab = defaultTab === 'join' ? 'join' : 'create';
+    }
+    if (els.roomFeedback) {
+      els.roomFeedback.textContent = apiAvailable
+        ? ''
+        : 'Offline Preview · Start the local server (npm start) to use Live Watch Rooms.';
+    }
+    if (els.roomCreateSubmitBtn) els.roomCreateSubmitBtn.disabled = !apiAvailable || roomInFlight;
+    if (els.roomJoinSubmitBtn) els.roomJoinSubmitBtn.disabled = !apiAvailable || roomInFlight;
+    renderRoomUi();
+    openDialog(els.roomModal);
+  }
+
+  async function copyRoomInviteLink(feedbackEl = null) {
+    if (!activeRoom) return;
+    const inviteUrl = buildRoomUrl(activeRoom.code);
+    try {
+      if (global.navigator?.clipboard?.writeText) {
+        await global.navigator.clipboard.writeText(inviteUrl);
+        if (feedbackEl) feedbackEl.textContent = `Copied invite link: ${inviteUrl}`;
+        showToast('Copied Watch Room invite link!');
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    if (feedbackEl) feedbackEl.textContent = `Share link: ${inviteUrl}`;
+    showToast(`Watch Room link: ${inviteUrl}`);
+  }
+
+  function teardownRoomRealtime() {
+    if (roomRealtimeClient) {
+      try {
+        roomRealtimeClient.close();
+      } catch {
+        // Ignore teardown errors
+      }
+      roomRealtimeClient = null;
+    }
+    if (roomPollTimer !== null) {
+      if (typeof clearInterval === 'function') {
+        clearInterval(roomPollTimer);
+      }
+      roomPollTimer = null;
+    }
+    if (roomFilterSyncTimer !== null) {
+      clearTimeout(roomFilterSyncTimer);
+      roomFilterSyncTimer = null;
+    }
+    roomStatus = 'idle';
+    roomPresence = { count: 0, members: [] };
+  }
+
+  function cacheRoomItems(itemsList) {
+    if (!Array.isArray(itemsList)) return;
+    for (const item of itemsList) {
+      if (item && typeof item.id === 'string' && !catalogById.has(item.id)) {
+        catalogById.set(item.id, item);
+      }
+    }
+  }
+
+  async function settleRoomSpin(spin, { animate = true } = {}) {
+    if (!activeRoom || !spin || !spin.selected) return;
+    const spinKey = spin.spinId || `${spin.id}:${spin.startedAt || ''}`;
+    if (spinKey && (spinKey === roomLastSettledSpinId || spinKey === roomActiveAnimatingSpinId)) {
+      return;
+    }
+    roomActiveAnimatingSpinId = spinKey;
+    cacheRoomItems([spin.selected]);
+
+    if (spin.filters) {
+      applyRoomFiltersToLocalState(spin.filters);
+    }
+    if (wheelMode === 'knockout') {
+      wheelMode = 'sample';
+    }
+
+    if (Array.isArray(spin.sliceIds) && spin.sliceIds.length > 0) {
+      const rebuilt = spin.sliceIds.map((id) => catalogById.get(id)).filter(Boolean);
+      if (!rebuilt.some((item) => item.id === spin.selected.id)) {
+        rebuilt.push(spin.selected);
+      }
+      wheelSlices = rebuilt;
+      wheel.setSlices(wheelSlices);
+    } else if (
+      wheelSlices.length === 0 ||
+      !wheelSlices.some((slice) => slice.id === spin.selected.id)
+    ) {
+      const eligible = getFilteredEligible();
+      const basePool = wheelMode === 'full' ? [...eligible] : sampleUniform(eligible, 24);
+      if (!basePool.some((item) => item.id === spin.selected.id)) {
+        const insertAt =
+          Number.isInteger(spin.winnerIndex) && spin.winnerIndex >= 0
+            ? Math.min(spin.winnerIndex, basePool.length)
+            : 0;
+        basePool.splice(insertAt, 0, spin.selected);
+      }
+      wheelSlices = basePool;
+      wheel.setSlices(wheelSlices);
+    }
+
+    let winnerIndex = wheelSlices.findIndex((slice) => slice.id === spin.selected.id);
+    if (winnerIndex === -1) {
+      winnerIndex = 0;
+      wheelSlices = [spin.selected, ...wheelSlices];
+      wheel.setSlices(wheelSlices);
+    }
+
+    spinInFlight = true;
+    try {
+      if (animate) {
+        sound.unlock();
+        els.needleReadout?.classList.remove('locked-in');
+        motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
+        await wheel.spinToIndex(winnerIndex);
+        sound.playWin();
+      }
+      if (els.needleText) els.needleText.textContent = formatReadout(spin.selected);
+      els.needleReadout?.classList.add('locked-in');
+      updateProgramNote(spin.selected);
+      motion.animateWinnerLock(els.needleReadout, document.getElementById('program-note'));
+      roomLastSettledSpinId = spinKey;
+    } finally {
+      roomActiveAnimatingSpinId = null;
+      spinInFlight = false;
+      renderPoolAndWheel(true);
+      applyRoomControlLocks();
+    }
+
+    showWinnerModal(spin.selected, getPersonalQueueEntry(spin.selected.id));
+  }
+
+  async function applyRoomKnockoutUpdate(ko, { action = 'round', animate = true } = {}) {
+    if (!activeRoom) return;
+    const koKey = getKnockoutSettlementKey(ko);
+    if (koKey === roomLastKnockoutKey || koKey === roomActiveAnimatingKnockoutKey) {
+      return;
+    }
+
+    if (!ko) {
+      knockoutState = { order: [], pool: [], eliminated: [], champion: null };
+      roomLastKnockoutKey = koKey;
+      if (wheelMode === 'knockout') {
+        wheelMode = preMoodWheelMode || 'sample';
+      }
+      renderPoolAndWheel(false);
+      applyRoomControlLocks();
+      return;
+    }
+
+    cacheRoomItems([...(ko.order || []), ...(ko.pool || []), ...(ko.eliminated || []), ko.champion]);
+    wheelMode = 'knockout';
+    roomActiveAnimatingKnockoutKey = koKey;
+
+    try {
+      if (animate && action === 'round' && ko.lastEliminated) {
+        const prePool =
+          wheelSlices.length > 1 && wheelSlices.some((s) => s.id === ko.lastEliminated.id)
+            ? [...wheelSlices]
+            : [...(ko.pool || []), ko.lastEliminated];
+        const elimIdx = Math.max(
+          0,
+          prePool.findIndex((item) => item.id === ko.lastEliminated.id),
+        );
+        wheelSlices = prePool;
+        wheel.setSlices(wheelSlices);
+        wheel.setStageView?.('contact', {
+          bracket: Array.isArray(ko.order) && ko.order.length > 0 ? ko.order : prePool,
+          eliminatedIds: (ko.eliminated || [])
+            .filter((item) => item.id !== ko.lastEliminated.id)
+            .map((item) => item.id),
+          championId: null,
+        });
+        spinInFlight = true;
+        sound.unlock();
+        els.needleReadout?.classList.remove('locked-in');
+        motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
+        await wheel.spinToIndex(elimIdx);
+        sound.playWin();
+      }
+
+      knockoutState = {
+        order: Array.isArray(ko.order) ? ko.order : [],
+        pool: Array.isArray(ko.pool) ? ko.pool : [],
+        eliminated: Array.isArray(ko.eliminated) ? ko.eliminated : [],
+        champion: ko.champion || null,
+      };
+      wheelSlices = [...knockoutState.pool];
+      wheel.setSlices(wheelSlices);
+      roomLastKnockoutKey = koKey;
+    } finally {
+      roomActiveAnimatingKnockoutKey = null;
+      spinInFlight = false;
+      renderPoolAndWheel(true);
+      applyRoomControlLocks();
+    }
+
+    if (knockoutState.champion) {
+      if (els.needleText) els.needleText.textContent = formatReadout(knockoutState.champion);
+      els.needleReadout?.classList.add('locked-in');
+      updateProgramNote(knockoutState.champion);
+      motion.animateWinnerLock(els.needleReadout, document.getElementById('program-note'));
+      showWinnerModal(
+        knockoutState.champion,
+        getPersonalQueueEntry(knockoutState.champion.id),
+        { isKnockoutChampion: true },
+      );
+    } else if (ko.lastEliminated) {
+      if (els.needleText) {
+        els.needleText.textContent = `Eliminated: ${ko.lastEliminated.title} (${knockoutState.pool.length} left)`;
+      }
+      showToast(`Eliminated ${ko.lastEliminated.title} · ${knockoutState.pool.length} left`);
+    }
+  }
+
+  async function reconcileRoomStateFromServer(code) {
+    if (!apiAvailable || !activeRoom || activeRoom.code !== code) return;
+    try {
+      const data = await apiJson(`/api/rooms/${encodeURIComponent(code)}`, { method: 'GET' });
+      if (!data?.room || !activeRoom || activeRoom.code !== code) return;
+      const prevFiltersJson = JSON.stringify(activeRoom.filters || {});
+      activeRoom = { ...data.room, isHost: Boolean(data.room.isHost) };
+      if (!activeRoom.isHost && JSON.stringify(activeRoom.filters || {}) !== prevFiltersJson) {
+        applyRoomFiltersToLocalState(activeRoom.filters);
+        renderPoolAndWheel(false);
+        applyRoomControlLocks();
+      }
+      if (activeRoom.activeSpin) {
+        await settleRoomSpin(activeRoom.activeSpin, { animate: true });
+      }
+      if (activeRoom.knockout) {
+        await applyRoomKnockoutUpdate(activeRoom.knockout, { action: 'sync', animate: false });
+      }
+      renderRoomUi();
+    } catch (err) {
+      if (err?.status === 404 && activeRoom?.code === code) {
+        teardownRoomRealtime();
+        activeRoom = null;
+        applyRoomControlLocks();
+        renderRecommendedNavControls();
+        renderMediumBreakdown();
+        renderRoomUi();
+        renderPoolAndWheel(false);
+        showToast('Watch Room ended or expired.');
+      }
+    }
+  }
+
+  function handleRoomBroadcast(eventName, payload) {
+    if (!activeRoom) return;
+    if (payload?.code && payload.code !== activeRoom.code) return;
+
+    if (eventName === 'room_closed') {
+      teardownRoomRealtime();
+      activeRoom = null;
+      roomLastSettledSpinId = null;
+      roomActiveAnimatingSpinId = null;
+      roomLastKnockoutKey = null;
+      roomActiveAnimatingKnockoutKey = null;
+      applyRoomControlLocks();
+      renderRecommendedNavControls();
+      renderMediumBreakdown();
+      renderRoomUi();
+      renderPoolAndWheel(false);
+      showToast('The Host ended this Watch Room.');
+      return;
+    }
+
+    if (eventName === 'filters_updated') {
+      if (activeRoom.isHost) return;
+      if (payload?.room) {
+        activeRoom = { ...payload.room, isHost: false };
+      } else if (payload?.filters) {
+        activeRoom.filters = payload.filters;
+      }
+      applyRoomFiltersToLocalState(payload?.filters || activeRoom.filters);
+      renderPoolAndWheel(false);
+      applyRoomControlLocks();
+      renderRoomUi();
+      return;
+    }
+
+    if (eventName === 'spin_started') {
+      const spin = payload?.spin || payload?.room?.activeSpin || null;
+      if (payload?.room) {
+        activeRoom = { ...payload.room, isHost: activeRoom.isHost };
+      }
+      settleRoomSpin(spin, { animate: true });
+      return;
+    }
+
+    if (eventName === 'knockout_updated') {
+      const ko = payload?.knockout ?? payload?.room?.knockout ?? null;
+      if (payload?.room) {
+        activeRoom = { ...payload.room, isHost: activeRoom.isHost };
+      }
+      if (activeRoom.isHost && payload?.action !== 'sync') return;
+      applyRoomKnockoutUpdate(ko, { action: payload?.action || 'round', animate: true });
+    }
+  }
+
+  function connectRoomRealtime(room) {
+    teardownRoomRealtime();
+    if (!room) return;
+
+    if (
+      publicConfig.supabaseConfigured &&
+      publicConfig.realtimeWsUrl &&
+      publicConfig.supabasePublishableKey &&
+      global.CR?.realtime?.createRoomRealtimeClient
+    ) {
+      if (!roomUserKey) {
+        roomUserKey = `viewer-${cryptoRandomInt(1000000).toString(36)}-${Date.now().toString(36)}`;
+      }
+      const fallbackName = room.isHost
+        ? room.hostName || 'Host'
+        : roomDisplayName ||
+          (sessionState.authenticated
+            ? sessionState.supabaseUser?.email || sessionState.session?.id || 'Guest'
+            : 'Guest');
+      let hasJoinedOnce = false;
+      roomRealtimeClient = global.CR.realtime.createRoomRealtimeClient({
+        wsUrl: publicConfig.realtimeWsUrl,
+        apiKey: publicConfig.supabasePublishableKey,
+        topic: room.topic,
+        userKey: roomUserKey,
+        meta: {
+          name: fallbackName,
+          isHost: Boolean(room.isHost),
+          role: room.isHost ? 'host' : 'guest',
+        },
+        onBroadcast: handleRoomBroadcast,
+        onPresence: (presence) => {
+          roomPresence = presence || { count: 0, members: [] };
+          renderRoomUi();
+        },
+        onStatusChange: (nextStatus) => {
+          roomStatus = nextStatus;
+          if (nextStatus === 'connected') {
+            if (hasJoinedOnce) {
+              reconcileRoomStateFromServer(room.code);
+            } else {
+              hasJoinedOnce = true;
+            }
+          }
+          renderRoomUi();
+        },
+      });
+    } else {
+      roomStatus = 'polling';
+      roomPollTimer = setInterval(() => {
+        if (activeRoom?.code) {
+          reconcileRoomStateFromServer(activeRoom.code);
+        }
+      }, 2000);
+      renderRoomUi();
+    }
+  }
+
+  async function createRoom(hostName = '') {
+    if (!apiAvailable || roomInFlight) return null;
+    roomInFlight = true;
+    if (els.roomCreateSubmitBtn) els.roomCreateSubmitBtn.disabled = true;
+    try {
+      const cleanHostName = String(hostName || '').trim().slice(0, 24);
+      if (cleanHostName) roomDisplayName = cleanHostName;
+      const data = await apiJson('/api/rooms', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(cleanHostName ? { hostName: cleanHostName } : {}),
+          filters: buildRoomFiltersPayload(),
+        }),
+      });
+      activeRoom = data.room;
+      roomLastSettledSpinId = activeRoom.activeSpin?.spinId || null;
+      roomLastKnockoutKey = getKnockoutSettlementKey(activeRoom.knockout);
+      if (wheelMode === 'knockout' && knockoutState.order.length > 0) {
+        try {
+          const koRes = await apiJson(`/api/rooms/${encodeURIComponent(activeRoom.code)}/knockout`, {
+            method: 'POST',
+            body: JSON.stringify({
+              action: 'start',
+              contestantIds: knockoutState.order.map((item) => item.id),
+              filters: buildRoomFiltersPayload(),
+            }),
+          });
+          if (koRes?.room) activeRoom = koRes.room;
+          if (koRes?.knockout) {
+            roomLastKnockoutKey = getKnockoutSettlementKey(koRes.knockout);
+          }
+        } catch {
+          // Room created cleanly; initial bracket sync best-effort
+        }
+      }
+      connectRoomRealtime(activeRoom);
+      applyRoomControlLocks();
+      renderRecommendedNavControls();
+      renderMediumBreakdown();
+      renderPoolAndWheel(true);
+      renderRoomUi();
+      showToast(`Watch Room ${activeRoom.code} created!`);
+      return activeRoom;
+    } catch (err) {
+      if (els.roomFeedback) els.roomFeedback.textContent = err.message || 'Unable to create Watch Room.';
+      showToast(err.message || 'Unable to create Watch Room.');
+      return null;
+    } finally {
+      roomInFlight = false;
+      if (els.roomCreateSubmitBtn) els.roomCreateSubmitBtn.disabled = !apiAvailable;
+    }
+  }
+
+  async function joinRoom(rawCodeOrLink, guestName = '', { silentMissing = false } = {}) {
+    if (!apiAvailable || roomInFlight) return null;
+    const code = extractRoomCodeFromInput(rawCodeOrLink);
+    if (!code) {
+      const msg = 'Enter a valid 6-character Watch Room code or invite link.';
+      if (els.roomFeedback) els.roomFeedback.textContent = msg;
+      if (!silentMissing) showToast(msg);
+      return null;
+    }
+    roomInFlight = true;
+    if (els.roomJoinSubmitBtn) els.roomJoinSubmitBtn.disabled = true;
+    try {
+      const cleanGuestName = String(guestName || '').trim().slice(0, 24);
+      if (cleanGuestName) roomDisplayName = cleanGuestName;
+      const data = await apiJson(`/api/rooms/${encodeURIComponent(code)}`, { method: 'GET' });
+      if (!data?.room) {
+        throw new Error('Watch room not found or expired.');
+      }
+      activeRoom = data.room;
+      roomLastSettledSpinId = null;
+      roomLastKnockoutKey = null;
+      applyRoomFiltersToLocalState(activeRoom.filters);
+      renderPoolAndWheel(false);
+      connectRoomRealtime(activeRoom);
+      applyRoomControlLocks();
+      renderRecommendedNavControls();
+      renderMediumBreakdown();
+      renderRoomUi();
+      if (activeRoom.activeSpin) {
+        await settleRoomSpin(activeRoom.activeSpin, { animate: true });
+      }
+      if (activeRoom.knockout) {
+        await applyRoomKnockoutUpdate(activeRoom.knockout, { action: 'sync', animate: false });
+      }
+      showToast(
+        activeRoom.isHost
+          ? `Rejoined Watch Room ${activeRoom.code} as Host.`
+          : `Joined Watch Room ${activeRoom.code}!`,
+      );
+      return activeRoom;
+    } catch (err) {
+      const msg = err.message || 'Watch room not found or expired.';
+      if (els.roomFeedback) els.roomFeedback.textContent = msg;
+      showToast(msg);
+      return null;
+    } finally {
+      roomInFlight = false;
+      if (els.roomJoinSubmitBtn) els.roomJoinSubmitBtn.disabled = !apiAvailable;
+    }
+  }
+
+  async function leaveOrCloseRoom() {
+    if (!activeRoom) return;
+    const wasHost = Boolean(activeRoom.isHost);
+    const code = activeRoom.code;
+    teardownRoomRealtime();
+    activeRoom = null;
+    roomLastSettledSpinId = null;
+    roomActiveAnimatingSpinId = null;
+    roomLastKnockoutKey = null;
+    roomActiveAnimatingKnockoutKey = null;
+    applyRoomControlLocks();
+    renderRecommendedNavControls();
+    renderMediumBreakdown();
+    renderRoomUi();
+    renderPoolAndWheel(false);
+    if (els.roomModal?.open) {
+      await closeDialog(els.roomModal);
+    }
+    if (wasHost && apiAvailable) {
+      try {
+        await apiJson(`/api/rooms/${encodeURIComponent(code)}`, { method: 'DELETE' });
+      } catch {
+        // Ignore close cleanup errors
+      }
+    }
+    showToast(wasHost ? `Ended Watch Room ${code}.` : `Left Watch Room ${code}.`);
+  }
+
+  async function syncRoomFiltersNow() {
+    if (!apiAvailable || !activeRoom?.isHost) return;
+    try {
+      const data = await apiJson(`/api/rooms/${encodeURIComponent(activeRoom.code)}/filters`, {
+        method: 'PATCH',
+        body: JSON.stringify({ filters: buildRoomFiltersPayload() }),
+      });
+      if (data?.room) {
+        activeRoom = data.room;
+      }
+    } catch (err) {
+      showToast(err.message || 'Unable to sync Watch Room filters.');
+    }
+  }
+
+  function scheduleHostRoomFilterSync(immediate = false) {
+    if (!apiAvailable || !activeRoom?.isHost) return;
+    if (roomFilterSyncTimer !== null) {
+      clearTimeout(roomFilterSyncTimer);
+      roomFilterSyncTimer = null;
+    }
+    if (immediate) {
+      syncRoomFiltersNow();
+      return;
+    }
+    roomFilterSyncTimer = setTimeout(() => {
+      roomFilterSyncTimer = null;
+      syncRoomFiltersNow();
+    }, 220);
+  }
+
+  async function syncHostRoomKnockoutAction(action) {
+    if (!apiAvailable || !activeRoom?.isHost) return null;
+    try {
+      const data = await apiJson(`/api/rooms/${encodeURIComponent(activeRoom.code)}/knockout`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action,
+          ...(action === 'start' ? { filters: buildRoomFiltersPayload() } : {}),
+        }),
+      });
+      if (data?.room) {
+        activeRoom = data.room;
+      }
+      if (action === 'start' && data?.knockout) {
+        await applyRoomKnockoutUpdate(data.knockout, { action: 'start', animate: false });
+      } else if (action === 'reset') {
+        roomLastKnockoutKey = getKnockoutSettlementKey(null);
+      }
+      return data;
+    } catch (err) {
+      showToast(err.message || 'Unable to sync Knockout bracket.');
+      return null;
+    }
+  }
+
+  async function runSyncedRoomSpin() {
+    if (!apiAvailable || !activeRoom?.isHost) return;
+    const spinFilters = buildRoomFiltersPayload();
+    const useSliceIds =
+      (wheelMode === 'sample' || wheelMode === 'mood') && wheelSlices.length > 0;
+    const data = await apiJson(`/api/rooms/${encodeURIComponent(activeRoom.code)}/spin`, {
+      method: 'POST',
+      body: JSON.stringify({
+        filters: spinFilters,
+        ...(useSliceIds ? { sliceIds: wheelSlices.map((s) => s.id) } : {}),
+        excludeIds: [],
+      }),
+    });
+    if (data?.room) {
+      activeRoom = data.room;
+    }
+    if (data?.spin) {
+      const spinKey = data.spin.spinId || `${data.spin.id}:${data.spin.startedAt || ''}`;
+      roomActiveAnimatingSpinId = spinKey;
+      try {
+        let winnerIndex = wheelSlices.findIndex((s) => s.id === data.spin.selected.id);
+        if (winnerIndex === -1) {
+          winnerIndex = Number.isInteger(data.spin.winnerIndex) ? data.spin.winnerIndex : 0;
+          wheelSlices.splice(Math.min(winnerIndex, wheelSlices.length), 0, data.spin.selected);
+          wheel.setSlices(wheelSlices);
+        }
+        await wheel.spinToIndex(winnerIndex);
+        sound.playWin();
+        if (els.needleText) els.needleText.textContent = formatReadout(data.spin.selected);
+        els.needleReadout?.classList.add('locked-in');
+        updateProgramNote(data.spin.selected);
+        motion.animateWinnerLock(els.needleReadout, document.getElementById('program-note'));
+        roomLastSettledSpinId = spinKey;
+      } finally {
+        roomActiveAnimatingSpinId = null;
+      }
+      showWinnerModal(data.spin.selected, getPersonalQueueEntry(data.spin.selected.id));
+    }
+  }
+
   async function recordPickedSelection(picked) {
     let queueEntry = null;
     if (apiAvailable) {
@@ -2870,6 +4069,31 @@
   }
 
   async function handleKnockoutSpin() {
+    if (activeRoom?.isHost) {
+      const ko = activeRoom.knockout;
+      if (!ko || ko.status !== 'active') {
+        const started = await syncHostRoomKnockoutAction('start');
+        if (!started?.knockout) return;
+        if (started.knockout.champion) {
+          showWinnerModal(
+            started.knockout.champion,
+            getPersonalQueueEntry(started.knockout.champion.id),
+            { isKnockoutChampion: true },
+          );
+          return;
+        }
+      }
+      const data = await apiJson(`/api/rooms/${encodeURIComponent(activeRoom.code)}/knockout`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'round' }),
+      });
+      if (data?.room) activeRoom = data.room;
+      if (data?.knockout) {
+        await applyRoomKnockoutUpdate(data.knockout, { action: 'round', animate: true });
+      }
+      return;
+    }
+
     if (knockoutState.pool.length === 0 || knockoutState.champion) return;
 
     if (knockoutState.pool.length === 1) {
@@ -2919,7 +4143,7 @@
   }
 
   async function handleSpin() {
-    if (spinInFlight || wheel.isSpinning()) return;
+    if (isRoomGuest() || spinInFlight || wheel.isSpinning()) return;
     if (wheelMode === 'knockout') {
       if (knockoutState.pool.length === 0 || knockoutState.champion) return;
       spinInFlight = true;
@@ -2930,6 +4154,22 @@
         await handleKnockoutSpin();
       } catch (err) {
         showToast(err.message || 'Unable to run knockout spin.');
+      } finally {
+        spinInFlight = false;
+        if (onlineMode) renderPoolAndWheel(true);
+      }
+      return;
+    }
+
+    if (activeRoom?.isHost) {
+      spinInFlight = true;
+      sound.unlock();
+      els.needleReadout?.classList.remove('locked-in');
+      motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
+      try {
+        await runSyncedRoomSpin();
+      } catch (err) {
+        showToast(err.message || 'Unable to spin Watch Room.');
       } finally {
         spinInFlight = false;
         if (onlineMode) renderPoolAndWheel(true);
@@ -3079,7 +4319,7 @@
   function setupEventListeners() {
     els.filterPools?.addEventListener('click', (e) => {
       const btn = e.target.closest('button');
-      if (!btn || spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || !btn || spinInFlight || wheel.isSpinning()) return;
       if (btn.dataset.pool === 'all') {
         const allActive = ALL_TYPES.every((t) => activeFilters.types.includes(t));
         activeFilters.types = allActive ? [] : [...ALL_TYPES];
@@ -3092,11 +4332,12 @@
       renderPoolFilterButtons();
       renderPoolAndWheel(false);
       motion.animateFilterChange(els.wheelShell);
+      scheduleHostRoomFilterSync(true);
     });
 
     els.filterTiers?.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-tier]');
-      if (!btn || spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || !btn || spinInFlight || wheel.isSpinning()) return;
       const tier = btn.dataset.tier;
       activeFilters.tiers = activeFilters.tiers.includes(tier)
         ? activeFilters.tiers.filter((x) => x !== tier)
@@ -3104,35 +4345,41 @@
       renderPoolFilterButtons();
       renderPoolAndWheel(false);
       motion.animateFilterChange(els.wheelShell);
+      scheduleHostRoomFilterSync(true);
     });
 
     els.filterDecade?.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-decade]');
-      if (!btn || spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || !btn || spinInFlight || wheel.isSpinning()) return;
       const next = btn.dataset.decade || 'all';
       activeFilters.decade = activeFilters.decade === next && next !== 'all' ? 'all' : next;
       renderPoolFilterButtons();
       renderPoolAndWheel(false);
       motion.animateFilterChange(els.wheelShell);
+      scheduleHostRoomFilterSync(true);
     });
 
     els.filterLanguage?.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-language]');
-      if (!btn || spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || !btn || spinInFlight || wheel.isSpinning()) return;
       const next = btn.dataset.language || 'all';
       activeFilters.language = activeFilters.language === next && next !== 'all' ? 'all' : next;
       renderPoolFilterButtons();
       renderPoolAndWheel(false);
       motion.animateFilterChange(els.wheelShell);
+      scheduleHostRoomFilterSync(true);
     });
 
     els.filterSearch?.addEventListener('input', () => {
+      if (isRoomGuest()) return;
       activeFilters.search = els.filterSearch.value;
       syncSearchClearButton();
       renderPoolAndWheel(false);
+      scheduleHostRoomFilterSync(false);
     });
 
     els.searchClearBtn?.addEventListener('click', () => {
+      if (isRoomGuest()) return;
       if (els.filterSearch) {
         els.filterSearch.value = '';
         els.filterSearch.focus();
@@ -3140,6 +4387,7 @@
       activeFilters.search = '';
       syncSearchClearButton();
       renderPoolAndWheel(false);
+      scheduleHostRoomFilterSync(true);
     });
 
     els.themeToggleBtn?.addEventListener('click', () => {
@@ -3148,14 +4396,16 @@
     });
 
     els.filterSubcategory?.addEventListener('change', () => {
-      if (spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || spinInFlight || wheel.isSpinning()) return;
       activeFilters.subcategory = els.filterSubcategory.value || 'all';
       syncSubcategoryTriggerLabel();
       renderPoolAndWheel(false);
+      scheduleHostRoomFilterSync(true);
     });
 
     els.subcategoryTriggerBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (isRoomGuest()) return;
       if (els.subcategoryPopover?.hidden) {
         openSubcategoryPopover();
       } else {
@@ -3181,8 +4431,9 @@
     });
 
     const setWheelMode = (nextMode) => {
-      if (spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || spinInFlight || wheel.isSpinning()) return;
       if (wheelMode === nextMode && nextMode !== 'knockout') return;
+      const wasKnockout = wheelMode === 'knockout';
       moodState = null;
       wheelMode = nextMode;
       if (nextMode === 'sample' || nextMode === 'full') {
@@ -3190,16 +4441,30 @@
       }
       renderPoolAndWheel(false);
       wheel.nudgeSettle();
+      if (activeRoom?.isHost) {
+        if (nextMode === 'knockout') {
+          syncHostRoomKnockoutAction('start');
+        } else if (wasKnockout && activeRoom.knockout) {
+          syncHostRoomKnockoutAction('reset');
+        }
+        scheduleHostRoomFilterSync(true);
+      }
     };
     els.modeSampleBtn?.addEventListener('click', () => setWheelMode('sample'));
     els.modeFullBtn?.addEventListener('click', () => setWheelMode('full'));
     els.modeKnockoutBtn?.addEventListener('click', () => setWheelMode('knockout'));
     els.knockoutResetBtn?.addEventListener('click', () => {
-      if (spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || spinInFlight || wheel.isSpinning()) return;
       renderPoolAndWheel(false);
       wheel.nudgeSettle();
+      if (activeRoom?.isHost) {
+        syncHostRoomKnockoutAction('start');
+      }
     });
-    els.moodBuilderBtn?.addEventListener('click', openMoodModal);
+    els.moodBuilderBtn?.addEventListener('click', () => {
+      if (isRoomGuest()) return;
+      openMoodModal();
+    });
     els.moodModalCloseBtn?.addEventListener('click', () => closeDialog(els.moodModal));
     els.moodPresets?.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-mood-preset]');
@@ -3209,15 +4474,16 @@
     });
     els.moodForm?.addEventListener('submit', handleMoodBuildSubmit);
     els.moodExitBtn?.addEventListener('click', () => {
-      if (spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || spinInFlight || wheel.isSpinning()) return;
       moodState = null;
       wheelMode = preMoodWheelMode || 'sample';
       renderPoolAndWheel(false);
       wheel.nudgeSettle();
+      scheduleHostRoomFilterSync(true);
     });
 
     els.resetFiltersBtn?.addEventListener('click', () => {
-      if (spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || spinInFlight || wheel.isSpinning()) return;
       if (wheelMode === 'mood') {
         moodState = null;
         wheelMode = preMoodWheelMode || 'sample';
@@ -3236,11 +4502,12 @@
       syncSearchClearButton();
       renderPoolFilterButtons();
       renderPoolAndWheel(false);
+      scheduleHostRoomFilterSync(true);
     });
 
     els.mediumIndexGrid?.addEventListener('click', (e) => {
       const card = e.target.closest('[data-jump-type]');
-      if (!card || spinInFlight || wheel.isSpinning()) return;
+      if (isRoomGuest() || !card || spinInFlight || wheel.isSpinning()) return;
       if (wheelMode === 'mood') {
         moodState = null;
         wheelMode = preMoodWheelMode || 'sample';
@@ -3253,6 +4520,7 @@
       syncSubcategoryTriggerLabel();
       renderPoolFilterButtons();
       renderPoolAndWheel(false);
+      scheduleHostRoomFilterSync(true);
       document.getElementById('broadsheet-hero')?.scrollIntoView({ behavior: 'smooth' });
     });
 
@@ -3262,6 +4530,8 @@
     els.openSessionDrawerBtn?.addEventListener('click', () => openSessionModal('login'));
     els.sessionCloseBtn?.addEventListener('click', () => closeDialog(els.sessionModal));
 
+    els.authMethodEmail?.addEventListener('click', () => setAuthMethod('email'));
+    els.authMethodSession?.addEventListener('click', () => setAuthMethod('session'));
     els.authTabLogin?.addEventListener('click', () => setAuthMode('login'));
     els.authTabRegister?.addEventListener('click', () => setAuthMode('register'));
 
@@ -3281,12 +4551,14 @@
 
     els.sessionSwitchBtn?.addEventListener('click', () => {
       showAuthViewWhileSignedIn = true;
+      pendingEmailConfirmation = null;
       if (els.authPassword) els.authPassword.value = '';
       if (els.authPasswordConfirm) els.authPasswordConfirm.value = '';
       setPasswordVisibility(false);
       renderSessionModalView();
       if (els.sessionFeedback) els.sessionFeedback.textContent = '';
-      els.authSessionId?.focus();
+      if (authMethod === 'email') els.authEmail?.focus();
+      else els.authSessionId?.focus();
     });
 
     els.authBackToActiveBtn?.addEventListener('click', () => {
@@ -3296,17 +4568,17 @@
     });
 
     els.sessionWatchRegion?.addEventListener('change', () => {
-      setWatchRegion(els.sessionWatchRegion.value);
+      persistSupabaseWatchRegion(els.sessionWatchRegion.value);
       refreshVisibleWatchPanels();
     });
 
     els.winnerWatchRegion?.addEventListener('change', () => {
-      setWatchRegion(els.winnerWatchRegion.value);
+      persistSupabaseWatchRegion(els.winnerWatchRegion.value);
       refreshVisibleWatchPanels();
     });
 
     els.watchModalRegion?.addEventListener('change', () => {
-      setWatchRegion(els.watchModalRegion.value);
+      persistSupabaseWatchRegion(els.watchModalRegion.value);
       refreshVisibleWatchPanels();
     });
 
@@ -3317,6 +4589,11 @@
     els.closeWatchModalBtn?.addEventListener('click', () => closeDialog(els.watchModal));
 
     els.winnerCloseBtn?.addEventListener('click', () => closeDialog(els.winnerModal));
+    els.winnerSigninBtn?.addEventListener('click', async () => {
+      const pickId = currentWinnerId;
+      await closeDialog(els.winnerModal);
+      openSessionModal('login', pickId);
+    });
     els.winnerKeepBtn?.addEventListener('click', async () => {
       if (apiAvailable && !sessionState.authenticated) {
         const pickId = currentWinnerId;
@@ -3324,8 +4601,23 @@
         openSessionModal('login', pickId);
         return;
       }
+      const id = currentWinnerId;
+      if (activeRoom && apiAvailable && sessionState.authenticated && id) {
+        try {
+          const item = catalogById.get(id) || { id };
+          await recordPickedSelection(item);
+          renderQueueList();
+          renderSecondaryDossier(getFilteredEligible().length);
+          showToast('Saved to My Watching (24h)!');
+        } catch (err) {
+          if (!err.handledAuth) {
+            showToast(err.message || 'Unable to save pick.');
+          }
+          return;
+        }
+      }
       await closeDialog(els.winnerModal);
-      els.tabQueue?.click();
+      els.tabQueue?.click?.();
     });
     els.winnerWatchedBtn?.addEventListener('click', async () => {
       const id = currentWinnerId;
@@ -3340,13 +4632,52 @@
       }
     });
     els.winnerRestoreBtn?.addEventListener('click', async () => {
+      if (isRoomGuest()) return;
       const id = currentWinnerId;
       await closeDialog(els.winnerModal);
+      if (activeRoom?.isHost) {
+        const session = getActiveSessionRecord();
+        const inPersonal =
+          session &&
+          (session.activeQueue?.some((e) => e.id === id) ||
+            session.archived?.some((e) => e.id === id));
+        if (inPersonal) {
+          const row = els.queueList?.querySelector(`[data-item-id="${id}"]`);
+          await handleRestore(id, row);
+        } else {
+          showToast('Title remains available on the room reel.');
+        }
+        return;
+      }
       if (id) {
         const row = els.queueList?.querySelector(`[data-item-id="${id}"]`);
         await handleRestore(id, row);
       }
     });
+
+    els.roomNavBtn?.addEventListener('click', () => openRoomModal('create'));
+    els.roomManageBtn?.addEventListener('click', () => openRoomModal('create'));
+    els.roomCloseBtn?.addEventListener('click', () => closeDialog(els.roomModal));
+    els.roomTabCreate?.addEventListener('click', () => setRoomModalTab('create'));
+    els.roomTabJoin?.addEventListener('click', () => setRoomModalTab('join'));
+    els.roomCreateForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await createRoom(els.roomHostNameInput?.value || '');
+    });
+    els.roomJoinForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const joined = await joinRoom(
+        els.roomJoinCodeInput?.value || '',
+        els.roomGuestNameInput?.value || '',
+      );
+      if (joined && els.roomModal?.open) {
+        await closeDialog(els.roomModal);
+      }
+    });
+    els.roomCopyLinkBtn?.addEventListener('click', () => copyRoomInviteLink());
+    els.roomModalCopyBtn?.addEventListener('click', () => copyRoomInviteLink(els.roomFeedback));
+    els.roomLeaveBtn?.addEventListener('click', leaveOrCloseRoom);
+    els.roomModalLeaveBtn?.addEventListener('click', leaveOrCloseRoom);
 
     els.archiveSortRecent?.addEventListener('click', () => {
       if (archiveSortMode === 'recent') return;
@@ -3373,14 +4704,14 @@
       }
     });
 
-    [els.sessionModal, els.winnerModal, els.watchModal, els.recommendModal, els.moodModal].forEach((dlg) => {
+    [els.sessionModal, els.winnerModal, els.watchModal, els.recommendModal, els.moodModal, els.roomModal].forEach((dlg) => {
       dlg?.addEventListener('click', (e) => {
         if (e.target === dlg) closeDialog(dlg);
       });
     });
 
     els.recommendedModeBtn?.addEventListener('click', () => {
-      if (spinInFlight || wheel.isSpinning() || !apiAvailable || recommendedCatalogItems.length === 0) {
+      if (isRoomGuest() || spinInFlight || wheel.isSpinning() || !apiAvailable || recommendedCatalogItems.length === 0) {
         return;
       }
       if (wheelMode === 'mood') {
@@ -3391,6 +4722,7 @@
       renderRecommendedNavControls();
       renderPoolAndWheel(false);
       motion.animateFilterChange(els.wheelShell);
+      scheduleHostRoomFilterSync(true);
     });
 
     els.addMovieBtn?.addEventListener('click', openRecommendModal);
@@ -3411,7 +4743,7 @@
 
     els.spinBtn?.addEventListener('click', handleSpin);
     els.reshuffleBtn?.addEventListener('click', () => {
-      if (!spinInFlight && !wheel.isSpinning()) {
+      if (!isRoomGuest() && !spinInFlight && !wheel.isSpinning()) {
         renderPoolAndWheel(false);
         wheel.nudgeSettle();
       }
@@ -3434,7 +4766,8 @@
         els.winnerModal?.open ||
         els.watchModal?.open ||
         els.recommendModal?.open ||
-        els.moodModal?.open;
+        els.moodModal?.open ||
+        els.roomModal?.open;
       const popoverOpen = Boolean(els.subcategoryPopover && !els.subcategoryPopover.hidden);
       if (modalOpen || popoverOpen) return;
 
@@ -3451,6 +4784,7 @@
 
       if (e.code === 'Space' || e.key === ' ') {
         if (
+          isRoomGuest() ||
           activeTag === 'BUTTON' ||
           activeTag === 'A' ||
           document.activeElement?.dataset?.selectable === 'true' ||
@@ -3461,10 +4795,11 @@
         e.preventDefault();
         handleSpin();
       } else if (e.key === '/') {
+        if (isRoomGuest()) return;
         e.preventDefault();
         els.filterSearch?.focus();
       } else if (String(e.key || '').toLowerCase() === 'r') {
-        if (!els.reshuffleBtn?.disabled && !spinInFlight && !wheel.isSpinning()) {
+        if (!isRoomGuest() && !els.reshuffleBtn?.disabled && !spinInFlight && !wheel.isSpinning()) {
           renderPoolAndWheel(false);
           wheel.nudgeSettle();
         }
@@ -3791,7 +5126,7 @@
   }
 
   function openMoodModal() {
-    if (!els.moodModal) return;
+    if (isRoomGuest() || !els.moodModal) return;
     if (els.moodFeedback) {
       els.moodFeedback.textContent = apiAvailable
         ? ''
@@ -3804,7 +5139,7 @@
 
   async function handleMoodBuildSubmit(e) {
     e.preventDefault();
-    if (moodInFlight || spinInFlight || wheel.isSpinning()) return;
+    if (isRoomGuest() || moodInFlight || spinInFlight || wheel.isSpinning()) return;
     const mood = (els.moodPromptInput?.value || '').trim();
     if (mood.length < 3) {
       if (els.moodFeedback) els.moodFeedback.textContent = 'Enter at least 3 characters describing your mood.';
@@ -3834,7 +5169,7 @@
             ...activeFilters,
             mode: wheelScope === 'recommended' ? 'recommended' : 'all',
           },
-          excludeIds: sessionState.authenticated ? [] : Array.from(guestExcludedIds),
+          excludeIds: activeRoom || sessionState.authenticated ? [] : Array.from(guestExcludedIds),
         }),
       });
 
@@ -3869,6 +5204,7 @@
       await closeDialog(els.moodModal);
       renderPoolAndWheel(false);
       wheel.nudgeSettle();
+      scheduleHostRoomFilterSync(true);
       showToast(`Loaded ${data.items.length} picks for "${mood}"`);
     } catch (err) {
       if (els.moodFeedback) els.moodFeedback.textContent = err.message || 'Unable to build mood wheel.';
@@ -4218,14 +5554,14 @@
     lastExpirySyncAt = now;
     try {
       const meData = await apiJson('/api/sessions/me', { method: 'GET' });
-      if (meData.authenticated && meData.session) {
-        sessionState = { authenticated: true, session: meData.session };
+      if (meData.authenticated && (meData.session || meData.supabaseUser)) {
+        applySessionResponse(meData);
       } else {
         clearPrivateViewState();
       }
       renderQueueList();
       renderArchiveList();
-      renderPoolAndWheel(false);
+      renderPoolAndWheel(Boolean(activeRoom));
     } catch {
       // Ignore transient poll failures
     } finally {
@@ -4349,10 +5685,101 @@
     setInterval(updateLiveCountdowns, 1000);
   }
 
+  async function loadPublicConfig() {
+    try {
+      const res = await fetch('/api/config', { credentials: 'same-origin' });
+      if (!res || !res.ok) return publicConfig;
+      const data = await res.json().catch(() => null);
+      if (data && typeof data === 'object') {
+        publicConfig = {
+          supabaseConfigured: Boolean(data.supabaseConfigured),
+          supabaseUrl: typeof data.supabaseUrl === 'string' ? data.supabaseUrl : '',
+          realtimeWsUrl: typeof data.realtimeWsUrl === 'string' ? data.realtimeWsUrl : '',
+          supabasePublishableKey:
+            typeof data.supabasePublishableKey === 'string' ? data.supabasePublishableKey : '',
+        };
+      }
+    } catch {
+      // Default cleanly to supabaseConfigured: false
+    }
+    return publicConfig;
+  }
+
+  function parseAuthRedirectHash(rawHash) {
+    const trimmed = String(rawHash || '').replace(/^#/, '').trim();
+    if (!trimmed) return null;
+    const params = new URLSearchParams(trimmed);
+    if (params.has('access_token')) {
+      return {
+        kind: 'tokens',
+        accessToken: params.get('access_token') || '',
+        refreshToken: params.get('refresh_token') || '',
+        expiresIn: params.get('expires_in'),
+        type: params.get('type') || '',
+      };
+    }
+    if (params.has('error_description') || params.has('error')) {
+      return {
+        kind: 'error',
+        message:
+          params.get('error_description') ||
+          params.get('error') ||
+          'Email confirmation link is invalid or expired.',
+      };
+    }
+    return null;
+  }
+
+  function scrubLocationHash() {
+    const cleanUrl = `${global.location?.pathname || '/'}${global.location?.search || ''}`;
+    if (global.history && typeof global.history.replaceState === 'function') {
+      global.history.replaceState(null, '', cleanUrl);
+    }
+    if (global.location && typeof global.location.hash === 'string' && global.location.hash) {
+      global.location.hash = '';
+    }
+  }
+
+  async function handleAuthRedirectHash() {
+    const parsed = parseAuthRedirectHash(global.location?.hash || '');
+    if (!parsed) return null;
+    scrubLocationHash();
+    if (parsed.kind === 'error') {
+      return { completed: false, error: parsed.message };
+    }
+    if (!parsed.accessToken) {
+      return { completed: false, error: 'Missing access token in confirmation redirect.' };
+    }
+    try {
+      const payload = {
+        accessToken: parsed.accessToken,
+        refreshToken: parsed.refreshToken,
+      };
+      if (parsed.expiresIn !== null && parsed.expiresIn !== '') {
+        const num = Number(parsed.expiresIn);
+        if (Number.isFinite(num) && num > 0) payload.expiresIn = num;
+      }
+      const data = await apiJson('/api/supabase-auth/complete', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      applySessionResponse(data);
+      guestExcludedIds.clear();
+      return { completed: true, data };
+    } catch (err) {
+      return {
+        completed: false,
+        error: err?.message || 'Unable to complete email sign-in.',
+      };
+    }
+  }
+
   async function init() {
     purgeLegacySessionsStorage();
     prefs = loadPrefs();
-    suggestOnlyMode = new URLSearchParams(global.location?.search || '').get('suggest') === '1';
+    const searchParams = new URLSearchParams(global.location?.search || '');
+    suggestOnlyMode = searchParams.get('suggest') === '1';
+    const initialRoomCode = extractRoomCodeFromInput(searchParams.get('room') || '');
     applyTheme(prefs.theme, { persist: false, refreshCanvas: true });
     if (typeof prefs.muted === 'boolean' && prefs.muted !== sound.isMuted()) {
       sound.setMuted(prefs.muted);
@@ -4375,9 +5802,9 @@
     }
 
     try {
-      const [catRes, meRes, recRes] = await Promise.all([
+      const [catRes, , recRes] = await Promise.all([
         fetch('/api/catalog', { credentials: 'same-origin' }),
-        fetch('/api/sessions/me', { credentials: 'same-origin' }).catch(() => null),
+        loadPublicConfig(),
         fetch('/api/recommendations', { credentials: 'same-origin' }).catch(() => null),
       ]);
 
@@ -4393,16 +5820,19 @@
       onlineMode = true;
       apiAvailable = true;
 
+      const hashOutcome = await handleAuthRedirectHash();
+      const meRes = await fetch('/api/sessions/me', { credentials: 'same-origin' }).catch(() => null);
+
       if (meRes && meRes.ok) {
         const meData = await meRes.json().catch(() => null);
         syncServerClock(meData?.serverNow);
-        if (meData?.authenticated && meData?.session) {
-          sessionState = { authenticated: true, session: meData.session };
-        } else {
-          sessionState = { authenticated: false, session: null };
+        if (meData?.authenticated && (meData?.session || meData?.supabaseUser)) {
+          applySessionResponse(meData);
+        } else if (!hashOutcome?.completed) {
+          applySessionResponse({ authenticated: false });
         }
-      } else {
-        sessionState = { authenticated: false, session: null };
+      } else if (!hashOutcome?.completed) {
+        applySessionResponse({ authenticated: false });
       }
 
       populateSubcategories();
@@ -4412,9 +5842,19 @@
       renderQueueList();
       renderArchiveList();
       renderPoolAndWheel(false);
+      renderRoomUi();
       setInterval(updateLiveCountdowns, 1000);
       motion.playIntro();
-      if (suggestOnlyMode) {
+
+      if (hashOutcome?.completed) {
+        showToast('Email confirmed — signed in!');
+      } else if (hashOutcome?.error) {
+        showToast(hashOutcome.error);
+      }
+
+      if (initialRoomCode) {
+        await joinRoom(initialRoomCode);
+      } else if (suggestOnlyMode) {
         openRecommendModal();
       }
     } catch {
@@ -4426,10 +5866,16 @@
   global.CR = global.CR || {};
   global.CR.app = {
     getSessionState: () => sessionState,
+    getPublicConfig: () => ({ ...publicConfig }),
+    getActiveRoom: () => activeRoom,
     apiJson,
     clearPrivateViewState,
     openSessionModal,
     openWatchModal,
+    openRoomModal,
+    createRoom,
+    joinRoom,
+    leaveOrCloseRoom,
     getWatchRegion,
     setWatchRegion,
     createStarRatingControl,
