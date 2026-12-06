@@ -3,10 +3,19 @@ import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import { parseStateObject } from './state.js';
 import { parseRecommendationsObject } from './recommendations.js';
+import { createSupabaseClient } from './supabaseClient.js';
+import { normalizeRegion } from './watchProviders.js';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_KEY_PREFIX = 'cinema-roulette:';
 const MAX_CAS_ATTEMPTS = 8;
+const ROOM_CODE_REGEX = /^[A-Z0-9_-]{2,32}$/;
+const DEFAULT_ROOM_FILTERS = Object.freeze({
+  pool: 'all',
+  types: [],
+  mood: null,
+  recommendedOnly: false,
+});
 
 const CAS_LUA_SCRIPT = [
   "local cur = redis.call('GET', KEYS[1])",
@@ -87,6 +96,534 @@ function extractNextValue(outcome) {
   return outcome.next ?? outcome.state ?? outcome.record;
 }
 
+function extractSecretString(value) {
+  if (typeof value === 'string' && value.trim().length > 0) {
+    return value.trim();
+  }
+  if (value && typeof value === 'object' && typeof value.secret === 'string' && value.secret.trim().length > 0) {
+    return value.secret.trim();
+  }
+  return '';
+}
+
+function normalizeRoomCode(rawCode) {
+  if (typeof rawCode !== 'string') {
+    throw storageError('Invalid room code.', 400);
+  }
+  const normalized = rawCode.trim().toUpperCase();
+  if (!ROOM_CODE_REGEX.test(normalized)) {
+    throw storageError('Invalid room code.', 400);
+  }
+  return normalized;
+}
+
+function normalizeUserId(rawUserId) {
+  if (typeof rawUserId !== 'string' || !rawUserId.trim()) {
+    throw storageError('User ID is required.', 400);
+  }
+  return rawUserId.trim();
+}
+
+function toEpochMs(value, fallback = null) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : fallback;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const trimmed = value.trim();
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      const asNum = Number(trimmed);
+      if (Number.isFinite(asNum)) return asNum;
+    }
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? ms : fallback;
+  }
+  return fallback;
+}
+
+function toIsoTimestamp(value, fallbackMs = Date.now()) {
+  const ms = toEpochMs(value, fallbackMs);
+  return new Date(ms).toISOString();
+}
+
+function normalizeRoomFilters(filters) {
+  if (!filters || typeof filters !== 'object' || Array.isArray(filters)) {
+    return { ...DEFAULT_ROOM_FILTERS, types: [] };
+  }
+  return {
+    ...filters,
+    pool: typeof filters.pool === 'string' && filters.pool.trim() ? filters.pool.trim() : 'all',
+    types: Array.isArray(filters.types) ? [...filters.types] : [],
+    mood: filters.mood ?? null,
+    recommendedOnly: Boolean(filters.recommendedOnly),
+  };
+}
+
+/**
+ * Parse and normalize a watch room record from SQL snake_case or JS camelCase into canonical camelCase shape.
+ * @param {unknown} raw
+ * @param {string} [fallbackCode]
+ */
+export function parseRoomObject(raw, fallbackCode = '') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const rawCode = raw.code ?? fallbackCode;
+  if (typeof rawCode !== 'string' || !rawCode.trim()) {
+    return null;
+  }
+  const code = rawCode.trim().toUpperCase();
+  if (!ROOM_CODE_REGEX.test(code)) {
+    return null;
+  }
+
+  const hostTokenHash = raw.hostTokenHash ?? raw.host_token_hash;
+  const hostName = raw.hostName ?? raw.host_name;
+  const topic = raw.topic;
+  const createdAt = toEpochMs(raw.createdAt ?? raw.created_at);
+  const expiresAt = toEpochMs(raw.expiresAt ?? raw.expires_at);
+
+  if (
+    typeof hostTokenHash !== 'string' ||
+    !hostTokenHash ||
+    typeof hostName !== 'string' ||
+    !hostName ||
+    typeof topic !== 'string' ||
+    !topic ||
+    !Number.isFinite(createdAt) ||
+    !Number.isFinite(expiresAt)
+  ) {
+    return null;
+  }
+
+  return {
+    code,
+    hostTokenHash,
+    hostName,
+    topic,
+    filters: normalizeRoomFilters(raw.filters),
+    activeSpin: raw.activeSpin !== undefined ? raw.activeSpin : (raw.active_spin ?? null),
+    knockout: raw.knockout ?? null,
+    version: Number.isInteger(raw.version) && raw.version >= 1 ? raw.version : 1,
+    createdAt,
+    expiresAt,
+  };
+}
+
+function requireValidRoomRecord(code, roomRecord) {
+  const normalizedCode = normalizeRoomCode(code);
+  const candidate =
+    roomRecord && typeof roomRecord === 'object' && !Array.isArray(roomRecord)
+      ? { ...roomRecord, code: normalizedCode }
+      : null;
+  const room = parseRoomObject(candidate, normalizedCode);
+  if (!room) {
+    throw storageError('Invalid watch room record.', 400);
+  }
+  return { code: normalizedCode, room };
+}
+
+function toWatchRoomPatch(room, versionOverride = null) {
+  return {
+    host_token_hash: room.hostTokenHash,
+    host_name: room.hostName,
+    topic: room.topic,
+    filters: room.filters,
+    active_spin: room.activeSpin,
+    knockout: room.knockout,
+    version: versionOverride !== null ? versionOverride : room.version,
+    created_at: toIsoTimestamp(room.createdAt),
+    expires_at: toIsoTimestamp(room.expiresAt),
+  };
+}
+
+async function resolveRoomMutation(current, normalizedCode, mutatorFn) {
+  const outcome = await mutatorFn(current);
+  if (!outcome || outcome.changed === false) {
+    const resolvedRoom = outcome && 'room' in outcome ? outcome.room : current;
+    return { changed: false, room: resolvedRoom ?? null };
+  }
+  const candidate = outcome.room ?? outcome.next;
+  const nextVersion = current ? current.version + 1 : 1;
+  const nextRoom = parseRoomObject(
+    candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+      ? { ...candidate, code: normalizedCode, version: nextVersion }
+      : null,
+    normalizedCode,
+  );
+  if (!nextRoom) {
+    throw storageError('Invalid watch room record.', 400);
+  }
+  return { changed: true, room: nextRoom };
+}
+
+function normalizeWatchlistRow(row) {
+  const state = parseStateObject(row?.state ?? null);
+  return {
+    activeQueue: state.activeQueue,
+    archived: state.archived,
+    region: normalizeRegion(row?.region, 'US'),
+    version: Number.isInteger(row?.version) ? row.version : 0,
+  };
+}
+
+function unsupportedWatchlistError() {
+  return storageError('Supabase storage backend is required for user watchlists.', 501);
+}
+
+const unsupportedWatchlistMethods = {
+  async loadUserWatchlist() {
+    throw unsupportedWatchlistError();
+  },
+  async upsertUserWatchlist() {
+    throw unsupportedWatchlistError();
+  },
+  async updateUserWatchlist() {
+    throw unsupportedWatchlistError();
+  },
+};
+
+function createSupabaseTransport({ client, keyPrefix }) {
+  const prefix = typeof keyPrefix === 'string' && keyPrefix.trim() ? keyPrefix.trim() : DEFAULT_KEY_PREFIX;
+
+  async function insertIgnoreDuplicates(table, payload, onConflict) {
+    try {
+      const inserted = await client.restInsert(table, payload, {
+        prefer: 'resolution=ignore-duplicates,return=representation',
+        onConflict,
+      });
+      return inserted[0] || null;
+    } catch (err) {
+      if (err && err.statusCode === 409) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async function runCasLoop({ loadRow, attemptWrite }) {
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+      const row = await loadRow();
+      const result = await attemptWrite(row);
+      if (result.done) {
+        return result.value;
+      }
+    }
+    throw storageError('Cloud persistence conflict — please retry.', 503);
+  }
+
+  async function loadSingleRow(table, pkCol, pkVal, select) {
+    const rows = await client.restSelect(table, {
+      [pkCol]: `eq.${pkVal}`,
+      select,
+      limit: 1,
+    });
+    return rows[0] || null;
+  }
+
+  function updateJsonColumnWithCas({ table, pkCol, pkVal, valueCol, parseFn, mutatorFn }) {
+    return runCasLoop({
+      loadRow: () => loadSingleRow(table, pkCol, pkVal, `${pkCol},${valueCol},version`),
+      attemptWrite: async (row) => {
+        const current = parseFn(row?.[valueCol] ?? null);
+        const outcome = await mutatorFn(current);
+        if (!outcome || outcome.changed === false) {
+          return {
+            done: true,
+            value: outcome && outcome.value !== undefined ? outcome.value : current,
+          };
+        }
+        const nextPayload = extractNextValue(outcome);
+        if (!row) {
+          const inserted = await insertIgnoreDuplicates(
+            table,
+            { [pkCol]: pkVal, [valueCol]: nextPayload, version: 1 },
+            pkCol,
+          );
+          if (!inserted) return { done: false };
+          return {
+            done: true,
+            value: outcome.value !== undefined ? outcome.value : nextPayload,
+          };
+        }
+        const currentVersion = Number.isInteger(row.version) ? row.version : 1;
+        const updated = await client.restUpdate(
+          table,
+          { [pkCol]: `eq.${pkVal}`, version: `eq.${currentVersion}` },
+          { [valueCol]: nextPayload, version: currentVersion + 1 },
+          { prefer: 'return=representation' },
+        );
+        if (updated.length === 0) return { done: false };
+        return {
+          done: true,
+          value: outcome.value !== undefined ? outcome.value : nextPayload,
+        };
+      },
+    });
+  }
+
+  return {
+    backend: 'supabase',
+    async loadState() {
+      const row = await loadSingleRow('app_kv', 'key', `${prefix}state`, 'key,value,version');
+      return parseStateObject(row?.value ?? null);
+    },
+    async saveState(state) {
+      await client.restInsert(
+        'app_kv',
+        { key: `${prefix}state`, value: state },
+        { prefer: 'resolution=merge-duplicates,return=representation', onConflict: 'key' },
+      );
+    },
+    updateState(mutatorFn) {
+      return updateJsonColumnWithCas({
+        table: 'app_kv',
+        pkCol: 'key',
+        pkVal: `${prefix}state`,
+        valueCol: 'value',
+        parseFn: parseStateObject,
+        mutatorFn,
+      });
+    },
+    async loadRecommendations() {
+      const row = await loadSingleRow('app_kv', 'key', `${prefix}recommendations`, 'key,value,version');
+      return parseRecommendationsObject(row?.value ?? null);
+    },
+    async saveRecommendations(recState) {
+      await client.restInsert(
+        'app_kv',
+        { key: `${prefix}recommendations`, value: recState },
+        { prefer: 'resolution=merge-duplicates,return=representation', onConflict: 'key' },
+      );
+    },
+    updateRecommendations(mutatorFn) {
+      return updateJsonColumnWithCas({
+        table: 'app_kv',
+        pkCol: 'key',
+        pkVal: `${prefix}recommendations`,
+        valueCol: 'value',
+        parseFn: parseRecommendationsObject,
+        mutatorFn,
+      });
+    },
+    async loadOrCreateAuthSecret() {
+      const key = `${prefix}auth-secret`;
+      const existingRow = await loadSingleRow('app_kv', 'key', key, 'key,value,version');
+      const existing = extractSecretString(existingRow?.value);
+      if (existing) {
+        return existing;
+      }
+
+      const candidate = crypto.randomBytes(32).toString('hex');
+      const inserted = await insertIgnoreDuplicates(
+        'app_kv',
+        { key, value: candidate, version: 1 },
+        'key',
+      );
+      if (inserted) {
+        const created = extractSecretString(inserted.value);
+        return created || candidate;
+      }
+
+      const winnerRow = await loadSingleRow('app_kv', 'key', key, 'key,value,version');
+      const winner = extractSecretString(winnerRow?.value);
+      if (winner) {
+        return winner;
+      }
+      throw storageError('Failed to resolve cluster auth secret.', 503);
+    },
+    async loadSessionRecord(normalizedId) {
+      const idKey = sessionHashHex(normalizedId);
+      const row = await loadSingleRow('private_sessions', 'id', idKey, 'id,record,version');
+      return parseSessionRecordObject(row?.record ?? null);
+    },
+    async createSessionRecordIfAbsent(normalizedId, record) {
+      const idKey = sessionHashHex(normalizedId);
+      const inserted = await insertIgnoreDuplicates(
+        'private_sessions',
+        { id: idKey, record, version: 1 },
+        'id',
+      );
+      return Boolean(inserted);
+    },
+    async saveSessionRecord(normalizedId, record) {
+      const idKey = sessionHashHex(normalizedId);
+      await client.restInsert(
+        'private_sessions',
+        { id: idKey, record },
+        { prefer: 'resolution=merge-duplicates,return=representation', onConflict: 'id' },
+      );
+    },
+    updateSessionRecord(normalizedId, mutatorFn) {
+      return updateJsonColumnWithCas({
+        table: 'private_sessions',
+        pkCol: 'id',
+        pkVal: sessionHashHex(normalizedId),
+        valueCol: 'record',
+        parseFn: parseSessionRecordObject,
+        mutatorFn,
+      });
+    },
+    async loadUserWatchlist(userId) {
+      const cleanUserId = normalizeUserId(userId);
+      const row = await loadSingleRow('user_watchlists', 'user_id', cleanUserId, 'user_id,state,region,version');
+      return normalizeWatchlistRow(row);
+    },
+    async upsertUserWatchlist(userId, { state, region } = {}) {
+      const cleanUserId = normalizeUserId(userId);
+      const normalizedState = parseStateObject(state);
+      const normalizedRegion = normalizeRegion(region, 'US');
+      const rows = await client.restInsert(
+        'user_watchlists',
+        { user_id: cleanUserId, state: normalizedState, region: normalizedRegion },
+        { prefer: 'resolution=merge-duplicates,return=representation', onConflict: 'user_id' },
+      );
+      return normalizeWatchlistRow(
+        rows[0] || { state: normalizedState, region: normalizedRegion, version: 1 },
+      );
+    },
+    updateUserWatchlist(userId, mutatorFn) {
+      const cleanUserId = normalizeUserId(userId);
+      return runCasLoop({
+        loadRow: () =>
+          loadSingleRow('user_watchlists', 'user_id', cleanUserId, 'user_id,state,region,version'),
+        attemptWrite: async (row) => {
+          const currentState = parseStateObject(row?.state ?? null);
+          const currentRegion = normalizeRegion(row?.region, 'US');
+          const outcome = await mutatorFn({ state: currentState, region: currentRegion });
+          if (!outcome || outcome.changed === false) {
+            return {
+              done: true,
+              value: {
+                state: outcome?.state ? parseStateObject(outcome.state) : currentState,
+                region:
+                  outcome?.region !== undefined
+                    ? normalizeRegion(outcome.region, currentRegion)
+                    : currentRegion,
+                changed: false,
+              },
+            };
+          }
+
+          const nextState = parseStateObject(outcome.state ?? outcome.next ?? currentState);
+          const nextRegion =
+            outcome.region !== undefined ? normalizeRegion(outcome.region, currentRegion) : currentRegion;
+
+          if (!row) {
+            const inserted = await insertIgnoreDuplicates(
+              'user_watchlists',
+              { user_id: cleanUserId, state: nextState, region: nextRegion, version: 1 },
+              'user_id',
+            );
+            if (!inserted) return { done: false };
+            const saved = normalizeWatchlistRow(inserted);
+            return {
+              done: true,
+              value: {
+                state: { activeQueue: saved.activeQueue, archived: saved.archived },
+                region: saved.region,
+                changed: true,
+              },
+            };
+          }
+
+          const currentVersion = Number.isInteger(row.version) ? row.version : 1;
+          const updated = await client.restUpdate(
+            'user_watchlists',
+            { user_id: `eq.${cleanUserId}`, version: `eq.${currentVersion}` },
+            { state: nextState, region: nextRegion, version: currentVersion + 1 },
+            { prefer: 'return=representation' },
+          );
+          if (updated.length === 0) return { done: false };
+          const saved = normalizeWatchlistRow(updated[0]);
+          return {
+            done: true,
+            value: {
+              state: { activeQueue: saved.activeQueue, archived: saved.archived },
+              region: saved.region,
+              changed: true,
+            },
+          };
+        },
+      });
+    },
+    async loadRoom(code) {
+      const normalizedCode = normalizeRoomCode(code);
+      const row = await loadSingleRow(
+        'watch_rooms',
+        'code',
+        normalizedCode,
+        'code,host_token_hash,host_name,topic,filters,active_spin,knockout,version,created_at,expires_at',
+      );
+      return parseRoomObject(row, normalizedCode);
+    },
+    async createRoomIfAbsent(code, roomRecord) {
+      const { code: normalizedCode, room } = requireValidRoomRecord(code, roomRecord);
+      const inserted = await insertIgnoreDuplicates(
+        'watch_rooms',
+        { code: normalizedCode, ...toWatchRoomPatch(room, 1) },
+        'code',
+      );
+      return Boolean(inserted);
+    },
+    async saveRoom(code, roomRecord) {
+      const { code: normalizedCode, room } = requireValidRoomRecord(code, roomRecord);
+      const rows = await client.restInsert(
+        'watch_rooms',
+        { code: normalizedCode, ...toWatchRoomPatch(room) },
+        { prefer: 'resolution=merge-duplicates,return=representation', onConflict: 'code' },
+      );
+      return parseRoomObject(rows[0] || room, normalizedCode);
+    },
+    updateRoom(code, mutatorFn) {
+      const normalizedCode = normalizeRoomCode(code);
+      return runCasLoop({
+        loadRow: () =>
+          loadSingleRow(
+            'watch_rooms',
+            'code',
+            normalizedCode,
+            'code,host_token_hash,host_name,topic,filters,active_spin,knockout,version,created_at,expires_at',
+          ),
+        attemptWrite: async (row) => {
+          const current = parseRoomObject(row, normalizedCode);
+          const result = await resolveRoomMutation(current, normalizedCode, mutatorFn);
+          if (!result.changed) {
+            return { done: true, value: result };
+          }
+          if (!row) {
+            const inserted = await insertIgnoreDuplicates(
+              'watch_rooms',
+              { code: normalizedCode, ...toWatchRoomPatch(result.room, 1) },
+              'code',
+            );
+            if (!inserted) return { done: false };
+            return {
+              done: true,
+              value: { room: parseRoomObject(inserted, normalizedCode), changed: true },
+            };
+          }
+          const currentVersion = Number.isInteger(row.version) ? row.version : 1;
+          const updated = await client.restUpdate(
+            'watch_rooms',
+            { code: `eq.${normalizedCode}`, version: `eq.${currentVersion}` },
+            toWatchRoomPatch(result.room, currentVersion + 1),
+            { prefer: 'return=representation' },
+          );
+          if (updated.length === 0) return { done: false };
+          return {
+            done: true,
+            value: { room: parseRoomObject(updated[0], normalizedCode), changed: true },
+          };
+        },
+      });
+    },
+  };
+}
+
 function createUpstashTransport({ url, token, keyPrefix, fetchImpl, timeoutMs }) {
   const cleanUrl = validateUpstashUrl(url);
   const cleanToken = String(token || '').trim();
@@ -145,6 +682,7 @@ function createUpstashTransport({ url, token, keyPrefix, fetchImpl, timeoutMs })
 
   return {
     backend: 'upstash',
+    ...unsupportedWatchlistMethods,
     async loadState() {
       const raw = await runCommand(['GET', `${prefix}state`]);
       return parseStateObject(parseJsonSafe(raw));
@@ -206,6 +744,55 @@ function createUpstashTransport({ url, token, keyPrefix, fetchImpl, timeoutMs })
         mutatorFn,
       );
     },
+    async loadRoom(code) {
+      const normalizedCode = normalizeRoomCode(code);
+      const raw = await runCommand(['GET', `${prefix}room:${normalizedCode}`]);
+      return parseRoomObject(parseJsonSafe(raw), normalizedCode);
+    },
+    async createRoomIfAbsent(code, roomRecord) {
+      const { code: normalizedCode, room } = requireValidRoomRecord(code, roomRecord);
+      const res = await runCommand([
+        'SET',
+        `${prefix}room:${normalizedCode}`,
+        JSON.stringify({ ...room, version: 1 }),
+        'NX',
+      ]);
+      return res === 'OK';
+    },
+    async saveRoom(code, roomRecord) {
+      const { code: normalizedCode, room } = requireValidRoomRecord(code, roomRecord);
+      await runCommand([
+        'SET',
+        `${prefix}room:${normalizedCode}`,
+        JSON.stringify(room),
+      ]);
+      return room;
+    },
+    async updateRoom(code, mutatorFn) {
+      const normalizedCode = normalizeRoomCode(code);
+      const fullKey = `${prefix}room:${normalizedCode}`;
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+        const raw = await runCommand(['GET', fullKey]);
+        const expected = typeof raw === 'string' ? raw : '';
+        const current = parseRoomObject(parseJsonSafe(raw), normalizedCode);
+        const result = await resolveRoomMutation(current, normalizedCode, mutatorFn);
+        if (!result.changed) {
+          return result;
+        }
+        const swapped = await runCommand([
+          'EVAL',
+          CAS_LUA_SCRIPT,
+          1,
+          fullKey,
+          expected,
+          JSON.stringify(result.room),
+        ]);
+        if (swapped === 1 || swapped === true || swapped === '1') {
+          return result;
+        }
+      }
+      throw storageError('Cloud persistence conflict — please retry.', 503);
+    },
   };
 }
 
@@ -217,6 +804,7 @@ function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
   const resolvedSessionsDir = sessionsDir
     ? path.resolve(sessionsDir)
     : path.join(path.dirname(resolvedStatePath), 'sessions');
+  const resolvedRoomsDir = path.join(path.dirname(resolvedSessionsDir), 'rooms');
   const pathLocks = new Map();
 
   function withPathLock(targetPath, fn) {
@@ -236,6 +824,10 @@ function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
 
   function sessionPathFor(normalizedId) {
     return path.join(resolvedSessionsDir, `${sessionHashHex(normalizedId)}.json`);
+  }
+
+  function roomPathFor(normalizedCode) {
+    return path.join(resolvedRoomsDir, `${normalizedCode}.json`);
   }
 
   async function readJsonFileSafe(filePath) {
@@ -276,6 +868,7 @@ function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
 
   return {
     backend: 'fs',
+    ...unsupportedWatchlistMethods,
     async loadState() {
       return parseStateObject(await readJsonFileSafe(resolvedStatePath));
     },
@@ -375,13 +968,55 @@ function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
         return outcome.value !== undefined ? outcome.value : nextPayload;
       });
     },
+    async loadRoom(code) {
+      const normalizedCode = normalizeRoomCode(code);
+      return parseRoomObject(await readJsonFileSafe(roomPathFor(normalizedCode)), normalizedCode);
+    },
+    async createRoomIfAbsent(code, roomRecord) {
+      const { code: normalizedCode, room } = requireValidRoomRecord(code, roomRecord);
+      const filePath = roomPathFor(normalizedCode);
+      return withPathLock(filePath, async () => {
+        await fsPromises.mkdir(resolvedRoomsDir, { recursive: true });
+        try {
+          await fsPromises.writeFile(filePath, JSON.stringify({ ...room, version: 1 }, null, 2), {
+            encoding: 'utf8',
+            mode: 0o600,
+            flag: 'wx',
+          });
+          return true;
+        } catch (err) {
+          if (err && err.code === 'EEXIST') return false;
+          throw err;
+        }
+      });
+    },
+    async saveRoom(code, roomRecord) {
+      const { code: normalizedCode, room } = requireValidRoomRecord(code, roomRecord);
+      const filePath = roomPathFor(normalizedCode);
+      await withPathLock(filePath, () =>
+        writeFileAtomic(filePath, JSON.stringify(room, null, 2), 0o600),
+      );
+      return room;
+    },
+    updateRoom(code, mutatorFn) {
+      const normalizedCode = normalizeRoomCode(code);
+      const filePath = roomPathFor(normalizedCode);
+      return withPathLock(filePath, async () => {
+        const current = parseRoomObject(await readJsonFileSafe(filePath), normalizedCode);
+        const result = await resolveRoomMutation(current, normalizedCode, mutatorFn);
+        if (!result.changed) {
+          return result;
+        }
+        await writeFileAtomic(filePath, JSON.stringify(result.room, null, 2), 0o600);
+        return result;
+      });
+    },
   };
 }
 
 /**
- * Create a unified persistent storage adapter selecting Upstash Redis REST when configured,
- * or atomic local filesystem storage otherwise.
- * Rejects partial Upstash configuration to avoid silent ephemeral fallback.
+ * Create a unified persistent storage adapter selecting Supabase PostgREST, Upstash Redis REST,
+ * or atomic local filesystem storage. Rejects partial cloud configuration to avoid silent fallback.
  * @param {object} [options]
  */
 export function createStorageAdapter({
@@ -391,25 +1026,76 @@ export function createStorageAdapter({
   upstashUrl = '',
   upstashToken = '',
   keyPrefix = DEFAULT_KEY_PREFIX,
+  supabaseUrl = '',
+  supabaseSecretKey = '',
+  supabaseKeyPrefix = DEFAULT_KEY_PREFIX,
+  supabaseClient = null,
   fetchImpl = fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 } = {}) {
-  const cleanUrl = typeof upstashUrl === 'string' ? upstashUrl.trim() : '';
-  const cleanToken = typeof upstashToken === 'string' ? upstashToken.trim() : '';
-  if (Boolean(cleanUrl) !== Boolean(cleanToken)) {
+  const cleanUpstashUrl = typeof upstashUrl === 'string' ? upstashUrl.trim() : '';
+  const cleanUpstashToken = typeof upstashToken === 'string' ? upstashToken.trim() : '';
+  const cleanSupabaseUrl = typeof supabaseUrl === 'string' ? supabaseUrl.trim() : '';
+  const cleanSupabaseSecret = typeof supabaseSecretKey === 'string' ? supabaseSecretKey.trim() : '';
+
+  if (!supabaseClient && Boolean(cleanSupabaseUrl) !== Boolean(cleanSupabaseSecret)) {
+    throw storageError(
+      'Both SUPABASE_URL and SUPABASE_SECRET_KEY must be configured together.',
+      500,
+    );
+  }
+  if (Boolean(cleanUpstashUrl) !== Boolean(cleanUpstashToken)) {
     throw storageError(
       'Both UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must be configured together.',
       500,
     );
   }
-  if (cleanUrl && cleanToken) {
+
+  const hasCompleteSupabaseClient = Boolean(supabaseClient && supabaseClient.hasSecretKey === true);
+  const hasCompleteSupabaseConfig = Boolean(cleanSupabaseUrl && cleanSupabaseSecret);
+  const hasCompleteUpstashConfig = Boolean(cleanUpstashUrl && cleanUpstashToken);
+
+  if (
+    supabaseClient &&
+    !hasCompleteSupabaseClient &&
+    !hasCompleteSupabaseConfig &&
+    !hasCompleteUpstashConfig
+  ) {
+    throw storageError(
+      'Supabase storage backend requires a Supabase client configured with SUPABASE_SECRET_KEY.',
+      500,
+    );
+  }
+
+  if (hasCompleteSupabaseClient) {
+    return createSupabaseTransport({
+      client: supabaseClient,
+      keyPrefix: supabaseKeyPrefix,
+    });
+  }
+
+  if (hasCompleteSupabaseConfig) {
+    const client = createSupabaseClient({
+      url: cleanSupabaseUrl,
+      secretKey: cleanSupabaseSecret,
+      fetchImpl,
+      timeoutMs,
+    });
+    return createSupabaseTransport({
+      client,
+      keyPrefix: supabaseKeyPrefix,
+    });
+  }
+
+  if (hasCompleteUpstashConfig) {
     return createUpstashTransport({
-      url: cleanUrl,
-      token: cleanToken,
+      url: cleanUpstashUrl,
+      token: cleanUpstashToken,
       keyPrefix,
       fetchImpl,
       timeoutMs,
     });
   }
+
   return createFsTransport({ statePath, recommendationsPath, sessionsDir });
 }

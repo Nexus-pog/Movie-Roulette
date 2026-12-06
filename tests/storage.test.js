@@ -194,4 +194,171 @@ describe('storage adapter (fs and Upstash Redis REST)', () => {
     const finalCas = await casStorage.loadState();
     assert.deepEqual(finalCas.activeQueue.map((x) => x.id).sort(), ['001', '002']);
   });
+
+  it('supports watch room parity (NX creation, load, save, concurrent updateRoom) on fs and throws 501 for user watchlists', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-fs-rooms-'));
+    try {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      const storage = createStorageAdapter({
+        statePath: path.join(tmpDir, 'state.json'),
+        recommendationsPath: path.join(tmpDir, 'recommendations.json'),
+        sessionsDir,
+      });
+
+      await assert.rejects(
+        () => storage.loadUserWatchlist('11111111-1111-4111-8111-111111111111'),
+        (err) => err && err.statusCode === 501,
+      );
+      await assert.rejects(
+        () => storage.upsertUserWatchlist('11111111-1111-4111-8111-111111111111', { state: { activeQueue: [], archived: [] }, region: 'US' }),
+        (err) => err && err.statusCode === 501,
+      );
+      await assert.rejects(
+        () => storage.updateUserWatchlist('11111111-1111-4111-8111-111111111111', () => ({ changed: false })),
+        (err) => err && err.statusCode === 501,
+      );
+
+      assert.equal(await storage.loadRoom('ROOM01'), null);
+      const createdAt = 1_700_000_000_000;
+      const expiresAt = createdAt + 86_400_000;
+      const roomRecord = {
+        code: 'room01',
+        hostTokenHash: 'fs_hash_123',
+        hostName: 'Host',
+        topic: 'cr-room-room01-abcd',
+        filters: { pool: 'all', types: [], mood: null, recommendedOnly: false },
+        activeSpin: null,
+        knockout: null,
+        version: 1,
+        createdAt,
+        expiresAt,
+      };
+
+      assert.equal(await storage.createRoomIfAbsent('room01', roomRecord), true);
+      assert.equal(await storage.createRoomIfAbsent('ROOM01', roomRecord), false);
+      assert.equal(fs.existsSync(path.join(tmpDir, 'rooms', 'ROOM01.json')), true);
+
+      const loaded = await storage.loadRoom('ROOM01');
+      assert.equal(loaded.code, 'ROOM01');
+      assert.equal(loaded.hostTokenHash, 'fs_hash_123');
+
+      let delayed = false;
+      const u1 = storage.updateRoom('ROOM01', async (room) => {
+        if (!delayed) {
+          delayed = true;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return {
+          changed: true,
+          room: { ...room, filters: { ...room.filters, pool: 'movie' } },
+        };
+      });
+      const u2 = storage.updateRoom('ROOM01', async (room) => ({
+        changed: true,
+        room: { ...room, knockout: { round: 1, contenders: ['001', '002'] } },
+      }));
+      await Promise.all([u1, u2]);
+
+      const finalRoom = await storage.loadRoom('ROOM01');
+      assert.equal(finalRoom.filters.pool, 'movie');
+      assert.deepEqual(finalRoom.knockout, { round: 1, contenders: ['001', '002'] });
+      assert.equal(finalRoom.version, 3);
+
+      await storage.saveRoom('ROOM01', { ...finalRoom, hostName: 'UpdatedHost' });
+      assert.equal((await storage.loadRoom('ROOM01')).hostName, 'UpdatedHost');
+
+      await assert.rejects(
+        () => storage.loadRoom('../etc'),
+        (err) => err && err.statusCode === 400,
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports watch room parity (NX creation, load, save, concurrent CAS updateRoom) on Upstash and throws 501 for user watchlists', async () => {
+    const mock = createMockUpstashFetch();
+    const storage = createStorageAdapter({
+      upstashUrl: 'https://example-redis.upstash.io',
+      upstashToken: 'upstash-rooms-token',
+      keyPrefix: 'cr-rooms:',
+      fetchImpl: mock.fetchImpl,
+    });
+
+    await assert.rejects(
+      () => storage.loadUserWatchlist('11111111-1111-4111-8111-111111111111'),
+      (err) => err && err.statusCode === 501,
+    );
+    await assert.rejects(
+      () => storage.upsertUserWatchlist('11111111-1111-4111-8111-111111111111', { state: { activeQueue: [], archived: [] }, region: 'US' }),
+      (err) => err && err.statusCode === 501,
+    );
+    await assert.rejects(
+      () => storage.updateUserWatchlist('11111111-1111-4111-8111-111111111111', () => ({ changed: false })),
+      (err) => err && err.statusCode === 501,
+    );
+
+    const createdAt = 1_700_000_000_000;
+    const expiresAt = createdAt + 86_400_000;
+    const roomRecord = {
+      code: 'up0001',
+      hostTokenHash: 'up_hash_456',
+      hostName: 'Sam',
+      topic: 'cr-room-up0001-efgh',
+      filters: { pool: 'all', types: [], mood: null, recommendedOnly: false },
+      activeSpin: null,
+      knockout: null,
+      version: 1,
+      createdAt,
+      expiresAt,
+    };
+
+    assert.equal(await storage.createRoomIfAbsent('up0001', roomRecord), true);
+    assert.equal(await storage.createRoomIfAbsent('UP0001', roomRecord), false);
+    assert.equal(mock.store.has('cr-rooms:room:UP0001'), true);
+
+    let delayed = false;
+    const r1 = storage.updateRoom('UP0001', async (room) => {
+      if (!delayed) {
+        delayed = true;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return {
+        changed: true,
+        room: { ...room, filters: { ...room.filters, types: ['tv'] } },
+      };
+    });
+    const r2 = storage.updateRoom('UP0001', async (room) => ({
+      changed: true,
+      room: { ...room, activeSpin: { id: '777', winnerIndex: 0 } },
+    }));
+    await Promise.all([r1, r2]);
+
+    const finalRoom = await storage.loadRoom('UP0001');
+    assert.deepEqual(finalRoom.filters.types, ['tv']);
+    assert.deepEqual(finalRoom.activeSpin, { id: '777', winnerIndex: 0 });
+    assert.equal(finalRoom.version, 3);
+
+    const saved = await storage.saveRoom('UP0001', { ...finalRoom, hostName: 'Sam2' });
+    assert.equal(saved.hostName, 'Sam2');
+    assert.equal((await storage.loadRoom('UP0001')).hostName, 'Sam2');
+
+    // Exhausted CAS conflicts on Upstash updateRoom throw 503
+    const conflictStorage = createStorageAdapter({
+      upstashUrl: 'https://example-redis.upstash.io',
+      upstashToken: 'upstash-rooms-token',
+      keyPrefix: 'cr-rooms:',
+      fetchImpl: async (u, init) => {
+        const args = JSON.parse(init.body);
+        if (String(args[0]).toUpperCase() === 'EVAL') {
+          return { ok: true, status: 200, json: async () => ({ result: 0 }) };
+        }
+        return mock.fetchImpl(u, init);
+      },
+    });
+    await assert.rejects(
+      () => conflictStorage.updateRoom('UP0001', (room) => ({ changed: true, room: { ...room, hostName: 'Nope' } })),
+      (err) => err && err.statusCode === 503,
+    );
+  });
 });

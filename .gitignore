@@ -6,6 +6,7 @@ node_modules/
 
 # Runtime state, private session store & signing secret
 sessions/
+rooms/
 state.json
 recommendations.json
 *.tmp

@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSupabaseClient } from '../src/supabaseClient.js';
+import { createStorageAdapter } from '../src/storage.js';
 
 function createMockFetch(handler) {
   const calls = [];
@@ -364,6 +365,663 @@ describe('createSupabaseClient', () => {
         assert.match(err.message, /\[REDACTED\]/);
         return true;
       },
+    );
+  });
+});
+
+function createMockPostgrestFetch({
+  initial = {},
+  failHttp = false,
+  alwaysConflictPatch = false,
+  onSelect = null,
+  onInsert = null,
+} = {}) {
+  const tables = {
+    app_kv: new Map(Object.entries(initial.app_kv || {})),
+    private_sessions: new Map(Object.entries(initial.private_sessions || {})),
+    user_watchlists: new Map(Object.entries(initial.user_watchlists || {})),
+    watch_rooms: new Map(Object.entries(initial.watch_rooms || {})),
+  };
+  const primaryKeys = {
+    app_kv: 'key',
+    private_sessions: 'id',
+    user_watchlists: 'user_id',
+    watch_rooms: 'code',
+  };
+  const calls = [];
+
+  function cloneRow(row) {
+    return JSON.parse(JSON.stringify(row));
+  }
+
+  function applyDefaults(table, payload) {
+    const nowIso = new Date().toISOString();
+    if (table === 'app_kv') {
+      return {
+        key: payload.key,
+        value: payload.value,
+        version: Number.isInteger(payload.version) ? payload.version : 1,
+        updated_at: payload.updated_at || nowIso,
+      };
+    }
+    if (table === 'private_sessions') {
+      return {
+        id: payload.id,
+        record: payload.record,
+        version: Number.isInteger(payload.version) ? payload.version : 1,
+        created_at: payload.created_at || nowIso,
+        updated_at: payload.updated_at || nowIso,
+      };
+    }
+    if (table === 'user_watchlists') {
+      return {
+        user_id: payload.user_id,
+        state: payload.state ?? { activeQueue: [], archived: [] },
+        region: payload.region ?? 'US',
+        version: Number.isInteger(payload.version) ? payload.version : 1,
+        updated_at: payload.updated_at || nowIso,
+      };
+    }
+    if (table === 'watch_rooms') {
+      return {
+        code: payload.code,
+        host_token_hash: payload.host_token_hash,
+        host_name: payload.host_name,
+        topic: payload.topic,
+        filters: payload.filters ?? { pool: 'all', types: [], mood: null, recommendedOnly: false },
+        active_spin: payload.active_spin ?? null,
+        knockout: payload.knockout ?? null,
+        version: Number.isInteger(payload.version) ? payload.version : 1,
+        created_at: payload.created_at || nowIso,
+        expires_at: payload.expires_at,
+        updated_at: payload.updated_at || nowIso,
+      };
+    }
+    return { ...payload };
+  }
+
+  function matchesFilters(row, searchParams) {
+    for (const [col, rawFilter] of searchParams.entries()) {
+      if (col === 'select' || col === 'limit' || col === 'on_conflict' || col === 'order') continue;
+      if (rawFilter.startsWith('eq.')) {
+        const target = rawFilter.slice(3);
+        if (String(row[col]) !== target) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  const fetchImpl = async (rawUrl, init = {}) => {
+    const parsedUrl = new URL(String(rawUrl));
+    const method = (init.method || 'GET').toUpperCase();
+    const headers = init.headers || {};
+    const bodyJson = typeof init.body === 'string' && init.body ? JSON.parse(init.body) : null;
+    const call = {
+      url: String(rawUrl),
+      pathname: parsedUrl.pathname,
+      searchParams: parsedUrl.searchParams,
+      method,
+      headers,
+      bodyJson,
+    };
+    calls.push(call);
+
+    if (failHttp) {
+      return {
+        ok: false,
+        status: 500,
+        text: async () => JSON.stringify({ message: `upstream failure key=${headers.apikey || ''}` }),
+      };
+    }
+
+    const restPrefix = '/rest/v1/';
+    if (!parsedUrl.pathname.startsWith(restPrefix)) {
+      return { ok: false, status: 404, text: async () => JSON.stringify({ message: 'not found' }) };
+    }
+
+    const table = decodeURIComponent(parsedUrl.pathname.slice(restPrefix.length));
+    const store = tables[table];
+    const pk = primaryKeys[table];
+    if (!store || !pk) {
+      return { ok: false, status: 404, text: async () => JSON.stringify({ message: `unknown table ${table}` }) };
+    }
+
+    if (method === 'GET') {
+      if (onSelect) {
+        await onSelect({ table, store, searchParams: parsedUrl.searchParams, calls });
+      }
+      let rows = [];
+      for (const row of store.values()) {
+        if (matchesFilters(row, parsedUrl.searchParams)) {
+          rows.push(cloneRow(row));
+        }
+      }
+      const limitParam = Number.parseInt(parsedUrl.searchParams.get('limit') || '', 10);
+      if (Number.isInteger(limitParam) && limitParam >= 0) {
+        rows = rows.slice(0, limitParam);
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(rows) };
+    }
+
+    if (method === 'POST') {
+      if (onInsert) {
+        await onInsert({ table, store, bodyJson, searchParams: parsedUrl.searchParams, calls });
+      }
+      const prefer = String(headers.Prefer || headers.prefer || '');
+      const ignoreDuplicates = prefer.includes('resolution=ignore-duplicates');
+      const mergeDuplicates = prefer.includes('resolution=merge-duplicates');
+      const returnRep = prefer.includes('return=representation');
+      const items = Array.isArray(bodyJson) ? bodyJson : [bodyJson];
+      const out = [];
+
+      for (const item of items) {
+        const keyVal = String(item[pk]);
+        const exists = store.has(keyVal);
+        if (exists) {
+          if (ignoreDuplicates) {
+            continue;
+          }
+          if (mergeDuplicates) {
+            const existing = store.get(keyVal);
+            const merged = applyDefaults(table, {
+              ...existing,
+              ...item,
+              updated_at: new Date().toISOString(),
+            });
+            store.set(keyVal, merged);
+            out.push(cloneRow(merged));
+            continue;
+          }
+          return {
+            ok: false,
+            status: 409,
+            text: async () => JSON.stringify({ code: '23505', message: 'duplicate key value violates unique constraint' }),
+          };
+        }
+
+        const inserted = applyDefaults(table, item);
+        store.set(keyVal, inserted);
+        out.push(cloneRow(inserted));
+      }
+
+      return {
+        ok: true,
+        status: 201,
+        text: async () => JSON.stringify(returnRep ? out : []),
+      };
+    }
+
+    if (method === 'PATCH') {
+      if (alwaysConflictPatch) {
+        return { ok: true, status: 200, text: async () => JSON.stringify([]) };
+      }
+      const updated = [];
+      for (const [keyVal, row] of store.entries()) {
+        if (matchesFilters(row, parsedUrl.searchParams)) {
+          const next = applyDefaults(table, {
+            ...row,
+            ...bodyJson,
+            updated_at: new Date().toISOString(),
+          });
+          store.set(keyVal, next);
+          updated.push(cloneRow(next));
+        }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(updated) };
+    }
+
+    if (method === 'DELETE') {
+      const deleted = [];
+      for (const [keyVal, row] of store.entries()) {
+        if (matchesFilters(row, parsedUrl.searchParams)) {
+          store.delete(keyVal);
+          deleted.push(cloneRow(row));
+        }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(deleted) };
+    }
+
+    return { ok: false, status: 405, text: async () => JSON.stringify({ message: 'method not allowed' }) };
+  };
+
+  return { tables, calls, fetchImpl };
+}
+
+describe('storage adapter (supabase backend)', () => {
+  it('validates partial Supabase config, secret-less injected client, and backend precedence', () => {
+    assert.throws(
+      () => createStorageAdapter({ supabaseUrl: 'https://proj.supabase.co', supabaseSecretKey: '' }),
+      (err) => err && err.statusCode === 500,
+    );
+    assert.throws(
+      () => createStorageAdapter({ supabaseUrl: '', supabaseSecretKey: 'sb_secret_only' }),
+      (err) => err && err.statusCode === 500,
+    );
+    assert.throws(
+      () => createStorageAdapter({ supabaseUrl: 'ftp://invalid.supabase.co', supabaseSecretKey: 'sb_secret_123' }),
+      (err) => err && err.statusCode === 500,
+    );
+
+    const publishableOnlyClient = createSupabaseClient({
+      url: 'https://proj.supabase.co',
+      publishableKey: 'sb_publishable_only',
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => '[]' }),
+    });
+    assert.throws(
+      () => createStorageAdapter({ supabaseClient: publishableOnlyClient }),
+      (err) => err && err.statusCode === 500,
+    );
+
+    const mock = createMockPostgrestFetch();
+    const adapter = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: 'sb_secret_test',
+      supabaseKeyPrefix: 'cr-pref:',
+      upstashUrl: 'https://example.upstash.io',
+      upstashToken: 'upstash-tok',
+      fetchImpl: mock.fetchImpl,
+    });
+    assert.equal(adapter.backend, 'supabase');
+
+    const fullClient = createSupabaseClient({
+      url: 'https://proj.supabase.co',
+      secretKey: 'sb_secret_injected',
+      fetchImpl: mock.fetchImpl,
+    });
+    const injectedAdapter = createStorageAdapter({
+      supabaseClient: fullClient,
+      supabaseKeyPrefix: 'cr-injected:',
+    });
+    assert.equal(injectedAdapter.backend, 'supabase');
+
+    const upstashFallbackAdapter = createStorageAdapter({
+      supabaseClient: publishableOnlyClient,
+      upstashUrl: 'https://example.upstash.io',
+      upstashToken: 'upstash-tok',
+      fetchImpl: mock.fetchImpl,
+    });
+    assert.equal(upstashFallbackAdapter.backend, 'upstash');
+  });
+
+  it('persists state and recommendations in app_kv and resolves concurrent CAS updates without lost updates', async () => {
+    const mock = createMockPostgrestFetch();
+    const secretKey = 'sb_secret_app_kv_secret';
+    const storage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: secretKey,
+      supabaseKeyPrefix: 'cr-test:',
+      fetchImpl: mock.fetchImpl,
+    });
+
+    assert.deepEqual(await storage.loadState(), { activeQueue: [], archived: [] });
+    await storage.saveState({ activeQueue: [{ id: '011', selectedAt: 10, expiresAt: 20 }], archived: [] });
+    assert.equal(mock.tables.app_kv.has('cr-test:state'), true);
+    assert.equal((await storage.loadState()).activeQueue[0].id, '011');
+
+    const recEmpty = await storage.loadRecommendations();
+    assert.deepEqual(recEmpty.pending, []);
+    await storage.saveRecommendations({ ...recEmpty, nextCustomSeq: 4 });
+    assert.equal(mock.tables.app_kv.has('cr-test:recommendations'), true);
+    assert.equal((await storage.loadRecommendations()).nextCustomSeq, 4);
+
+    // Concurrent updateState starting from a fresh key (tests ignore-duplicates insert race + version CAS retry)
+    const casMock = createMockPostgrestFetch();
+    const casStorage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: secretKey,
+      supabaseKeyPrefix: 'cr-cas:',
+      fetchImpl: casMock.fetchImpl,
+    });
+
+    let firstDelayed = false;
+    const p1 = casStorage.updateState(async (st) => {
+      if (!firstDelayed) {
+        firstDelayed = true;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      if (st.activeQueue.some((e) => e.id === '001')) return { state: st, changed: false };
+      return {
+        state: { ...st, activeQueue: [...st.activeQueue, { id: '001', selectedAt: 1, expiresAt: 2 }] },
+        changed: true,
+      };
+    });
+    const p2 = casStorage.updateState(async (st) => {
+      if (st.activeQueue.some((e) => e.id === '002')) return { state: st, changed: false };
+      return {
+        state: { ...st, activeQueue: [...st.activeQueue, { id: '002', selectedAt: 3, expiresAt: 4 }] },
+        changed: true,
+      };
+    });
+    await Promise.all([p1, p2]);
+    const finalState = await casStorage.loadState();
+    assert.deepEqual(finalState.activeQueue.map((e) => e.id).sort(), ['001', '002']);
+
+    // Concurrent updateRecommendations preserves both pending items
+    let recDelayed = false;
+    const rp1 = casStorage.updateRecommendations(async (rec) => {
+      if (!recDelayed) {
+        recDelayed = true;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return {
+        next: {
+          ...rec,
+          suppressedCatalogIds: [...rec.suppressedCatalogIds, '101'],
+        },
+        changed: true,
+      };
+    });
+    const rp2 = casStorage.updateRecommendations(async (rec) => ({
+      next: {
+        ...rec,
+        suppressedCatalogIds: [...rec.suppressedCatalogIds, '202'],
+      },
+      changed: true,
+    }));
+    await Promise.all([rp1, rp2]);
+    const finalRec = await casStorage.loadRecommendations();
+    assert.deepEqual(finalRec.suppressedCatalogIds.sort(), ['101', '202']);
+
+    // Exhausted CAS conflicts throw 503
+    const conflictMock = createMockPostgrestFetch({
+      initial: {
+        app_kv: {
+          'cr-conflict:state': { key: 'cr-conflict:state', value: { activeQueue: [], archived: [] }, version: 1 },
+        },
+      },
+      alwaysConflictPatch: true,
+    });
+    const conflictStorage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: secretKey,
+      supabaseKeyPrefix: 'cr-conflict:',
+      fetchImpl: conflictMock.fetchImpl,
+    });
+    await assert.rejects(
+      () => conflictStorage.updateState((st) => ({ state: { ...st, activeQueue: [{ id: '999', selectedAt: 1, expiresAt: 2 }] }, changed: true })),
+      (err) => err && err.statusCode === 503,
+    );
+
+    // Upstream 5xx fails loud with 503 and scrubs secretKey
+    const failingStorage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: secretKey,
+      fetchImpl: createMockPostgrestFetch({ failHttp: true }).fetchImpl,
+    });
+    await assert.rejects(
+      () => failingStorage.loadState(),
+      (err) => err && err.statusCode === 503 && !err.message.includes(secretKey),
+    );
+  });
+
+  it('resolves loadOrCreateAuthSecret races via ignore-duplicates by returning the existing cluster secret', async () => {
+    const mock = createMockPostgrestFetch({
+      onInsert: ({ table, store }) => {
+        if (table === 'app_kv' && !store.has('cr-race:auth-secret')) {
+          // Simulate another instance winning the insert race right before our ignore-duplicates insert executes
+          store.set('cr-race:auth-secret', {
+            key: 'cr-race:auth-secret',
+            value: 'winning-cluster-secret-abcd',
+            version: 1,
+            updated_at: new Date().toISOString(),
+          });
+        }
+      },
+    });
+    const storage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: 'sb_secret_race',
+      supabaseKeyPrefix: 'cr-race:',
+      fetchImpl: mock.fetchImpl,
+    });
+    assert.equal(storage.backend, 'supabase');
+
+    const secret = await storage.loadOrCreateAuthSecret();
+    assert.equal(secret, 'winning-cluster-secret-abcd');
+    assert.equal(await storage.loadOrCreateAuthSecret(), 'winning-cluster-secret-abcd');
+  });
+
+  it('enforces NX uniqueness and optimistic CAS on private_sessions', async () => {
+    const mock = createMockPostgrestFetch();
+    const storage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: 'sb_secret_sessions',
+      fetchImpl: mock.fetchImpl,
+    });
+    assert.equal(storage.backend, 'supabase');
+
+    const record = {
+      version: 1,
+      id: 'noir-07',
+      createdAt: 1700000000000,
+      passwordSalt: 'aa'.repeat(16),
+      passwordHash: 'bb'.repeat(64),
+      tokenVersion: 1,
+      activeQueue: [],
+      archived: [],
+    };
+    assert.equal(await storage.createSessionRecordIfAbsent('noir-07', record), true);
+    assert.equal(await storage.createSessionRecordIfAbsent('noir-07', record), false);
+    assert.equal(mock.tables.private_sessions.has('noir-07'), false);
+
+    const loaded = await storage.loadSessionRecord('noir-07');
+    assert.equal(loaded.id, 'noir-07');
+
+    let firstDelayed = false;
+    const s1 = storage.updateSessionRecord('noir-07', async (rec) => {
+      if (!firstDelayed) {
+        firstDelayed = true;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return {
+        changed: true,
+        next: {
+          ...rec,
+          activeQueue: [...rec.activeQueue, { id: '010', selectedAt: 100, expiresAt: 200 }],
+        },
+      };
+    });
+    const s2 = storage.updateSessionRecord('noir-07', async (rec) => ({
+      changed: true,
+      next: {
+        ...rec,
+        activeQueue: [...rec.activeQueue, { id: '020', selectedAt: 300, expiresAt: 400 }],
+      },
+    }));
+    await Promise.all([s1, s2]);
+
+    const finalRec = await storage.loadSessionRecord('noir-07');
+    assert.deepEqual(finalRec.activeQueue.map((x) => x.id).sort(), ['010', '020']);
+
+    await storage.saveSessionRecord('noir-07', { ...finalRec, tokenVersion: 2 });
+    assert.equal((await storage.loadSessionRecord('noir-07')).tokenVersion, 2);
+  });
+
+  it('supports loadUserWatchlist, upsertUserWatchlist, and concurrent CAS updateUserWatchlist on user_watchlists', async () => {
+    const mock = createMockPostgrestFetch();
+    const storage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: 'sb_secret_wl',
+      fetchImpl: mock.fetchImpl,
+    });
+    const userId = '11111111-1111-4111-8111-111111111111';
+
+    const emptyWl = await storage.loadUserWatchlist(userId);
+    assert.deepEqual(emptyWl, { activeQueue: [], archived: [], region: 'US', version: 0 });
+
+    const noop = await storage.updateUserWatchlist(userId, ({ state, region }) => ({
+      state,
+      region,
+      changed: false,
+    }));
+    assert.deepEqual(noop, { state: { activeQueue: [], archived: [] }, region: 'US', changed: false });
+    assert.equal(mock.tables.user_watchlists.size, 0);
+
+    // Concurrent updates starting from empty row preserve both queue item and region change
+    let firstDelayed = false;
+    const w1 = storage.updateUserWatchlist(userId, async ({ state, region }) => {
+      if (!firstDelayed) {
+        firstDelayed = true;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return {
+        state: {
+          ...state,
+          activeQueue: [...state.activeQueue, { id: '042', selectedAt: 50, expiresAt: 60 }],
+        },
+        region,
+        changed: true,
+      };
+    });
+    const w2 = storage.updateUserWatchlist(userId, async ({ state }) => ({
+      state,
+      region: 'gb',
+      changed: true,
+    }));
+    const [res1, res2] = await Promise.all([w1, w2]);
+    assert.equal(res1.changed, true);
+    assert.equal(res2.changed, true);
+
+    const loaded = await storage.loadUserWatchlist(userId);
+    assert.deepEqual(loaded.activeQueue.map((x) => x.id), ['042']);
+    assert.equal(loaded.region, 'GB');
+    assert.equal(loaded.version, 2);
+
+    const upserted = await storage.upsertUserWatchlist(userId, {
+      state: { activeQueue: [], archived: [{ id: '055', selectedAt: 1, expiredAt: 2 }] },
+      region: 'ca',
+    });
+    assert.equal(upserted.region, 'CA');
+    assert.equal(upserted.archived[0].id, '055');
+
+    const failStorage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: 'sb_secret_wl',
+      fetchImpl: createMockPostgrestFetch({ failHttp: true }).fetchImpl,
+    });
+    await assert.rejects(
+      () => failStorage.loadUserWatchlist(userId),
+      (err) => err && err.statusCode === 503,
+    );
+  });
+
+  it('supports watch_rooms snake_case/camelCase mapping, NX creation, and CAS updates on supabase', async () => {
+    const mock = createMockPostgrestFetch();
+    const storage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: 'sb_secret_rooms',
+      fetchImpl: mock.fetchImpl,
+    });
+
+    const createdAt = 1_700_000_000_000;
+    const expiresAt = createdAt + 86_400_000;
+    const roomRecord = {
+      code: 'k7m9pq',
+      hostTokenHash: 'hash_abc',
+      hostName: 'Alex',
+      topic: 'cr-room-k7m9pq-1234',
+      filters: { pool: 'all', types: ['movie'], mood: null, recommendedOnly: false },
+      activeSpin: null,
+      knockout: null,
+      version: 1,
+      createdAt,
+      expiresAt,
+    };
+
+    assert.equal(await storage.createRoomIfAbsent('k7m9pq', roomRecord), true);
+    assert.equal(await storage.createRoomIfAbsent('K7M9PQ', roomRecord), false);
+
+    // Verify underlying DB row uses snake_case columns and ISO timestamps
+    const dbRow = mock.tables.watch_rooms.get('K7M9PQ');
+    assert.equal(dbRow.host_token_hash, 'hash_abc');
+    assert.equal(dbRow.host_name, 'Alex');
+    assert.equal(typeof dbRow.created_at, 'string');
+    assert.equal(typeof dbRow.expires_at, 'string');
+
+    const loaded = await storage.loadRoom('k7m9pq');
+    assert.deepEqual(loaded, {
+      ...roomRecord,
+      code: 'K7M9PQ',
+    });
+
+    // Concurrent updateRoom calls preserve both filters and activeSpin mutations via CAS
+    let firstDelayed = false;
+    const r1 = storage.updateRoom('K7M9PQ', async (room) => {
+      if (!firstDelayed) {
+        firstDelayed = true;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return {
+        changed: true,
+        room: {
+          ...room,
+          filters: { ...room.filters, recommendedOnly: true },
+        },
+      };
+    });
+    const r2 = storage.updateRoom('K7M9PQ', async (room) => ({
+      changed: true,
+      room: {
+        ...room,
+        activeSpin: { id: '099', winnerIndex: 3 },
+      },
+    }));
+    const [u1, u2] = await Promise.all([r1, r2]);
+    assert.equal(u1.changed, true);
+    assert.equal(u2.changed, true);
+
+    const updated = await storage.loadRoom('K7M9PQ');
+    assert.equal(updated.filters.recommendedOnly, true);
+    assert.deepEqual(updated.activeSpin, { id: '099', winnerIndex: 3 });
+    assert.equal(updated.version, 3);
+
+    const unchanged = await storage.updateRoom('K7M9PQ', (room) => ({ room, changed: false }));
+    assert.equal(unchanged.changed, false);
+    assert.equal(unchanged.room.version, 3);
+
+    const missing = await storage.updateRoom('MISSING', (room) => ({ room, changed: false }));
+    assert.deepEqual(missing, { room: null, changed: false });
+
+    const saved = await storage.saveRoom('K7M9PQ', { ...updated, hostName: 'Maya' });
+    assert.equal(saved.hostName, 'Maya');
+    assert.equal((await storage.loadRoom('K7M9PQ')).hostName, 'Maya');
+
+    // Exhausted CAS retries fail loud with 503 across watch_rooms & user_watchlists
+    const conflictMock = createMockPostgrestFetch({
+      initial: {
+        watch_rooms: {
+          K7M9PQ: mock.tables.watch_rooms.get('K7M9PQ'),
+        },
+        user_watchlists: {
+          '11111111-1111-4111-8111-111111111111': {
+            user_id: '11111111-1111-4111-8111-111111111111',
+            state: { activeQueue: [], archived: [] },
+            region: 'US',
+            version: 1,
+          },
+        },
+      },
+      alwaysConflictPatch: true,
+    });
+    const conflictStorage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: 'sb_secret_rooms_conflict',
+      fetchImpl: conflictMock.fetchImpl,
+    });
+    await assert.rejects(
+      () => conflictStorage.updateRoom('K7M9PQ', (room) => ({ changed: true, room: { ...room, hostName: 'X' } })),
+      (err) => err && err.statusCode === 503,
+    );
+    await assert.rejects(
+      () =>
+        conflictStorage.updateUserWatchlist('11111111-1111-4111-8111-111111111111', ({ state }) => ({
+          changed: true,
+          state,
+          region: 'JP',
+        })),
+      (err) => err && err.statusCode === 503,
     );
   });
 });
