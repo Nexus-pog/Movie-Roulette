@@ -65,7 +65,7 @@ CREATE TRIGGER user_watchlists_set_updated_at
   EXECUTE FUNCTION public.set_updated_at();
 
 ALTER TABLE public.user_watchlists ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON public.user_watchlists FROM PUBLIC, anon;
+REVOKE ALL ON public.user_watchlists FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.user_watchlists TO authenticated, service_role;
 
 DROP POLICY IF EXISTS user_watchlists_select_own ON public.user_watchlists;
