@@ -1,0 +1,643 @@
+import crypto from 'node:crypto';
+import { parseStateObject, reconcileExpired } from './state.js';
+import { normalizeRegion } from './watchProviders.js';
+
+export const COOKIE_NAME = 'cr_sb_auth';
+export const COOKIE_MAX_AGE_SECONDS = 2_592_000;
+export const MAX_COOKIE_VALUE_BYTES = 3800;
+
+const REFRESH_WINDOW_MS = 60_000;
+const DEFAULT_EXPIRES_IN_SECONDS = 3600;
+const COOKIE_KEY_CONTEXT = 'cinema-roulette-sb-cookie-v1';
+const IV_BYTES = 12;
+const AUTH_TAG_BYTES = 16;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const EMAIL_RE = /^[^\s@]+@([^\s@.]+\.)+[^\s@.]{2,}$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const MAX_EMAIL_LENGTH = 254;
+const MIN_PASSWORD_LENGTH = 6;
+const MAX_PASSWORD_LENGTH = 128;
+
+function createHttpError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+/**
+ * Parse a Cookie header string or Node IncomingMessage into a key/value map.
+ * @param {string | { headers?: { cookie?: string } } | null | undefined} reqOrHeader
+ * @returns {Record<string, string>}
+ */
+export function parseCookies(reqOrHeader) {
+  const cookieHeader =
+    typeof reqOrHeader === 'string' ? reqOrHeader : reqOrHeader?.headers?.cookie;
+  const cookies = {};
+  if (typeof cookieHeader !== 'string' || cookieHeader.trim().length === 0) {
+    return cookies;
+  }
+
+  for (const part of cookieHeader.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex === -1) continue;
+    const name = part.slice(0, eqIndex).trim();
+    if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype') {
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(cookies, name)) {
+      continue;
+    }
+    const rawValue = part.slice(eqIndex + 1).trim();
+    try {
+      cookies[name] = decodeURIComponent(rawValue);
+    } catch {
+      cookies[name] = rawValue;
+    }
+  }
+  return cookies;
+}
+
+function validateEmail(rawEmail) {
+  if (typeof rawEmail !== 'string' || CONTROL_CHAR_RE.test(rawEmail)) {
+    throw createHttpError(400, 'Please enter a valid email address.');
+  }
+  const normalized = rawEmail.trim().toLowerCase();
+  if (
+    !normalized ||
+    normalized.length > MAX_EMAIL_LENGTH ||
+    !EMAIL_RE.test(normalized)
+  ) {
+    throw createHttpError(400, 'Please enter a valid email address.');
+  }
+  return normalized;
+}
+
+function validatePassword(rawPassword) {
+  if (typeof rawPassword !== 'string') {
+    throw createHttpError(400, 'Password must be a string.');
+  }
+  if (rawPassword.trim().length === 0) {
+    throw createHttpError(400, 'Password cannot be empty or whitespace only.');
+  }
+  if (rawPassword.length < MIN_PASSWORD_LENGTH || rawPassword.length > MAX_PASSWORD_LENGTH) {
+    throw createHttpError(
+      400,
+      `Password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters.`,
+    );
+  }
+  return rawPassword;
+}
+
+function normalizeUserId(rawUserId) {
+  if (typeof rawUserId !== 'string' || !rawUserId.trim()) {
+    throw createHttpError(400, 'User ID is required.');
+  }
+  return rawUserId.trim();
+}
+
+function normalizeAuthUser(payload, fallbackEmail = '') {
+  const candidate =
+    payload?.user && typeof payload.user === 'object' ? payload.user : payload;
+  const id = typeof candidate?.id === 'string' ? candidate.id.trim() : '';
+  const rawEmail = typeof candidate?.email === 'string' ? candidate.email.trim().toLowerCase() : '';
+  const email = rawEmail || fallbackEmail;
+  if (!id || !email) {
+    return null;
+  }
+  return { id, email };
+}
+
+function resolveExpiresAtMs({ expiresIn, expiresAt, nowMs }) {
+  if (expiresIn !== undefined && expiresIn !== null && expiresIn !== '') {
+    const num = Number(expiresIn);
+    if (Number.isFinite(num)) {
+      return nowMs + num * 1000;
+    }
+  }
+  if (expiresAt !== undefined && expiresAt !== null && expiresAt !== '') {
+    const num = Number(expiresAt);
+    if (Number.isFinite(num)) {
+      return num > 1e12 ? num : num * 1000;
+    }
+  }
+  return nowMs + DEFAULT_EXPIRES_IN_SECONDS * 1000;
+}
+
+function extractAuthSession(payload, nowMs, fallbackEmail = '') {
+  const sessionObj =
+    payload?.session && typeof payload.session === 'object' ? payload.session : payload;
+  const accessToken =
+    typeof sessionObj?.access_token === 'string' ? sessionObj.access_token.trim() : '';
+  const refreshToken =
+    typeof sessionObj?.refresh_token === 'string' ? sessionObj.refresh_token.trim() : '';
+  const user =
+    normalizeAuthUser(sessionObj, fallbackEmail) ||
+    normalizeAuthUser(payload, fallbackEmail);
+  const expiresAtMs = resolveExpiresAtMs({
+    expiresIn: sessionObj?.expires_in,
+    expiresAt: sessionObj?.expires_at,
+    nowMs,
+  });
+
+  return {
+    accessToken,
+    refreshToken,
+    expiresAtMs,
+    user,
+  };
+}
+
+function buildCookieAttributes(maxAgeSeconds, isSecure) {
+  const securePart = isSecure === true ? '; Secure' : '';
+  return `HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${securePart}`;
+}
+
+function deriveCookieKey(clusterSecret) {
+  return crypto
+    .createHmac('sha256', clusterSecret)
+    .update(COOKIE_KEY_CONTEXT)
+    .digest();
+}
+
+function sealAuthPayload(key, payload) {
+  const iv = crypto.randomBytes(IV_BYTES);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = JSON.stringify({
+    a: payload.accessToken,
+    r: payload.refreshToken,
+    e: payload.expiresAtMs,
+    u: payload.user.id,
+    m: payload.user.email,
+  });
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const sealed = `${iv.toString('base64url')}.${tag.toString('base64url')}.${ciphertext.toString('base64url')}`;
+  if (Buffer.byteLength(sealed, 'utf8') > MAX_COOKIE_VALUE_BYTES) {
+    throw createHttpError(500, 'Auth cookie exceeds maximum allowed byte size.');
+  }
+  return sealed;
+}
+
+function unsealAuthPayload(key, rawToken) {
+  if (typeof rawToken !== 'string' || rawToken.length === 0) {
+    return null;
+  }
+  if (Buffer.byteLength(rawToken, 'utf8') > MAX_COOKIE_VALUE_BYTES) {
+    return null;
+  }
+
+  const parts = rawToken.split('.');
+  if (parts.length !== 3) {
+    return null;
+  }
+  const [ivB64, tagB64, ctB64] = parts;
+  if (!BASE64URL_RE.test(ivB64) || !BASE64URL_RE.test(tagB64) || !BASE64URL_RE.test(ctB64)) {
+    return null;
+  }
+
+  const iv = Buffer.from(ivB64, 'base64url');
+  const tag = Buffer.from(tagB64, 'base64url');
+  const ciphertext = Buffer.from(ctB64, 'base64url');
+
+  if (
+    iv.length !== IV_BYTES ||
+    tag.length !== AUTH_TAG_BYTES ||
+    ciphertext.length === 0 ||
+    iv.toString('base64url') !== ivB64 ||
+    tag.toString('base64url') !== tagB64 ||
+    ciphertext.toString('base64url') !== ctB64
+  ) {
+    return null;
+  }
+
+  let parsed;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    parsed = JSON.parse(plaintext);
+  } catch {
+    return null;
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    typeof parsed.a !== 'string' ||
+    parsed.a.length === 0 ||
+    typeof parsed.r !== 'string' ||
+    !Number.isFinite(parsed.e) ||
+    typeof parsed.u !== 'string' ||
+    parsed.u.length === 0 ||
+    typeof parsed.m !== 'string' ||
+    parsed.m.length === 0
+  ) {
+    return null;
+  }
+
+  return {
+    accessToken: parsed.a,
+    refreshToken: parsed.r,
+    expiresAtMs: parsed.e,
+    user: { id: parsed.u, email: parsed.m },
+  };
+}
+
+function normalizeUpstreamServiceError(err, fallbackMessage) {
+  if (err && Number.isInteger(err.statusCode) && err.statusCode >= 500) {
+    return err;
+  }
+  return createHttpError(503, err?.message || fallbackMessage);
+}
+
+/**
+ * Create a Supabase Email/Password Auth, encrypted cookie, and per-user watchlist manager.
+ * @param {{
+ *   supabaseClient?: object,
+ *   storage?: object,
+ *   isSecureRequest?: (req: any) => boolean,
+ *   nowFn?: () => number,
+ * }} [options]
+ */
+export function createSupabaseAuthManager({
+  supabaseClient,
+  storage,
+  isSecureRequest = () => false,
+  nowFn = () => Date.now(),
+} = {}) {
+  let keyPromise = null;
+
+  function requireSupabaseClient() {
+    if (!supabaseClient) {
+      throw createHttpError(500, 'Supabase client is not configured.');
+    }
+    return supabaseClient;
+  }
+
+  function requireStorage() {
+    if (!storage) {
+      throw createHttpError(500, 'Storage adapter is not configured.');
+    }
+    return storage;
+  }
+
+  function checkSecure(req) {
+    return Boolean(isSecureRequest(req ?? { headers: {} }));
+  }
+
+  function getCookieKey() {
+    if (!keyPromise) {
+      keyPromise = Promise.resolve()
+        .then(async () => {
+          const store = requireStorage();
+          if (typeof store.loadOrCreateAuthSecret !== 'function') {
+            throw createHttpError(500, 'Auth secret provider is not configured.');
+          }
+          const secret = await store.loadOrCreateAuthSecret();
+          if (typeof secret !== 'string' || !secret.trim()) {
+            throw createHttpError(503, 'Cluster auth secret is unavailable.');
+          }
+          return deriveCookieKey(secret);
+        })
+        .catch((err) => {
+          keyPromise = null;
+          throw err;
+        });
+    }
+    return keyPromise;
+  }
+
+  function buildClearCookieHeader(req) {
+    return `${COOKIE_NAME}=; ${buildCookieAttributes(0, checkSecure(req))}`;
+  }
+
+  async function issueCookieHeader(sessionPayload, req) {
+    const key = await getCookieKey();
+    const sealed = sealAuthPayload(key, sessionPayload);
+    return `${COOKIE_NAME}=${sealed}; ${buildCookieAttributes(COOKIE_MAX_AGE_SECONDS, checkSecure(req))}`;
+  }
+
+  async function resolveUserIdentity(client, session, fallbackEmail = '') {
+    if (session.user) {
+      return session.user;
+    }
+    const userRes = await client.authGetUser({ accessToken: session.accessToken });
+    const verified = normalizeAuthUser(userRes, fallbackEmail);
+    if (!verified) {
+      throw createHttpError(503, 'Supabase auth did not return a valid user.');
+    }
+    return verified;
+  }
+
+  async function signUp({ email, password, redirectTo = '', req } = {}, reqArg) {
+    const validEmail = validateEmail(email);
+    const validPassword = validatePassword(password);
+    const client = requireSupabaseClient();
+    const resolvedReq = reqArg ?? req ?? null;
+    const emailRedirectTo = typeof redirectTo === 'string' ? redirectTo.trim() : '';
+
+    const response = await client.authSignup({
+      email: validEmail,
+      password: validPassword,
+      emailRedirectTo,
+    });
+    const session = extractAuthSession(response, nowFn(), validEmail);
+
+    if (!session.accessToken) {
+      const resolvedEmail = session.user?.email || validEmail;
+      return {
+        status: 'confirmation_required',
+        email: resolvedEmail,
+        user: null,
+        cookieHeader: null,
+      };
+    }
+
+    const user = await resolveUserIdentity(client, session, validEmail);
+    const cookieHeader = await issueCookieHeader(
+      {
+        accessToken: session.accessToken,
+        refreshToken: session.refreshToken,
+        expiresAtMs: session.expiresAtMs,
+        user,
+      },
+      resolvedReq,
+    );
+
+    return {
+      status: 'signed_in',
+      email: user.email,
+      user,
+      cookieHeader,
+    };
+  }
+
+  async function signIn({ email, password, req } = {}, reqArg) {
+    const validEmail = validateEmail(email);
+    const validPassword = validatePassword(password);
+    const client = requireSupabaseClient();
+    const resolvedReq = reqArg ?? req ?? null;
+
+    const response = await client.authSignInPassword({
+      email: validEmail,
+      password: validPassword,
+    });
+    const session = extractAuthSession(response, nowFn(), validEmail);
+    if (!session.accessToken) {
+      throw createHttpError(503, 'Supabase sign-in did not return an access token.');
+    }
+
+    const user = await resolveUserIdentity(client, session, validEmail);
+    const cookieHeader = await issueCookieHeader(
+      {
+        accessToken: session.accessToken,
+        refreshToken: session.refreshToken,
+        expiresAtMs: session.expiresAtMs,
+        user,
+      },
+      resolvedReq,
+    );
+
+    return { user, cookieHeader };
+  }
+
+  async function completeFromTokens({ accessToken, refreshToken = '', expiresIn, req } = {}, reqArg) {
+    const cleanAccess = typeof accessToken === 'string' ? accessToken.trim() : '';
+    const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
+    if (!cleanAccess) {
+      throw createHttpError(401, 'Missing access token.');
+    }
+
+    const client = requireSupabaseClient();
+    const resolvedReq = reqArg ?? req ?? null;
+
+    let userPayload;
+    try {
+      userPayload = await client.authGetUser({ accessToken: cleanAccess });
+    } catch (err) {
+      if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+        throw createHttpError(401, err.message || 'Invalid or expired access token.');
+      }
+      throw normalizeUpstreamServiceError(err, 'Unable to verify Supabase access token.');
+    }
+
+    const user = normalizeAuthUser(userPayload);
+    if (!user) {
+      throw createHttpError(401, 'Invalid access token user.');
+    }
+
+    const expiresAtMs = resolveExpiresAtMs({
+      expiresIn,
+      expiresAt: undefined,
+      nowMs: nowFn(),
+    });
+    const cookieHeader = await issueCookieHeader(
+      {
+        accessToken: cleanAccess,
+        refreshToken: cleanRefresh,
+        expiresAtMs,
+        user,
+      },
+      resolvedReq,
+    );
+
+    return { user, cookieHeader };
+  }
+
+  async function resolveAuthFromRequest(req) {
+    const cookies = parseCookies(req);
+    const rawCookie = cookies[COOKIE_NAME];
+    if (typeof rawCookie !== 'string' || rawCookie.length === 0) {
+      return {
+        authenticated: false,
+        user: null,
+        refreshCookieHeader: null,
+        clearedCookieHeader: null,
+      };
+    }
+
+    const key = await getCookieKey();
+    const unsealed = unsealAuthPayload(key, rawCookie);
+    if (!unsealed) {
+      return {
+        authenticated: false,
+        user: null,
+        refreshCookieHeader: null,
+        clearedCookieHeader: buildClearCookieHeader(req),
+      };
+    }
+
+    const nowMs = nowFn();
+    if (nowMs < unsealed.expiresAtMs - REFRESH_WINDOW_MS) {
+      return {
+        authenticated: true,
+        user: unsealed.user,
+        refreshCookieHeader: null,
+        clearedCookieHeader: null,
+      };
+    }
+
+    if (!unsealed.refreshToken) {
+      return {
+        authenticated: false,
+        user: null,
+        refreshCookieHeader: null,
+        clearedCookieHeader: buildClearCookieHeader(req),
+      };
+    }
+
+    const client = requireSupabaseClient();
+    let refreshedPayload;
+    try {
+      refreshedPayload = await client.authRefreshToken({
+        refreshToken: unsealed.refreshToken,
+      });
+    } catch (err) {
+      if (err && (err.statusCode === 400 || err.statusCode === 401)) {
+        return {
+          authenticated: false,
+          user: null,
+          refreshCookieHeader: null,
+          clearedCookieHeader: buildClearCookieHeader(req),
+        };
+      }
+      throw normalizeUpstreamServiceError(err, 'Supabase auth refresh failed.');
+    }
+
+    const refreshedSession = extractAuthSession(refreshedPayload, nowMs, unsealed.user.email);
+    if (!refreshedSession.accessToken) {
+      throw createHttpError(503, 'Supabase refresh did not return an access token.');
+    }
+
+    const nextUser = refreshedSession.user || unsealed.user;
+    const refreshCookieHeader = await issueCookieHeader(
+      {
+        accessToken: refreshedSession.accessToken,
+        refreshToken: refreshedSession.refreshToken || unsealed.refreshToken,
+        expiresAtMs: refreshedSession.expiresAtMs,
+        user: nextUser,
+      },
+      req,
+    );
+
+    return {
+      authenticated: true,
+      user: nextUser,
+      refreshCookieHeader,
+      clearedCookieHeader: null,
+    };
+  }
+
+  async function signOut(req) {
+    const clearedCookieHeader = buildClearCookieHeader(req);
+    const cookies = parseCookies(req);
+    const rawCookie = cookies[COOKIE_NAME];
+    if (typeof rawCookie === 'string' && rawCookie.length > 0) {
+      try {
+        const key = await getCookieKey();
+        const unsealed = unsealAuthPayload(key, rawCookie);
+        if (unsealed?.accessToken && supabaseClient && typeof supabaseClient.authSignOut === 'function') {
+          await supabaseClient.authSignOut({ accessToken: unsealed.accessToken });
+        }
+      } catch {
+        // Best-effort server-side revocation; always return expired cookie header.
+      }
+    }
+    return { clearedCookieHeader };
+  }
+
+  async function loadUserState(userId) {
+    const cleanUserId = normalizeUserId(userId);
+    const store = requireStorage();
+    const loaded = await store.loadUserWatchlist(cleanUserId);
+    const parsedState = parseStateObject(loaded?.state ?? loaded);
+    const region = normalizeRegion(loaded?.region, 'US');
+    const reconciled = reconcileExpired(parsedState, nowFn());
+
+    if (reconciled.changed && typeof store.updateUserWatchlist === 'function') {
+      const persisted = await store.updateUserWatchlist(
+        cleanUserId,
+        ({ state: latestState, region: latestRegion }) => {
+          const latestParsed = parseStateObject(latestState);
+          const latestReconciled = reconcileExpired(latestParsed, nowFn());
+          const resolvedRegion = normalizeRegion(latestRegion, region);
+          return {
+            state: latestReconciled.state,
+            region: resolvedRegion,
+            changed: latestReconciled.changed,
+          };
+        },
+      );
+      return {
+        state: persisted?.state ? parseStateObject(persisted.state) : reconciled.state,
+        region: persisted?.region !== undefined ? normalizeRegion(persisted.region, region) : region,
+      };
+    }
+
+    return {
+      state: reconciled.state,
+      region,
+    };
+  }
+
+  async function mutateUserState(userId, mutatorFn) {
+    const cleanUserId = normalizeUserId(userId);
+    if (typeof mutatorFn !== 'function') {
+      throw createHttpError(500, 'State mutator function is required.');
+    }
+    const store = requireStorage();
+
+    const updated = await store.updateUserWatchlist(
+      cleanUserId,
+      async ({ state: rawState, region: rawRegion }) => {
+        const currentState = parseStateObject(rawState);
+        const currentRegion = normalizeRegion(rawRegion, 'US');
+        const reconciled = reconcileExpired(currentState, nowFn());
+        const outcome = await mutatorFn({
+          state: reconciled.state,
+          region: currentRegion,
+        });
+
+        const mutatorChanged = Boolean(outcome && outcome.changed !== false);
+        const directStateShape =
+          outcome &&
+          !('state' in outcome) &&
+          !('next' in outcome) &&
+          (Array.isArray(outcome.activeQueue) || Array.isArray(outcome.archived));
+        const nextState = mutatorChanged
+          ? parseStateObject(
+              outcome.state ?? outcome.next ?? (directStateShape ? outcome : reconciled.state),
+            )
+          : reconciled.state;
+        const nextRegion =
+          mutatorChanged && outcome?.region !== undefined
+            ? normalizeRegion(outcome.region, currentRegion)
+            : currentRegion;
+
+        return {
+          state: nextState,
+          region: nextRegion,
+          changed: reconciled.changed || mutatorChanged,
+        };
+      },
+    );
+
+    return {
+      state: parseStateObject(updated?.state ?? updated),
+      region: normalizeRegion(updated?.region, 'US'),
+      changed: Boolean(updated?.changed),
+    };
+  }
+
+  return {
+    signUp,
+    signIn,
+    completeFromTokens,
+    resolveAuthFromRequest,
+    signOut,
+    buildClearCookieHeader,
+    loadUserState,
+    mutateUserState,
+  };
+}
