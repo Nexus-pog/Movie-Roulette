@@ -155,6 +155,152 @@ function createMockWebSocketClass() {
   return MockWebSocket;
 }
 
+function createSupabaseApiRouter({
+  items = [],
+  subcategories = ['Sci-Fi'],
+  supabaseConfigured = true,
+  initialAuthState = { authenticated: false, email: 'cinephile@example.com', region: 'IN', activeQueue: [], archived: [] },
+  onCustomRoute = null,
+} = {}) {
+  const fetchCalls = [];
+  const auth = { ...initialAuthState };
+
+  const handler = async (url, options = {}) => {
+    const body = options.body ? JSON.parse(options.body) : null;
+    const method = options.method || 'GET';
+    fetchCalls.push({ url, method, body });
+
+    if (typeof onCustomRoute === 'function') {
+      const custom = await onCustomRoute({ url, method, body, auth, fetchCalls });
+      if (custom) return custom;
+    }
+
+    if (url === '/api/config') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          supabaseConfigured,
+          supabaseUrl: supabaseConfigured ? 'https://proj.supabase.co' : '',
+          realtimeWsUrl: supabaseConfigured ? 'wss://proj.supabase.co/realtime/v1/websocket' : '',
+          supabasePublishableKey: supabaseConfigured ? 'sb_publishable_test' : '',
+        }),
+      };
+    }
+    if (url === '/api/catalog') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ items, recommendedItems: [], parts: [], subcategories, recommendationsMeta: { quota: 5 } }),
+      };
+    }
+    if (url === '/api/recommendations') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }),
+      };
+    }
+    if (url === '/api/supabase-auth/complete') {
+      auth.authenticated = true;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          authMode: 'supabase',
+          user: { id: 'user-1', email: auth.email },
+          supabaseUser: { id: 'user-1', email: auth.email },
+          serverNow: Date.now(),
+        }),
+      };
+    }
+    if (url === '/api/supabase-auth/login') {
+      auth.authenticated = true;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          authMode: 'supabase',
+          user: { id: 'user-1', email: auth.email },
+          supabaseUser: { id: 'user-1', email: auth.email },
+          serverNow: Date.now(),
+        }),
+      };
+    }
+    if (url === '/api/supabase-auth/logout') {
+      auth.authenticated = false;
+      return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
+    }
+    if (url === '/api/region') {
+      auth.region = body?.region || auth.region;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          region: auth.region,
+          authMode: 'supabase',
+          session: {
+            id: auth.email,
+            email: auth.email,
+            authProvider: 'supabase',
+            region: auth.region,
+            activeQueue: auth.activeQueue,
+            archived: auth.archived,
+          },
+          serverNow: Date.now(),
+        }),
+      };
+    }
+    if (url === '/api/sessions/select') {
+      auth.activeQueue = [...auth.activeQueue, { id: body.id, selectedAt: Date.now(), expiresAt: Date.now() + 86_400_000 }];
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          session: {
+            id: auth.email,
+            email: auth.email,
+            authProvider: 'supabase',
+            region: auth.region,
+            activeQueue: auth.activeQueue,
+            archived: auth.archived,
+          },
+          serverNow: Date.now(),
+        }),
+      };
+    }
+    if (url === '/api/sessions/me') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () =>
+          auth.authenticated
+            ? {
+                authenticated: true,
+                authMode: 'supabase',
+                supabaseUser: { id: 'user-1', email: auth.email },
+                region: auth.region,
+                session: {
+                  id: auth.email,
+                  email: auth.email,
+                  authProvider: 'supabase',
+                  region: auth.region,
+                  activeQueue: auth.activeQueue,
+                  archived: auth.archived,
+                },
+                serverNow: Date.now(),
+              }
+            : { authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() },
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  return { handler, fetchCalls, auth };
+}
+
 function bootApp({
   initialCatalog,
   initialRecs,
@@ -162,6 +308,7 @@ function bootApp({
   initialLocationSearch = '',
   initialLocationHash = '',
   WebSocketImpl = null,
+  onSpinToIndex = null,
 }) {
   const byId = new Map();
   const docListeners = new Map();
@@ -532,6 +679,9 @@ function bootApp({
         isSpinning: () => wheelIsSpinning,
         spinToIndex: async (idx) => {
           spinCalls += 1;
+          if (typeof onSpinToIndex === 'function') {
+            await onSpinToIndex(idx);
+          }
           activeSlice = (sandbox.__lastSlices || [])[idx] || activeSlice;
         },
         nudgeSettle: () => {},
@@ -1092,100 +1242,16 @@ describe('public/app.js frontend guards', () => {
       subcategory: 'Sci-Fi',
       synopsis: 'Time loop film.',
     };
-    const fetchCalls = [];
-    let completed = false;
+    const router = createSupabaseApiRouter({ items: [baseItem] });
 
     const appHarness = bootApp({
       initialLocationHash: '#access_token=abc&refresh_token=def&expires_in=3600&type=signup',
-      onFetch: async (url, options = {}) => {
-        const body = options.body ? JSON.parse(options.body) : null;
-        fetchCalls.push({ url, method: options.method || 'GET', body });
-        if (url === '/api/config') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              supabaseConfigured: true,
-              supabaseUrl: 'https://proj.supabase.co',
-              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
-              supabasePublishableKey: 'sb_publishable_test',
-            }),
-          };
-        }
-        if (url === '/api/catalog') {
-          return { ok: true, status: 200, json: async () => ({ items: [baseItem], recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
-        }
-        if (url === '/api/recommendations') {
-          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
-        }
-        if (url === '/api/supabase-auth/complete') {
-          completed = true;
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              authenticated: true,
-              authMode: 'supabase',
-              user: { id: 'user-1', email: 'cinephile@example.com' },
-              supabaseUser: { id: 'user-1', email: 'cinephile@example.com' },
-              serverNow: Date.now(),
-            }),
-          };
-        }
-        if (url === '/api/region') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              region: 'GB',
-              authMode: 'supabase',
-              session: {
-                id: 'cinephile@example.com',
-                email: 'cinephile@example.com',
-                authProvider: 'supabase',
-                region: 'GB',
-                activeQueue: [],
-                archived: [],
-              },
-              serverNow: Date.now(),
-            }),
-          };
-        }
-        if (url === '/api/supabase-auth/logout') {
-          completed = false;
-          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
-        }
-        if (url === '/api/sessions/me') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () =>
-              completed
-                ? {
-                    authenticated: true,
-                    authMode: 'supabase',
-                    supabaseUser: { id: 'user-1', email: 'cinephile@example.com' },
-                    region: 'IN',
-                    session: {
-                      id: 'cinephile@example.com',
-                      email: 'cinephile@example.com',
-                      authProvider: 'supabase',
-                      region: 'IN',
-                      activeQueue: [],
-                      archived: [],
-                    },
-                    serverNow: Date.now(),
-                  }
-                : { authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() },
-          };
-        }
-        return { ok: false, status: 404, json: async () => ({}) };
-      },
+      onFetch: router.handler,
     });
 
     await new Promise((r) => setTimeout(r, 30));
 
-    const completeCall = fetchCalls.find((c) => c.url === '/api/supabase-auth/complete');
+    const completeCall = router.fetchCalls.find((c) => c.url === '/api/supabase-auth/complete');
     assert.ok(completeCall, 'expected POST /api/supabase-auth/complete');
     assert.equal(completeCall.body.accessToken, 'abc');
     assert.equal(completeCall.body.refreshToken, 'def');
@@ -1203,11 +1269,11 @@ describe('public/app.js frontend guards', () => {
     appHarness.byId.get('session-watch-region').value = 'GB';
     await appHarness.byId.get('session-watch-region').dispatch('change');
     await new Promise((r) => setTimeout(r, 20));
-    assert.ok(fetchCalls.some((c) => c.url === '/api/region' && c.body?.region === 'GB'));
+    assert.ok(router.fetchCalls.some((c) => c.url === '/api/region' && c.body?.region === 'GB'));
 
     await appHarness.byId.get('session-logout-btn').dispatch('click');
     await new Promise((r) => setTimeout(r, 20));
-    assert.ok(fetchCalls.some((c) => c.url === '/api/supabase-auth/logout'));
+    assert.ok(router.fetchCalls.some((c) => c.url === '/api/supabase-auth/logout'));
     assert.equal(appHarness.sandbox.CR.app.getSessionState().authenticated, false);
   });
 
@@ -1222,56 +1288,9 @@ describe('public/app.js frontend guards', () => {
       subcategory: 'Sci-Fi',
       synopsis: 'Synopsis.',
     };
-    const fetchCalls = [];
-
-    const appHarness = bootApp({
-      onFetch: async (url, options = {}) => {
-        const body = options.body ? JSON.parse(options.body) : null;
-        fetchCalls.push({ url, body });
-        if (url === '/api/config') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              supabaseConfigured: true,
-              supabaseUrl: 'https://proj.supabase.co',
-              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
-              supabasePublishableKey: 'sb_publishable_test',
-            }),
-          };
-        }
-        if (url === '/api/catalog') {
-          return { ok: true, status: 200, json: async () => ({ items: [baseItem], recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
-        }
-        if (url === '/api/recommendations') {
-          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
-        }
-        if (url === '/api/region') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              region: 'GB',
-              authMode: 'supabase',
-              session: {
-                id: 'cinephile@example.com',
-                email: 'cinephile@example.com',
-                authProvider: 'supabase',
-                region: 'GB',
-                activeQueue: [],
-                archived: [],
-              },
-              serverNow: Date.now(),
-            }),
-          };
-        }
-        if (url === '/api/supabase-auth/logout') {
-          completed = false;
-          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
-        }
-        if (url === '/api/sessions/me') {
-          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() }) };
-        }
+    const router = createSupabaseApiRouter({
+      items: [baseItem],
+      onCustomRoute: async ({ url }) => {
         if (url === '/api/supabase-auth/signup') {
           return {
             ok: true,
@@ -1287,8 +1306,12 @@ describe('public/app.js frontend guards', () => {
             }),
           };
         }
-        return { ok: false, status: 404, json: async () => ({}) };
+        return null;
       },
+    });
+
+    const appHarness = bootApp({
+      onFetch: router.handler,
     });
 
     await new Promise((r) => setTimeout(r, 25));
@@ -1313,7 +1336,7 @@ describe('public/app.js frontend guards', () => {
     await appHarness.byId.get('session-auth-form').dispatch('submit');
     await new Promise((r) => setTimeout(r, 25));
 
-    assert.ok(fetchCalls.some((c) => c.url === '/api/supabase-auth/signup' && c.body.email === 'newbie@example.com'));
+    assert.ok(router.fetchCalls.some((c) => c.url === '/api/supabase-auth/signup' && c.body.email === 'newbie@example.com'));
     assert.equal(appHarness.byId.get('auth-confirm-banner').hidden, false);
     assert.match(appHarness.byId.get('auth-confirm-body').textContent, /confirm/i);
     assert.equal(appHarness.byId.get('session-modal').open, true);
@@ -1327,17 +1350,6 @@ describe('public/app.js frontend guards', () => {
       { id: '002', title: 'Room Pick Beta', year: '2021', language: 'Japanese', type: 'movie', tier: 'essential', subcategory: 'Sci-Fi', synopsis: 'Second.' },
     ];
     const MockWS = createMockWebSocketClass();
-    const fetchCalls = [];
-    let authenticatedGuest = false;
-    let personalSession = {
-      id: 'viewer@example.com',
-      email: 'viewer@example.com',
-      authProvider: 'supabase',
-      region: 'US',
-      activeQueue: [],
-      archived: [],
-    };
-
     let currentRoomSnapshot = {
       code: 'K7M9PQ',
       hostName: 'Director',
@@ -1351,63 +1363,10 @@ describe('public/app.js frontend guards', () => {
       isHost: false,
     };
 
-    const appHarness = bootApp({
-      initialLocationSearch: '?room=K7M9PQ',
-      WebSocketImpl: MockWS,
-      onFetch: async (url, options = {}) => {
-        const body = options.body ? JSON.parse(options.body) : null;
-        fetchCalls.push({ url, method: options.method || 'GET', body });
-        if (url === '/api/config') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              supabaseConfigured: true,
-              supabaseUrl: 'https://proj.supabase.co',
-              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
-              supabasePublishableKey: 'sb_publishable_test',
-            }),
-          };
-        }
-        if (url === '/api/catalog') {
-          return { ok: true, status: 200, json: async () => ({ items, recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
-        }
-        if (url === '/api/recommendations') {
-          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
-        }
-        if (url === '/api/region') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              region: 'GB',
-              authMode: 'supabase',
-              session: {
-                id: 'cinephile@example.com',
-                email: 'cinephile@example.com',
-                authProvider: 'supabase',
-                region: 'GB',
-                activeQueue: [],
-                archived: [],
-              },
-              serverNow: Date.now(),
-            }),
-          };
-        }
-        if (url === '/api/supabase-auth/logout') {
-          completed = false;
-          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
-        }
-        if (url === '/api/sessions/me') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () =>
-              authenticatedGuest
-                ? { authenticated: true, authMode: 'supabase', supabaseUser: { id: 'u-guest', email: 'viewer@example.com' }, session: personalSession, region: 'US', serverNow: Date.now() }
-                : { authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() },
-          };
-        }
+    const router = createSupabaseApiRouter({
+      items,
+      initialAuthState: { authenticated: false, email: 'viewer@example.com', region: 'US', activeQueue: [], archived: [] },
+      onCustomRoute: async ({ url }) => {
         if (url === '/api/rooms/K7M9PQ') {
           return { ok: true, status: 200, json: async () => ({ room: currentRoomSnapshot, serverNow: Date.now() }) };
         }
@@ -1424,29 +1383,14 @@ describe('public/app.js frontend guards', () => {
             }),
           };
         }
-        if (url === '/api/supabase-auth/login') {
-          authenticatedGuest = true;
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              authenticated: true,
-              authMode: 'supabase',
-              user: { id: 'u-guest', email: 'viewer@example.com' },
-              supabaseUser: { id: 'u-guest', email: 'viewer@example.com' },
-              serverNow: Date.now(),
-            }),
-          };
-        }
-        if (url === '/api/sessions/select') {
-          personalSession = {
-            ...personalSession,
-            activeQueue: [{ id: body.id, selectedAt: Date.now(), expiresAt: Date.now() + 86_400_000 }],
-          };
-          return { ok: true, status: 200, json: async () => ({ session: personalSession, serverNow: Date.now() }) };
-        }
-        return { ok: false, status: 404, json: async () => ({}) };
+        return null;
       },
+    });
+
+    const appHarness = bootApp({
+      initialLocationSearch: '?room=K7M9PQ',
+      WebSocketImpl: MockWS,
+      onFetch: router.handler,
     });
 
     await new Promise((r) => setTimeout(r, 30));
@@ -1515,7 +1459,7 @@ describe('public/app.js frontend guards', () => {
     appHarness.byId.get('auth-password').value = 'password123';
     await appHarness.byId.get('session-auth-form').dispatch('submit');
     await new Promise((r) => setTimeout(r, 30));
-    assert.ok(fetchCalls.some((c) => c.url === '/api/sessions/select' && c.body?.id === '002'));
+    assert.ok(router.fetchCalls.some((c) => c.url === '/api/sessions/select' && c.body?.id === '002'));
 
     // Guest keyboard shortcuts Space/R are locked out in Watch Room
     appHarness.resetSetSlicesCalls();
@@ -1555,7 +1499,7 @@ describe('public/app.js frontend guards', () => {
 
     await appHarness.byId.get('winner-keep-btn').dispatch('click');
     await new Promise((r) => setTimeout(r, 20));
-    assert.ok(fetchCalls.some((c) => c.url === '/api/sessions/select' && c.body?.id === '001'));
+    assert.ok(router.fetchCalls.some((c) => c.url === '/api/sessions/select' && c.body?.id === '001'));
   });
 
   it('sends Phoenix phx_join & heartbeat as Host and settles Guest #winner-modal on knockout_updated champion', async () => {
@@ -1579,61 +1523,22 @@ describe('public/app.js frontend guards', () => {
       isHost: true,
     };
 
-    const hostHarness = bootApp({
-      WebSocketImpl: HostWS,
-      onFetch: async (url) => {
-        if (url === '/api/config') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              supabaseConfigured: true,
-              supabaseUrl: 'https://proj.supabase.co',
-              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
-              supabasePublishableKey: 'sb_publishable_test',
-            }),
-          };
-        }
-        if (url === '/api/catalog') {
-          return { ok: true, status: 200, json: async () => ({ items, recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
-        }
-        if (url === '/api/recommendations') {
-          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
-        }
-        if (url === '/api/region') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              region: 'GB',
-              authMode: 'supabase',
-              session: {
-                id: 'cinephile@example.com',
-                email: 'cinephile@example.com',
-                authProvider: 'supabase',
-                region: 'GB',
-                activeQueue: [],
-                archived: [],
-              },
-              serverNow: Date.now(),
-            }),
-          };
-        }
-        if (url === '/api/supabase-auth/logout') {
-          completed = false;
-          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
-        }
-        if (url === '/api/sessions/me') {
-          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() }) };
-        }
+    const hostRouter = createSupabaseApiRouter({
+      items,
+      onCustomRoute: async ({ url }) => {
         if (url === '/api/rooms') {
           return { ok: true, status: 201, json: async () => ({ room: hostRoom, shareUrl: '/?room=H8N3RT', serverNow: Date.now() }) };
         }
         if (url === '/api/rooms/H8N3RT') {
           return { ok: true, status: 200, json: async () => ({ room: hostRoom, serverNow: Date.now() }) };
         }
-        return { ok: false, status: 404, json: async () => ({}) };
+        return null;
       },
+    });
+
+    const hostHarness = bootApp({
+      WebSocketImpl: HostWS,
+      onFetch: hostRouter.handler,
     });
 
     await new Promise((r) => setTimeout(r, 25));
@@ -1683,61 +1588,22 @@ describe('public/app.js frontend guards', () => {
     // 2. Guest joins via full ?room= invite link in #room-modal and receives knockout_updated champion
     const GuestWS = createMockWebSocketClass();
     const guestRoom = { ...hostRoom, isHost: false };
-    const guestHarness = bootApp({
-      WebSocketImpl: GuestWS,
-      onFetch: async (url) => {
-        if (url === '/api/config') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              supabaseConfigured: true,
-              supabaseUrl: 'https://proj.supabase.co',
-              realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
-              supabasePublishableKey: 'sb_publishable_test',
-            }),
-          };
-        }
-        if (url === '/api/catalog') {
-          return { ok: true, status: 200, json: async () => ({ items, recommendedItems: [], parts: [], subcategories: ['Sci-Fi'], recommendationsMeta: { quota: 5 } }) };
-        }
-        if (url === '/api/recommendations') {
-          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
-        }
-        if (url === '/api/region') {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              region: 'GB',
-              authMode: 'supabase',
-              session: {
-                id: 'cinephile@example.com',
-                email: 'cinephile@example.com',
-                authProvider: 'supabase',
-                region: 'GB',
-                activeQueue: [],
-                archived: [],
-              },
-              serverNow: Date.now(),
-            }),
-          };
-        }
-        if (url === '/api/supabase-auth/logout') {
-          completed = false;
-          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
-        }
-        if (url === '/api/sessions/me') {
-          return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', supabaseUser: null, session: null, serverNow: Date.now() }) };
-        }
+    const guestRouter = createSupabaseApiRouter({
+      items,
+      onCustomRoute: async ({ url }) => {
         if (url === '/api/rooms/H8N3RT') {
           return { ok: true, status: 200, json: async () => ({ room: guestRoom, serverNow: Date.now() }) };
         }
         if (String(url).startsWith('/api/where-to-watch')) {
           return { ok: true, status: 200, json: async () => ({ id: '002', region: 'US', mode: 'links_only', tmdb: null, links: [{ label: 'JustWatch', url: 'https://www.justwatch.com/us/search?q=KO' }] }) };
         }
-        return { ok: false, status: 404, json: async () => ({}) };
+        return null;
       },
+    });
+
+    const guestHarness = bootApp({
+      WebSocketImpl: GuestWS,
+      onFetch: guestRouter.handler,
     });
 
     await new Promise((r) => setTimeout(r, 25));
@@ -1796,6 +1662,286 @@ describe('public/app.js frontend guards', () => {
     });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(guestHarness.byId.get('live-room-bar').hidden, true);
+    assert.equal(guestHarness.byId.get('spin-btn').disabled, false);
+  });
+
+  it('deduplicates Host spin_started self-broadcast arriving before HTTP /api/rooms/:code/spin resolves', async () => {
+    const items = [
+      { id: '001', title: 'Host Spin One', year: '2020', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Sci-Fi', synopsis: 'A.' },
+      { id: '002', title: 'Host Spin Two', year: '2021', language: 'English', type: 'movie', tier: 'essential', subcategory: 'Sci-Fi', synopsis: 'B.' },
+    ];
+    const HostWS = createMockWebSocketClass();
+    const hostRoom = {
+      code: 'R4C3T9',
+      hostName: 'Director',
+      topic: 'cr-room-r4c3t9-race',
+      filters: { pool: 'all', types: ['movie'], tiers: ['underrated', 'essential'], subcategory: 'all', decade: 'all', language: 'all', search: '', recommendedOnly: false, wheelMode: 'sample', wheelScope: 'all' },
+      activeSpin: null,
+      knockout: null,
+      version: 1,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 86_400_000,
+      isHost: true,
+    };
+
+    const router = createSupabaseApiRouter({
+      items,
+      onCustomRoute: async ({ url }) => {
+        if (url === '/api/rooms') {
+          return { ok: true, status: 201, json: async () => ({ room: hostRoom, shareUrl: '/?room=R4C3T9', serverNow: Date.now() }) };
+        }
+        if (url === '/api/rooms/R4C3T9/spin') {
+          const ws = HostWS.instances[0];
+          const join = ws.sentFrames.find((f) => f.event === 'phx_join');
+          const spinPayload = {
+            spinId: 'spin-race-1',
+            id: '002',
+            selected: items[1],
+            winnerIndex: 1,
+            sliceIds: ['001', '002'],
+            startedAt: Date.now(),
+          };
+          // Self-broadcast arrives BEFORE HTTP 200 resolves!
+          ws.triggerMessage({
+            topic: join.topic,
+            event: 'broadcast',
+            payload: {
+              type: 'broadcast',
+              event: 'spin_started',
+              payload: { code: 'R4C3T9', version: 2, spin: spinPayload, room: { ...hostRoom, version: 2, activeSpin: spinPayload } },
+            },
+          });
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              room: { ...hostRoom, version: 2, activeSpin: spinPayload },
+              spin: spinPayload,
+              selected: items[1],
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        if (String(url).startsWith('/api/where-to-watch')) {
+          return { ok: true, status: 200, json: async () => ({ id: '002', region: 'US', mode: 'links_only', tmdb: null, links: [] }) };
+        }
+        return null;
+      },
+    });
+
+    const hostHarness = bootApp({
+      WebSocketImpl: HostWS,
+      onFetch: router.handler,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    await hostHarness.sandbox.CR.app.createRoom('Director');
+    const ws = HostWS.instances[0];
+    ws.triggerOpen();
+    const join = ws.sentFrames.find((f) => f.event === 'phx_join');
+    ws.triggerMessage({ topic: join.topic, event: 'phx_reply', ref: join.ref, payload: { status: 'ok', response: {} } });
+
+    await hostHarness.byId.get('spin-btn').dispatch('click');
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Must spin ONCE and open winner modal ONCE (with Restore hidden for anonymous Host in room)
+    assert.equal(hostHarness.getSpinCalls(), 1);
+    assert.equal(hostHarness.byId.get('winner-modal').open, true);
+    assert.match(hostHarness.byId.get('winner-modal-title').textContent, /Host Spin Two/);
+    assert.equal(hostHarness.byId.get('winner-restore-btn').hidden, true);
+
+    // Delayed duplicate spin_started echo after settle must also be ignored
+    ws.triggerMessage({
+      topic: join.topic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'spin_started',
+        payload: {
+          code: 'R4C3T9',
+          version: 2,
+          spin: { spinId: 'spin-race-1', id: '002', selected: items[1], winnerIndex: 1, sliceIds: ['001', '002'] },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(hostHarness.getSpinCalls(), 1);
+  });
+
+  it('closes active socket and triggers exponential backoff reconnect on phx_error and phx_close in public/realtime.js', async () => {
+    const MockWS = createMockWebSocketClass();
+    const statusHistory = [];
+    const realtimeSandbox = {
+      URL,
+      encodeURIComponent,
+      Math,
+      JSON,
+      Map,
+      Set,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      WebSocket: MockWS,
+    };
+    realtimeSandbox.window = realtimeSandbox;
+    const rtCode = fs.readFileSync(path.resolve('public/realtime.js'), 'utf8');
+    vm.runInNewContext(rtCode, realtimeSandbox, { filename: 'public/realtime.js' });
+
+    const client = realtimeSandbox.CR.realtime.createRoomRealtimeClient({
+      wsUrl: 'wss://proj.supabase.co/realtime/v1/websocket',
+      apiKey: 'sb_publishable_test',
+      topic: 'cr-room-err123-0001',
+      userKey: 'viewer-err-1',
+      WebSocketImpl: MockWS,
+      onStatusChange: (s) => statusHistory.push(s),
+    });
+
+    assert.equal(MockWS.instances.length, 1);
+    const ws1 = MockWS.instances[0];
+    ws1.triggerOpen();
+    const join1 = ws1.sentFrames.find((f) => f.event === 'phx_join');
+    ws1.triggerMessage({ topic: join1.topic, event: 'phx_reply', ref: join1.ref, payload: { status: 'ok', response: {} } });
+    assert.equal(client.getState().connected, true);
+
+    // Receiving phx_error while ws1 is open must close ws1 and schedule reconnect
+    ws1.triggerMessage({ topic: join1.topic, event: 'phx_error', payload: {} });
+    assert.equal(ws1.closed, true);
+    assert.equal(client.getState().status, 'reconnecting');
+
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal(MockWS.instances.length, 2);
+    const ws2 = MockWS.instances[1];
+    ws2.triggerOpen();
+    const join2 = ws2.sentFrames.find((f) => f.event === 'phx_join');
+    assert.ok(join2);
+    ws2.triggerMessage({ topic: join2.topic, event: 'phx_reply', ref: join2.ref, payload: { status: 'ok', response: {} } });
+    assert.equal(client.getState().connected, true);
+
+    // Receiving phx_close while ws2 is open must close ws2 and schedule reconnect as well
+    ws2.triggerMessage({ topic: join2.topic, event: 'phx_close', payload: {} });
+    assert.equal(ws2.closed, true);
+    assert.equal(client.getState().status, 'reconnecting');
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal(MockWS.instances.length, 3);
+    assert.ok(statusHistory.includes('reconnecting'));
+
+    client.close();
+  });
+
+  it('skips stale activeSpin when knockout bracket is active on catch-up and cancels mid-spin winner modal when leaving room', async () => {
+    const items = [
+      { id: '001', title: 'Stale Spin Title', year: '2020', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Sci-Fi', synopsis: 'A.' },
+      { id: '002', title: 'Knockout Live One', year: '2021', language: 'English', type: 'movie', tier: 'essential', subcategory: 'Sci-Fi', synopsis: 'B.' },
+      { id: '003', title: 'Knockout Live Two', year: '2022', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Sci-Fi', synopsis: 'C.' },
+    ];
+    const MockWS = createMockWebSocketClass();
+    let resolveDeferredSpin = null;
+    let deferNextSpin = false;
+
+    const staleAndKnockoutRoom = {
+      code: 'K0N3ST',
+      hostName: 'HostKO',
+      topic: 'cr-room-k0n3st-4455',
+      filters: { pool: 'all', types: ['movie'], tiers: ['underrated', 'essential'], subcategory: 'all', decade: 'all', language: 'all', search: '', recommendedOnly: false, wheelMode: 'knockout', wheelScope: 'all' },
+      activeSpin: {
+        spinId: 'old-spin-1',
+        id: '001',
+        selected: items[0],
+        winnerIndex: 0,
+        startedAt: 1000,
+      },
+      knockout: {
+        status: 'active',
+        round: 0,
+        order: [items[1], items[2]],
+        pool: [items[1], items[2]],
+        eliminated: [],
+        eliminatedIds: [],
+        champion: null,
+        championId: null,
+        updatedAt: 2000,
+      },
+      version: 4,
+      createdAt: 500,
+      expiresAt: Date.now() + 86_400_000,
+      isHost: false,
+    };
+
+    const router = createSupabaseApiRouter({
+      items,
+      onCustomRoute: async ({ url }) => {
+        if (url === '/api/rooms/K0N3ST') {
+          return { ok: true, status: 200, json: async () => ({ room: staleAndKnockoutRoom, serverNow: Date.now() }) };
+        }
+        return null;
+      },
+    });
+
+    const guestHarness = bootApp({
+      initialLocationSearch: '?room=K0N3ST',
+      WebSocketImpl: MockWS,
+      onFetch: router.handler,
+      onSpinToIndex: async () => {
+        if (deferNextSpin) {
+          await new Promise((resolve) => {
+            resolveDeferredSpin = resolve;
+          });
+        }
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Catch-up must render the active Knockout bracket, NOT replay stale activeSpin (startedAt 1000 < updatedAt 2000)
+    assert.equal(guestHarness.getLastStageView().view, 'contact');
+    assert.equal(guestHarness.getSpinCalls(), 0);
+    assert.equal(guestHarness.byId.get('winner-modal').open, false);
+
+    // Mid-spin room leave/close cancellation: pause inside wheel.spinToIndex, leave room, then resolve spin
+    const ws = MockWS.instances[0];
+    ws.triggerOpen();
+    const join = ws.sentFrames.find((f) => f.event === 'phx_join');
+    ws.triggerMessage({ topic: join.topic, event: 'phx_reply', ref: join.ref, payload: { status: 'ok', response: {} } });
+
+    deferNextSpin = true;
+    ws.triggerMessage({
+      topic: join.topic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'spin_started',
+        payload: {
+          code: 'K0N3ST',
+          version: 5,
+          spin: {
+            spinId: 'spin-cancel-99',
+            id: '001',
+            selected: items[0],
+            winnerIndex: 0,
+            sliceIds: ['001', '002'],
+            startedAt: 5000,
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(guestHarness.getSpinCalls(), 1);
+    assert.equal(typeof resolveDeferredSpin, 'function');
+
+    // Guest leaves room while spin animation is still in progress
+    await guestHarness.byId.get('room-leave-btn').dispatch('click');
+    resolveDeferredSpin();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Winner modal MUST NOT pop after leaving the Watch Room, and controls stay unlocked
+    assert.equal(guestHarness.byId.get('live-room-bar').hidden, true);
+    assert.equal(guestHarness.byId.get('winner-modal').open, false);
     assert.equal(guestHarness.byId.get('spin-btn').disabled, false);
   });
 });

@@ -363,6 +363,9 @@
   let roomActiveAnimatingSpinId = null;
   let roomLastKnockoutKey = null;
   let roomActiveAnimatingKnockoutKey = null;
+  let roomSessionEpoch = 0;
+  let hostSpinPending = false;
+  let hostKnockoutPending = false;
   let mutationInFlight = false;
   let expirySyncInFlight = false;
   let lastExpirySyncAt = 0;
@@ -1118,7 +1121,7 @@
 
     if (res.status === 401 && isProtectedSessionMutation) {
       clearPrivateViewState();
-      renderPoolAndWheel(false);
+      renderPoolAndWheel(Boolean(activeRoom));
       openSessionModal('login', null, 'Your session expired or was signed out. Please sign in again.');
       const authErr = new Error(data?.error || 'Authentication required.');
       authErr.status = 401;
@@ -3131,7 +3134,7 @@
         els.winnerSigninBtn.textContent = 'Sign In to Save Pick';
       }
       if (els.winnerWatchedBtn) els.winnerWatchedBtn.hidden = true;
-      if (els.winnerRestoreBtn) els.winnerRestoreBtn.hidden = !Boolean(activeRoom?.isHost);
+      if (els.winnerRestoreBtn) els.winnerRestoreBtn.hidden = true;
     } else {
       els.winnerCountdownBox?.classList.remove('is-guest');
       if (els.winnerCountdownLabel) {
@@ -3509,6 +3512,33 @@
     roomPresence = { count: 0, members: [] };
   }
 
+  function shouldReplayActiveSpin(room) {
+    const spin = room?.activeSpin;
+    if (!spin || !spin.selected) return false;
+    const ko = room?.knockout;
+    if (!ko) return true;
+    const koTs = Number.isFinite(ko.roundStartedAt)
+      ? ko.roundStartedAt
+      : Number.isFinite(ko.updatedAt)
+        ? ko.updatedAt
+        : 0;
+    const spinTs = Number.isFinite(spin.startedAt) ? spin.startedAt : 0;
+    return spinTs > koTs;
+  }
+
+  function resetActiveRoomState() {
+    roomSessionEpoch += 1;
+    teardownRoomRealtime();
+    activeRoom = null;
+    hostSpinPending = false;
+    hostKnockoutPending = false;
+    roomLastSettledSpinId = null;
+    roomActiveAnimatingSpinId = null;
+    roomLastKnockoutKey = null;
+    roomActiveAnimatingKnockoutKey = null;
+    spinInFlight = false;
+  }
+
   function cacheRoomItems(itemsList) {
     if (!Array.isArray(itemsList)) return;
     for (const item of itemsList) {
@@ -3520,6 +3550,8 @@
 
   async function settleRoomSpin(spin, { animate = true } = {}) {
     if (!activeRoom || !spin || !spin.selected) return;
+    const targetRoomCode = activeRoom.code;
+    const startEpoch = roomSessionEpoch;
     const spinKey = spin.spinId || `${spin.id}:${spin.startedAt || ''}`;
     if (spinKey && (spinKey === roomLastSettledSpinId || spinKey === roomActiveAnimatingSpinId)) {
       return;
@@ -3539,8 +3571,13 @@
       if (!rebuilt.some((item) => item.id === spin.selected.id)) {
         rebuilt.push(spin.selected);
       }
-      wheelSlices = rebuilt;
-      wheel.setSlices(wheelSlices);
+      const sameSlices =
+        wheelSlices.length === rebuilt.length &&
+        wheelSlices.every((item, idx) => item.id === rebuilt[idx].id);
+      if (!sameSlices) {
+        wheelSlices = rebuilt;
+        wheel.setSlices(wheelSlices);
+      }
     } else if (
       wheelSlices.length === 0 ||
       !wheelSlices.some((slice) => slice.id === spin.selected.id)
@@ -3560,11 +3597,14 @@
 
     let winnerIndex = wheelSlices.findIndex((slice) => slice.id === spin.selected.id);
     if (winnerIndex === -1) {
-      winnerIndex = 0;
-      wheelSlices = [spin.selected, ...wheelSlices];
+      winnerIndex = Number.isInteger(spin.winnerIndex) && spin.winnerIndex >= 0
+        ? Math.min(spin.winnerIndex, wheelSlices.length)
+        : 0;
+      wheelSlices.splice(winnerIndex, 0, spin.selected);
       wheel.setSlices(wheelSlices);
     }
 
+    let cancelled = false;
     spinInFlight = true;
     try {
       if (animate) {
@@ -3572,7 +3612,15 @@
         els.needleReadout?.classList.remove('locked-in');
         motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
         await wheel.spinToIndex(winnerIndex);
+        if (!activeRoom || activeRoom.code !== targetRoomCode || roomSessionEpoch !== startEpoch) {
+          cancelled = true;
+          return;
+        }
         sound.playWin();
+      }
+      if (!activeRoom || activeRoom.code !== targetRoomCode || roomSessionEpoch !== startEpoch) {
+        cancelled = true;
+        return;
       }
       if (els.needleText) els.needleText.textContent = formatReadout(spin.selected);
       els.needleReadout?.classList.add('locked-in');
@@ -3582,15 +3630,22 @@
     } finally {
       roomActiveAnimatingSpinId = null;
       spinInFlight = false;
-      renderPoolAndWheel(true);
-      applyRoomControlLocks();
+      if (activeRoom?.code === targetRoomCode && roomSessionEpoch === startEpoch) {
+        renderPoolAndWheel(true);
+        applyRoomControlLocks();
+      }
     }
 
+    if (cancelled || !activeRoom || activeRoom.code !== targetRoomCode || roomSessionEpoch !== startEpoch) {
+      return;
+    }
     showWinnerModal(spin.selected, getPersonalQueueEntry(spin.selected.id));
   }
 
   async function applyRoomKnockoutUpdate(ko, { action = 'round', animate = true } = {}) {
     if (!activeRoom) return;
+    const targetRoomCode = activeRoom.code;
+    const startEpoch = roomSessionEpoch;
     const koKey = getKnockoutSettlementKey(ko);
     if (koKey === roomLastKnockoutKey || koKey === roomActiveAnimatingKnockoutKey) {
       return;
@@ -3610,6 +3665,7 @@
     cacheRoomItems([...(ko.order || []), ...(ko.pool || []), ...(ko.eliminated || []), ko.champion]);
     wheelMode = 'knockout';
     roomActiveAnimatingKnockoutKey = koKey;
+    let cancelled = false;
 
     try {
       if (animate && action === 'round' && ko.lastEliminated) {
@@ -3635,7 +3691,16 @@
         els.needleReadout?.classList.remove('locked-in');
         motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
         await wheel.spinToIndex(elimIdx);
+        if (!activeRoom || activeRoom.code !== targetRoomCode || roomSessionEpoch !== startEpoch) {
+          cancelled = true;
+          return;
+        }
         sound.playWin();
+      }
+
+      if (!activeRoom || activeRoom.code !== targetRoomCode || roomSessionEpoch !== startEpoch) {
+        cancelled = true;
+        return;
       }
 
       knockoutState = {
@@ -3650,8 +3715,14 @@
     } finally {
       roomActiveAnimatingKnockoutKey = null;
       spinInFlight = false;
-      renderPoolAndWheel(true);
-      applyRoomControlLocks();
+      if (activeRoom?.code === targetRoomCode && roomSessionEpoch === startEpoch) {
+        renderPoolAndWheel(true);
+        applyRoomControlLocks();
+      }
+    }
+
+    if (cancelled || !activeRoom || activeRoom.code !== targetRoomCode || roomSessionEpoch !== startEpoch) {
+      return;
     }
 
     if (knockoutState.champion) {
@@ -3659,11 +3730,13 @@
       els.needleReadout?.classList.add('locked-in');
       updateProgramNote(knockoutState.champion);
       motion.animateWinnerLock(els.needleReadout, document.getElementById('program-note'));
-      showWinnerModal(
-        knockoutState.champion,
-        getPersonalQueueEntry(knockoutState.champion.id),
-        { isKnockoutChampion: true },
-      );
+      if (action !== 'start') {
+        showWinnerModal(
+          knockoutState.champion,
+          getPersonalQueueEntry(knockoutState.champion.id),
+          { isKnockoutChampion: true },
+        );
+      }
     } else if (ko.lastEliminated) {
       if (els.needleText) {
         els.needleText.textContent = `Eliminated: ${ko.lastEliminated.title} (${knockoutState.pool.length} left)`;
@@ -3674,9 +3747,10 @@
 
   async function reconcileRoomStateFromServer(code) {
     if (!apiAvailable || !activeRoom || activeRoom.code !== code) return;
+    const startEpoch = roomSessionEpoch;
     try {
       const data = await apiJson(`/api/rooms/${encodeURIComponent(code)}`, { method: 'GET' });
-      if (!data?.room || !activeRoom || activeRoom.code !== code) return;
+      if (!data?.room || !activeRoom || activeRoom.code !== code || roomSessionEpoch !== startEpoch) return;
       const prevFiltersJson = JSON.stringify(activeRoom.filters || {});
       activeRoom = { ...data.room, isHost: Boolean(data.room.isHost) };
       if (!activeRoom.isHost && JSON.stringify(activeRoom.filters || {}) !== prevFiltersJson) {
@@ -3684,17 +3758,21 @@
         renderPoolAndWheel(false);
         applyRoomControlLocks();
       }
-      if (activeRoom.activeSpin) {
+      if (shouldReplayActiveSpin(activeRoom)) {
         await settleRoomSpin(activeRoom.activeSpin, { animate: true });
       }
+      if (!activeRoom || activeRoom.code !== code || roomSessionEpoch !== startEpoch) return;
       if (activeRoom.knockout) {
         await applyRoomKnockoutUpdate(activeRoom.knockout, { action: 'sync', animate: false });
+      } else if (roomLastKnockoutKey && roomLastKnockoutKey !== 'none') {
+        await applyRoomKnockoutUpdate(null, { action: 'reset', animate: false });
       }
-      renderRoomUi();
+      if (activeRoom?.code === code && roomSessionEpoch === startEpoch) {
+        renderRoomUi();
+      }
     } catch (err) {
-      if (err?.status === 404 && activeRoom?.code === code) {
-        teardownRoomRealtime();
-        activeRoom = null;
+      if (err?.status === 404 && activeRoom?.code === code && roomSessionEpoch === startEpoch) {
+        resetActiveRoomState();
         applyRoomControlLocks();
         renderRecommendedNavControls();
         renderMediumBreakdown();
@@ -3710,12 +3788,7 @@
     if (payload?.code && payload.code !== activeRoom.code) return;
 
     if (eventName === 'room_closed') {
-      teardownRoomRealtime();
-      activeRoom = null;
-      roomLastSettledSpinId = null;
-      roomActiveAnimatingSpinId = null;
-      roomLastKnockoutKey = null;
-      roomActiveAnimatingKnockoutKey = null;
+      resetActiveRoomState();
       applyRoomControlLocks();
       renderRecommendedNavControls();
       renderMediumBreakdown();
@@ -3740,6 +3813,7 @@
     }
 
     if (eventName === 'spin_started') {
+      if (hostSpinPending) return;
       const spin = payload?.spin || payload?.room?.activeSpin || null;
       if (payload?.room) {
         activeRoom = { ...payload.room, isHost: activeRoom.isHost };
@@ -3749,11 +3823,11 @@
     }
 
     if (eventName === 'knockout_updated') {
+      if (hostKnockoutPending || (activeRoom.isHost && payload?.action !== 'sync')) return;
       const ko = payload?.knockout ?? payload?.room?.knockout ?? null;
       if (payload?.room) {
         activeRoom = { ...payload.room, isHost: activeRoom.isHost };
       }
-      if (activeRoom.isHost && payload?.action !== 'sync') return;
       applyRoomKnockoutUpdate(ko, { action: payload?.action || 'round', animate: true });
     }
   }
@@ -3830,6 +3904,7 @@
           filters: buildRoomFiltersPayload(),
         }),
       });
+      roomSessionEpoch += 1;
       activeRoom = data.room;
       roomLastSettledSpinId = activeRoom.activeSpin?.spinId || null;
       roomLastKnockoutKey = getKnockoutSettlementKey(activeRoom.knockout);
@@ -3845,6 +3920,14 @@
           });
           if (koRes?.room) activeRoom = koRes.room;
           if (koRes?.knockout) {
+            knockoutState = {
+              order: Array.isArray(koRes.knockout.order) ? koRes.knockout.order : [],
+              pool: Array.isArray(koRes.knockout.pool) ? koRes.knockout.pool : [],
+              eliminated: Array.isArray(koRes.knockout.eliminated) ? koRes.knockout.eliminated : [],
+              champion: koRes.knockout.champion || null,
+            };
+            wheelSlices = [...knockoutState.pool];
+            wheel.setSlices(wheelSlices);
             roomLastKnockoutKey = getKnockoutSettlementKey(koRes.knockout);
           }
         } catch {
@@ -3887,6 +3970,7 @@
       if (!data?.room) {
         throw new Error('Watch room not found or expired.');
       }
+      roomSessionEpoch += 1;
       activeRoom = data.room;
       roomLastSettledSpinId = null;
       roomLastKnockoutKey = null;
@@ -3897,10 +3981,10 @@
       renderRecommendedNavControls();
       renderMediumBreakdown();
       renderRoomUi();
-      if (activeRoom.activeSpin) {
+      if (shouldReplayActiveSpin(activeRoom)) {
         await settleRoomSpin(activeRoom.activeSpin, { animate: true });
       }
-      if (activeRoom.knockout) {
+      if (activeRoom?.code === code && activeRoom.knockout) {
         await applyRoomKnockoutUpdate(activeRoom.knockout, { action: 'sync', animate: false });
       }
       showToast(
@@ -3924,12 +4008,7 @@
     if (!activeRoom) return;
     const wasHost = Boolean(activeRoom.isHost);
     const code = activeRoom.code;
-    teardownRoomRealtime();
-    activeRoom = null;
-    roomLastSettledSpinId = null;
-    roomActiveAnimatingSpinId = null;
-    roomLastKnockoutKey = null;
-    roomActiveAnimatingKnockoutKey = null;
+    resetActiveRoomState();
     applyRoomControlLocks();
     renderRecommendedNavControls();
     renderMediumBreakdown();
@@ -3948,99 +4027,119 @@
     showToast(wasHost ? `Ended Watch Room ${code}.` : `Left Watch Room ${code}.`);
   }
 
-  async function syncRoomFiltersNow() {
+  async function syncRoomFiltersNow({ knockoutAction = null } = {}) {
     if (!apiAvailable || !activeRoom?.isHost) return;
+    const targetCode = activeRoom.code;
+    const startEpoch = roomSessionEpoch;
     try {
-      const data = await apiJson(`/api/rooms/${encodeURIComponent(activeRoom.code)}/filters`, {
+      if (knockoutAction === 'reset' && activeRoom.knockout) {
+        await syncHostRoomKnockoutAction('reset');
+        if (!activeRoom || activeRoom.code !== targetCode || roomSessionEpoch !== startEpoch) return;
+      }
+
+      const data = await apiJson(`/api/rooms/${encodeURIComponent(targetCode)}/filters`, {
         method: 'PATCH',
         body: JSON.stringify({ filters: buildRoomFiltersPayload() }),
       });
+      if (!activeRoom || activeRoom.code !== targetCode || roomSessionEpoch !== startEpoch) return;
       if (data?.room) {
         activeRoom = data.room;
+      }
+
+      if (knockoutAction === 'start' || (knockoutAction === null && wheelMode === 'knockout')) {
+        if (knockoutState.order.length > 0) {
+          await syncHostRoomKnockoutAction('start', knockoutState.order.map((item) => item.id));
+        } else if (activeRoom.knockout) {
+          await syncHostRoomKnockoutAction('reset');
+        }
       }
     } catch (err) {
       showToast(err.message || 'Unable to sync Watch Room filters.');
     }
   }
 
-  function scheduleHostRoomFilterSync(immediate = false) {
+  function scheduleHostRoomFilterSync(immediate = false, options = {}) {
     if (!apiAvailable || !activeRoom?.isHost) return;
     if (roomFilterSyncTimer !== null) {
       clearTimeout(roomFilterSyncTimer);
       roomFilterSyncTimer = null;
     }
     if (immediate) {
-      syncRoomFiltersNow();
+      syncRoomFiltersNow(options);
       return;
     }
     roomFilterSyncTimer = setTimeout(() => {
       roomFilterSyncTimer = null;
-      syncRoomFiltersNow();
+      syncRoomFiltersNow(options);
     }, 220);
   }
 
-  async function syncHostRoomKnockoutAction(action) {
+  async function syncHostRoomKnockoutAction(action, contestantIds = null) {
     if (!apiAvailable || !activeRoom?.isHost) return null;
+    const targetCode = activeRoom.code;
+    const startEpoch = roomSessionEpoch;
+    hostKnockoutPending = true;
     try {
-      const data = await apiJson(`/api/rooms/${encodeURIComponent(activeRoom.code)}/knockout`, {
+      const payload = { action };
+      if (action === 'start') {
+        payload.filters = buildRoomFiltersPayload();
+        if (Array.isArray(contestantIds) && contestantIds.length > 0) {
+          payload.contestantIds = contestantIds;
+        }
+      }
+      const data = await apiJson(`/api/rooms/${encodeURIComponent(targetCode)}/knockout`, {
         method: 'POST',
-        body: JSON.stringify({
-          action,
-          ...(action === 'start' ? { filters: buildRoomFiltersPayload() } : {}),
-        }),
+        body: JSON.stringify(payload),
       });
+      if (!activeRoom || activeRoom.code !== targetCode || roomSessionEpoch !== startEpoch) {
+        return null;
+      }
       if (data?.room) {
         activeRoom = data.room;
       }
-      if (action === 'start' && data?.knockout) {
-        await applyRoomKnockoutUpdate(data.knockout, { action: 'start', animate: false });
-      } else if (action === 'reset') {
-        roomLastKnockoutKey = getKnockoutSettlementKey(null);
+      if (data?.knockout !== undefined) {
+        await applyRoomKnockoutUpdate(data.knockout, {
+          action: action === 'round' ? 'round' : action === 'reset' ? 'reset' : 'start',
+          animate: action === 'round',
+        });
       }
       return data;
     } catch (err) {
       showToast(err.message || 'Unable to sync Knockout bracket.');
       return null;
+    } finally {
+      hostKnockoutPending = false;
     }
   }
 
   async function runSyncedRoomSpin() {
     if (!apiAvailable || !activeRoom?.isHost) return;
+    const targetCode = activeRoom.code;
+    const startEpoch = roomSessionEpoch;
     const spinFilters = buildRoomFiltersPayload();
     const useSliceIds =
       (wheelMode === 'sample' || wheelMode === 'mood') && wheelSlices.length > 0;
-    const data = await apiJson(`/api/rooms/${encodeURIComponent(activeRoom.code)}/spin`, {
-      method: 'POST',
-      body: JSON.stringify({
-        filters: spinFilters,
-        ...(useSliceIds ? { sliceIds: wheelSlices.map((s) => s.id) } : {}),
-        excludeIds: [],
-      }),
-    });
-    if (data?.room) {
-      activeRoom = data.room;
-    }
-    if (data?.spin) {
-      const spinKey = data.spin.spinId || `${data.spin.id}:${data.spin.startedAt || ''}`;
-      roomActiveAnimatingSpinId = spinKey;
-      try {
-        let winnerIndex = wheelSlices.findIndex((s) => s.id === data.spin.selected.id);
-        if (winnerIndex === -1) {
-          winnerIndex = Number.isInteger(data.spin.winnerIndex) ? data.spin.winnerIndex : 0;
-          wheelSlices.splice(Math.min(winnerIndex, wheelSlices.length), 0, data.spin.selected);
-          wheel.setSlices(wheelSlices);
-        }
-        await wheel.spinToIndex(winnerIndex);
-        sound.playWin();
-        if (els.needleText) els.needleText.textContent = formatReadout(data.spin.selected);
-        els.needleReadout?.classList.add('locked-in');
-        updateProgramNote(data.spin.selected);
-        motion.animateWinnerLock(els.needleReadout, document.getElementById('program-note'));
-        roomLastSettledSpinId = spinKey;
-      } finally {
-        roomActiveAnimatingSpinId = null;
+    hostSpinPending = true;
+    try {
+      const data = await apiJson(`/api/rooms/${encodeURIComponent(targetCode)}/spin`, {
+        method: 'POST',
+        body: JSON.stringify({
+          filters: spinFilters,
+          ...(useSliceIds ? { sliceIds: wheelSlices.map((s) => s.id) } : {}),
+          excludeIds: [],
+        }),
+      });
+      if (!activeRoom || activeRoom.code !== targetCode || roomSessionEpoch !== startEpoch) {
+        return;
       }
-      showWinnerModal(data.spin.selected, getPersonalQueueEntry(data.spin.selected.id));
+      if (data?.room) {
+        activeRoom = data.room;
+      }
+      if (data?.spin) {
+        await settleRoomSpin(data.spin, { animate: true });
+      }
+    } finally {
+      hostSpinPending = false;
     }
   }
 
@@ -4072,7 +4171,10 @@
     if (activeRoom?.isHost) {
       const ko = activeRoom.knockout;
       if (!ko || ko.status !== 'active') {
-        const started = await syncHostRoomKnockoutAction('start');
+        const started = await syncHostRoomKnockoutAction(
+          'start',
+          knockoutState.order.map((item) => item.id),
+        );
         if (!started?.knockout) return;
         if (started.knockout.champion) {
           showWinnerModal(
@@ -4083,14 +4185,7 @@
           return;
         }
       }
-      const data = await apiJson(`/api/rooms/${encodeURIComponent(activeRoom.code)}/knockout`, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'round' }),
-      });
-      if (data?.room) activeRoom = data.room;
-      if (data?.knockout) {
-        await applyRoomKnockoutUpdate(data.knockout, { action: 'round', animate: true });
-      }
+      await syncHostRoomKnockoutAction('round');
       return;
     }
 
@@ -4443,11 +4538,12 @@
       wheel.nudgeSettle();
       if (activeRoom?.isHost) {
         if (nextMode === 'knockout') {
-          syncHostRoomKnockoutAction('start');
+          scheduleHostRoomFilterSync(true, { knockoutAction: 'start' });
         } else if (wasKnockout && activeRoom.knockout) {
-          syncHostRoomKnockoutAction('reset');
+          scheduleHostRoomFilterSync(true, { knockoutAction: 'reset' });
+        } else {
+          scheduleHostRoomFilterSync(true, { knockoutAction: 'none' });
         }
-        scheduleHostRoomFilterSync(true);
       }
     };
     els.modeSampleBtn?.addEventListener('click', () => setWheelMode('sample'));
@@ -4458,7 +4554,7 @@
       renderPoolAndWheel(false);
       wheel.nudgeSettle();
       if (activeRoom?.isHost) {
-        syncHostRoomKnockoutAction('start');
+        syncHostRoomKnockoutAction('start', knockoutState.order.map((item) => item.id));
       }
     });
     els.moodBuilderBtn?.addEventListener('click', () => {

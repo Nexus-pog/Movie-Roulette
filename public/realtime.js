@@ -248,6 +248,26 @@
       }, delayMs);
     }
 
+    function teardownActiveSocket({ triggerReconnect = false } = {}) {
+      clearHeartbeatTimer();
+      const activeSock = ws;
+      if (activeSock) {
+        activeSock.onopen = null;
+        activeSock.onmessage = null;
+        activeSock.onerror = null;
+        activeSock.onclose = null;
+        ws = null;
+        try {
+          activeSock.close?.();
+        } catch {
+          // Ignore close error
+        }
+      }
+      if (triggerReconnect && !closed) {
+        scheduleReconnect();
+      }
+    }
+
     function handleMessage(evt) {
       if (closed) return;
       let msg;
@@ -307,7 +327,7 @@
       }
 
       if (eventName === 'phx_error' || eventName === 'phx_close') {
-        setStatus('reconnecting');
+        teardownActiveSocket({ triggerReconnect: true });
         return;
       }
 
@@ -370,15 +390,7 @@
 
       sock.onclose = () => {
         if (ws !== sock) return;
-        clearHeartbeatTimer();
-        sock.onopen = null;
-        sock.onmessage = null;
-        sock.onerror = null;
-        sock.onclose = null;
-        ws = null;
-        if (!closed) {
-          scheduleReconnect();
-        }
+        teardownActiveSocket({ triggerReconnect: !closed });
       };
     }
 
@@ -400,35 +412,22 @@
     function close() {
       if (closed) return;
       closed = true;
-      clearHeartbeatTimer();
       clearReconnectTimer();
-      const activeSock = ws;
-      if (activeSock) {
-        if (isSocketOpen(activeSock)) {
-          try {
-            activeSock.send(
-              JSON.stringify({
-                topic: fullTopic,
-                event: 'phx_leave',
-                payload: {},
-                ref: nextRef(),
-              }),
-            );
-          } catch {
-            // Ignore leave send error on teardown
-          }
-        }
-        activeSock.onopen = null;
-        activeSock.onmessage = null;
-        activeSock.onerror = null;
-        activeSock.onclose = null;
-        ws = null;
+      if (ws && isSocketOpen(ws)) {
         try {
-          activeSock.close?.();
+          ws.send(
+            JSON.stringify({
+              topic: fullTopic,
+              event: 'phx_leave',
+              payload: {},
+              ref: nextRef(),
+            }),
+          );
         } catch {
-          // Ignore close error
+          // Ignore leave send error on teardown
         }
       }
+      teardownActiveSocket({ triggerReconnect: false });
       presenceMap.clear();
       setStatus('closed');
     }
