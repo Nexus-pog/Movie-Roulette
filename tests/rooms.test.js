@@ -267,6 +267,21 @@ describe('Watch Room Manager (src/rooms.js)', () => {
     const tamperedPrefix = `cr_room_host=${roomB.room.code}.${hostACookie.split('.').slice(1).join('.')}`;
     assert.equal((await manager.getRoom(roomA.room.code, { headers: { cookie: tamperedPrefix } })).isHost, false);
 
+    // Valid HMAC signature for roomA's code, but mismatched hostTokenHash -> isHost: false
+    const derivedKey = crypto
+      .createHmac('sha256', CLUSTER_SECRET)
+      .update('cinema-roulette-room-host-v1')
+      .digest();
+    const mismatchedToken = 'a'.repeat(48);
+    const mismatchedSig = crypto
+      .createHmac('sha256', derivedKey)
+      .update(`${roomA.room.code}:${mismatchedToken}`, 'utf8')
+      .digest('base64url');
+    const mismatchedHashReq = {
+      headers: { cookie: `cr_room_host=${roomA.room.code}.${mismatchedToken}.${mismatchedSig}` },
+    };
+    assert.equal((await manager.getRoom(roomA.room.code, mismatchedHashReq)).isHost, false);
+
     // sanitizeRoomForClient always strips secrets
     const sanitized = sanitizeRoomForClient(
       {
@@ -335,8 +350,20 @@ describe('Watch Room Manager (src/rooms.js)', () => {
 
     const guestReq = { headers: {} };
     const wrongHostReq = { headers: { cookie: cookieHeaderFromSetCookie(roomB.hostCookieHeader) } };
+    const derivedKey = crypto
+      .createHmac('sha256', CLUSTER_SECRET)
+      .update('cinema-roulette-room-host-v1')
+      .digest();
+    const mismatchedToken = 'b'.repeat(48);
+    const mismatchedSig = crypto
+      .createHmac('sha256', derivedKey)
+      .update(`${roomA.room.code}:${mismatchedToken}`, 'utf8')
+      .digest('base64url');
+    const mismatchedHashReq = {
+      headers: { cookie: `cr_room_host=${roomA.room.code}.${mismatchedToken}.${mismatchedSig}` },
+    };
 
-    for (const req of [guestReq, wrongHostReq]) {
+    for (const req of [guestReq, wrongHostReq, mismatchedHashReq]) {
       await assert.rejects(
         () => manager.updateRoomFilters({ rawCode: roomA.room.code, req, filters: { pool: 'movie' } }),
         (err) => err && err.statusCode === 403,
@@ -401,6 +428,29 @@ describe('Watch Room Manager (src/rooms.js)', () => {
     assert.equal(broadcasts[0].payload.room.isHost, false);
     assert.equal('hostTokenHash' in broadcasts[0].payload.room, false);
 
+    // Long catalog language (34+ chars), long subcategory, and control chars in wheelMode/wheelScope
+    const longLangRes = await manager.updateRoomFilters({
+      rawCode: room.code,
+      req: hostReq,
+      filters: {
+        pool: 'MOVIE',
+        types: ['Movie', 'anime_movie', 'MOVIE'],
+        mood: ' Late Night Mystery ',
+        recommendedOnly: true,
+        language: 'Dutch / French (English Subtitles)',
+        subcategory: '2. Mystery, Neo-Noir & Psychological Thrillers',
+        wheelMode: ' KNOCKOUT\n ',
+        wheelScope: ' Recommended\t ',
+      },
+    });
+    assert.equal(longLangRes.filters.language, 'dutch / french (english subtitles)');
+    assert.equal(longLangRes.filters.subcategory, '2. Mystery, Neo-Noir & Psychological Thrillers');
+    assert.equal(longLangRes.filters.wheelMode, 'knockout');
+    assert.equal(longLangRes.filters.wheelScope, 'recommended');
+    assert.equal(longLangRes.version, 3);
+    assert.equal(broadcasts.length, 2);
+    assert.equal(broadcasts[1].payload.filters.language, 'dutch / french (english subtitles)');
+
     // spinRoom with filtersOverride and structured pickTitleFn response
     nowMs += 5000;
     const pickedTitle = makeTitles(3)[1];
@@ -421,9 +471,9 @@ describe('Watch Room Manager (src/rooms.js)', () => {
       mood: null,
       recommendedOnly: false,
     });
-    assert.equal(spinRes.room.version, 3);
+    assert.equal(spinRes.room.version, 4);
     assert.equal(spinRes.room.isHost, true);
-    assert.deepEqual(spinRes.room.filters, filtered.filters);
+    assert.deepEqual(spinRes.room.filters, longLangRes.filters);
     assert.equal(spinRes.spin.id, pickedTitle.id);
     assert.deepEqual(spinRes.spin.selected, pickedTitle);
     assert.deepEqual(spinRes.spin.filters, {
@@ -435,16 +485,16 @@ describe('Watch Room Manager (src/rooms.js)', () => {
     assert.equal(spinRes.spin.winnerIndex, 1);
     assert.deepEqual(spinRes.spin.sliceIds, ['001', '002', '003']);
     assert.equal(spinRes.spin.startedAt, nowMs);
-    assert.equal(spinRes.spin.version, 3);
+    assert.equal(spinRes.spin.version, 4);
     assert.deepEqual(spinRes.room.activeSpin, spinRes.spin);
 
-    assert.equal(broadcasts.length, 2);
-    assert.equal(broadcasts[1].topic, room.topic);
-    assert.equal(broadcasts[1].topic.startsWith('realtime:'), false);
-    assert.equal(broadcasts[1].event, 'spin_started');
-    assert.equal(broadcasts[1].payload.spin.id, pickedTitle.id);
-    assert.equal(broadcasts[1].payload.room.isHost, false);
-    assert.equal('hostTokenHash' in broadcasts[1].payload.room, false);
+    assert.equal(broadcasts.length, 3);
+    assert.equal(broadcasts[2].topic, room.topic);
+    assert.equal(broadcasts[2].topic.startsWith('realtime:'), false);
+    assert.equal(broadcasts[2].event, 'spin_started');
+    assert.equal(broadcasts[2].payload.spin.id, pickedTitle.id);
+    assert.equal(broadcasts[2].payload.room.isHost, false);
+    assert.equal('hostTokenHash' in broadcasts[2].payload.room, false);
 
     // Reconnecting Guest recovers activeSpin via getRoom
     const guestRoom = await manager.getRoom(room.code, { headers: {} });
@@ -460,7 +510,7 @@ describe('Watch Room Manager (src/rooms.js)', () => {
       req: hostReq,
       pickTitleFn: () => directPick,
     });
-    assert.equal(resilientSpin.room.version, 4);
+    assert.equal(resilientSpin.room.version, 5);
     assert.equal(resilientSpin.spin.id, directPick.id);
     assert.equal((await manager.getRoom(room.code, { headers: {} })).activeSpin.id, directPick.id);
 
@@ -469,7 +519,7 @@ describe('Watch Room Manager (src/rooms.js)', () => {
       () => manager.spinRoom({ rawCode: room.code, req: hostReq, pickTitleFn: () => null }),
       (err) => err && err.statusCode === 400,
     );
-    assert.equal((await manager.getRoom(room.code, hostReq)).version, 4);
+    assert.equal((await manager.getRoom(room.code, hostReq)).version, 5);
   });
 
   it('updateKnockout manages start -> rounds -> champion -> reset transitions and broadcasts knockout_updated', async () => {

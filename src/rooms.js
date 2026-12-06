@@ -117,17 +117,17 @@ function sanitizeRoomFilters(rawFilters, { allowNullish = false } = {}) {
     sanitized.decade = cleanText(rawFilters.decade, 24).toLowerCase() || 'all';
   }
   if (typeof rawFilters.language === 'string') {
-    sanitized.language = cleanText(rawFilters.language, 24).toLowerCase() || 'all';
+    sanitized.language = cleanText(rawFilters.language, 80).toLowerCase() || 'all';
   }
   if (typeof rawFilters.search === 'string') {
     sanitized.search = cleanText(rawFilters.search, 120);
   }
   if (typeof rawFilters.wheelMode === 'string') {
-    const mode = rawFilters.wheelMode.trim().toLowerCase();
+    const mode = cleanText(rawFilters.wheelMode, 24).toLowerCase();
     if (mode) sanitized.wheelMode = mode;
   }
   if (typeof rawFilters.wheelScope === 'string') {
-    const scope = rawFilters.wheelScope.trim().toLowerCase();
+    const scope = cleanText(rawFilters.wheelScope, 24).toLowerCase();
     if (scope) sanitized.wheelScope = scope;
   }
 
