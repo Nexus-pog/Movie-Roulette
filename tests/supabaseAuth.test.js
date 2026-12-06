@@ -698,6 +698,86 @@ describe('supabaseAuth manager & encrypted cr_sb_auth cookies', () => {
     assert.equal(calls.length, countBefore);
   });
 
+  it('clamps completeFromTokens expiresIn to 24h, rejects invalid/non-positive TTLs safely, and enforces JWT exp', async () => {
+    let nowMs = 1_700_000_000_000;
+    function makeJwt(payload) {
+      const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+      return `${header}.${body}.sig`;
+    }
+    function decryptCookiePayload(cookieHeader) {
+      const sealedValue = extractCookieValue(cookieHeader);
+      const [ivB64, tagB64, ctB64] = sealedValue.split('.');
+      const expectedKey = crypto
+        .createHmac('sha256', CLUSTER_SECRET)
+        .update('cinema-roulette-sb-cookie-v1')
+        .digest();
+      const decipher = crypto.createDecipheriv(
+        'aes-256-gcm',
+        expectedKey,
+        Buffer.from(ivB64, 'base64url'),
+      );
+      decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
+      const plaintext = Buffer.concat([
+        decipher.update(Buffer.from(ctB64, 'base64url')),
+        decipher.final(),
+      ]).toString('utf8');
+      return JSON.parse(plaintext);
+    }
+
+    const { client } = createMockSupabaseClient();
+    const { storage } = createMockStorage();
+    const auth = createSupabaseAuthManager({
+      supabaseClient: client,
+      storage,
+      nowFn: () => nowMs,
+    });
+
+    // Oversized expiresIn (30 days) clamps down to 86_400s (24h)
+    const clamped = await auth.completeFromTokens({
+      accessToken: 'hash-access-oversized',
+      refreshToken: 'ref-1',
+      expiresIn: 2_592_000,
+    });
+    assert.equal(decryptCookiePayload(clamped.cookieHeader).e, nowMs + 86_400 * 1000);
+
+    // Whitespace / <= 0 / non-finite values fall back safely to DEFAULT_EXPIRES_IN_SECONDS (3600s)
+    for (const badExpiresIn of ['   ', '-5', -5, 0, '0', NaN, Infinity]) {
+      const res = await auth.completeFromTokens({
+        accessToken: 'hash-access-fallback',
+        refreshToken: 'ref-1',
+        expiresIn: badExpiresIn,
+      });
+      assert.equal(
+        decryptCookiePayload(res.cookieHeader).e,
+        nowMs + 3600 * 1000,
+        `Expected fallback TTL for expiresIn=${String(badExpiresIn)}`,
+      );
+    }
+
+    // Valid 3-part JWT with shorter exp clamps expiresAtMs downward
+    const jwtShortExpSec = Math.floor(nowMs / 1000) + 900;
+    const jwtShort = makeJwt({ sub: 'u-1', exp: jwtShortExpSec });
+    const jwtClamped = await auth.completeFromTokens({
+      accessToken: jwtShort,
+      refreshToken: 'ref-jwt',
+      expiresIn: 7200,
+    });
+    assert.equal(decryptCookiePayload(jwtClamped.cookieHeader).e, jwtShortExpSec * 1000);
+
+    // 3-part JWT with exp <= nowFn() throws 401
+    const jwtExpiredNow = makeJwt({ sub: 'u-1', exp: Math.floor(nowMs / 1000) });
+    await assert.rejects(
+      () => auth.completeFromTokens({ accessToken: jwtExpiredNow, refreshToken: 'ref-jwt', expiresIn: 3600 }),
+      (err) => err && err.statusCode === 401,
+    );
+    const jwtExpiredPast = makeJwt({ sub: 'u-1', exp: Math.floor(nowMs / 1000) - 30 });
+    await assert.rejects(
+      () => auth.completeFromTokens({ accessToken: jwtExpiredPast, refreshToken: 'ref-jwt', expiresIn: 3600 }),
+      (err) => err && err.statusCode === 401,
+    );
+  });
+
   it('integrates end-to-end with real createSupabaseClient and createStorageAdapter (and propagates 501 on fs)', async () => {
     let nowMs = 1_700_000_000_000;
     const kvRows = new Map();

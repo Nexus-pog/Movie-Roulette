@@ -42,7 +42,7 @@ import {
   COOKIE_NAME as SB_COOKIE_NAME,
   createSupabaseAuthManager,
 } from './supabaseAuth.js';
-import { createRoomManager, normalizeRoomCode } from './rooms.js';
+import { createRoomManager, normalizeRoomCode, sanitizeRoomFilters } from './rooms.js';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -369,7 +369,8 @@ function createAuthRateLimiter({
 
 function normalizeRoomFiltersInput(rawFilters) {
   if (!isPlainObject(rawFilters)) return rawFilters;
-  if (rawFilters.mode === 'recommended' && rawFilters.recommendedOnly === undefined) {
+  const rawMode = typeof rawFilters.mode === 'string' ? rawFilters.mode.trim().toLowerCase() : '';
+  if (rawMode === 'recommended' && rawFilters.recommendedOnly === undefined) {
     return { ...rawFilters, recommendedOnly: true };
   }
   return rawFilters;
@@ -636,7 +637,7 @@ export function createAppHandler({
     loginRateLimit,
     storage: store,
   });
-  const supabaseAuthManager = resolvedSupabaseClient
+  const supabaseAuthManager = supabaseConfigured
     ? createSupabaseAuthManager({
         supabaseClient: resolvedSupabaseClient,
         storage: store,
@@ -1854,6 +1855,10 @@ export function createAppHandler({
         requireJsonContentType(req);
         await readJsonBody(req);
         const now = Date.now();
+        const active = await sessionManager.authenticateRequest(req, now);
+        if (active) {
+          await sessionManager.revokeSessionTokens(active.id);
+        }
         const clearedCookieHeader = supabaseAuthManager
           ? (await supabaseAuthManager.signOut(req)).clearedCookieHeader
           : clearSupabaseCookieHeader(req);
@@ -1867,7 +1872,10 @@ export function createAppHandler({
             supabaseUser: null,
             serverNow: now,
           },
-          buildSetCookieHeaderMap(clearedCookieHeader),
+          buildSetCookieHeaderMap(
+            clearedCookieHeader,
+            sessionManager.buildLogoutCookieHeader(isSecureRequest(req)),
+          ),
         );
       }
 
@@ -2009,7 +2017,7 @@ export function createAppHandler({
               const { effectiveCatalog } = await getFreshRecommendationsContext(now);
               const activeFilters =
                 body.filters !== undefined
-                  ? normalizeRoomFiltersInput(body.filters)
+                  ? sanitizeRoomFilters(normalizeRoomFiltersInput(body.filters), { allowNullish: false })
                   : existingRoom.filters;
               const mappedFilters = mapRoomFiltersToCatalogFilters(activeFilters);
               poolTitles = getEligiblePool(
@@ -2017,6 +2025,11 @@ export function createAppHandler({
                 mappedFilters,
                 new Set(callerExcluded),
               );
+              if (poolTitles.length === 0) {
+                return sendJson(res, 400, {
+                  error: getEmptySpinMessage(mappedFilters, effectiveCatalog),
+                });
+              }
             }
           }
           const room = await roomManager.updateKnockout({

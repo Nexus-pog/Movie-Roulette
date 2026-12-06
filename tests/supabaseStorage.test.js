@@ -43,25 +43,104 @@ describe('createSupabaseClient', () => {
     assert.equal(httpsClient.hasPublishableKey, true);
     assert.equal(httpsClient.realtimeWsUrl, 'wss://demo-project.supabase.co/realtime/v1/websocket');
 
-    const httpClient = createSupabaseClient({
-      url: 'http://127.0.0.1:54321/',
-      secretKey: 'sb_secret_local',
+    const upperHttpsClient = createSupabaseClient({
+      url: 'HTTPS://DEMO-PROJECT.SUPABASE.CO///',
+      secretKey: 'sb_secret_test_123',
       fetchImpl: async () => ({ ok: true, status: 200, text: async () => '[]' }),
     });
+    assert.equal(upperHttpsClient.url, 'https://demo-project.supabase.co');
+    assert.equal(upperHttpsClient.realtimeWsUrl, 'wss://demo-project.supabase.co/realtime/v1/websocket');
 
-    assert.equal(httpClient.url, 'http://127.0.0.1:54321');
-    assert.equal(httpClient.hasSecretKey, true);
-    assert.equal(httpClient.hasPublishableKey, false);
-    assert.equal(httpClient.realtimeWsUrl, 'ws://127.0.0.1:54321/realtime/v1/websocket');
+    for (const localUrl of [
+      'http://127.0.0.1:54321/',
+      'http://localhost:54321/',
+      'http://[::1]:54321/',
+    ]) {
+      const httpClient = createSupabaseClient({
+        url: localUrl,
+        secretKey: 'sb_secret_local',
+        fetchImpl: async () => ({ ok: true, status: 200, text: async () => '[]' }),
+      });
+
+      assert.equal(httpClient.url, localUrl.replace(/\/+$/, ''));
+      assert.equal(httpClient.hasSecretKey, true);
+      assert.equal(httpClient.hasPublishableKey, false);
+      assert.equal(
+        httpClient.realtimeWsUrl,
+        `${localUrl.replace(/\/+$/, '').replace(/^http:/, 'ws:')}/realtime/v1/websocket`,
+      );
+    }
   });
 
-  it('throws statusCode 500 for invalid or non-http(s) url', () => {
-    for (const badUrl of ['', '   ', 'not-a-url', 'ftp://demo.supabase.co', 'ws://demo.supabase.co', 'javascript:alert(1)']) {
+  it('throws statusCode 500 for invalid, non-http(s), or remote plaintext http url', () => {
+    for (const badUrl of [
+      '',
+      '   ',
+      'not-a-url',
+      'ftp://demo.supabase.co',
+      'ws://demo.supabase.co',
+      'javascript:alert(1)',
+      'http://demo.supabase.co',
+      'http://example.com:8080',
+      'http://10.0.0.1:54321',
+    ]) {
       assert.throws(
         () => createSupabaseClient({ url: badUrl, secretKey: 'sb_secret_123' }),
         (err) => err && err.statusCode === 500,
       );
     }
+  });
+
+  it('rejects auth endpoints and user-scoped REST with 500 when publishableKey is missing instead of falling back to secretKey', async () => {
+    const { calls, fetchImpl } = createMockFetch(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '{}',
+    }));
+
+    const secretOnlyClient = createSupabaseClient({
+      url: 'https://proj.supabase.co',
+      secretKey: 'sb_secret_never_use_for_user_auth',
+      fetchImpl,
+    });
+
+    await assert.rejects(
+      () => secretOnlyClient.authSignup({ email: 'a@b.com', password: 'password123' }),
+      (err) => err && err.statusCode === 500,
+    );
+    await assert.rejects(
+      () => secretOnlyClient.authSignInPassword({ email: 'a@b.com', password: 'password123' }),
+      (err) => err && err.statusCode === 500,
+    );
+    await assert.rejects(
+      () => secretOnlyClient.authRefreshToken({ refreshToken: 'ref-1' }),
+      (err) => err && err.statusCode === 500,
+    );
+    await assert.rejects(
+      () => secretOnlyClient.authGetUser({ accessToken: 'acc-1' }),
+      (err) => err && err.statusCode === 500,
+    );
+    await assert.rejects(
+      () => secretOnlyClient.authSignOut({ accessToken: 'acc-1' }),
+      (err) => err && err.statusCode === 500,
+    );
+    await assert.rejects(
+      () => secretOnlyClient.restSelect('user_watchlists', { select: '*' }, { accessToken: 'acc-1' }),
+      (err) => err && err.statusCode === 500,
+    );
+
+    assert.equal(calls.length, 0);
+
+    // Calling option helpers with omitted args fails cleanly with supabaseError, never TypeError
+    const pubOnly = createSupabaseClient({
+      url: 'https://proj.supabase.co',
+      publishableKey: 'sb_publishable_only',
+      fetchImpl,
+    });
+    await assert.rejects(() => pubOnly.authRefreshToken(), (err) => err && err.statusCode === 400);
+    await assert.rejects(() => pubOnly.authGetUser(), (err) => err && err.statusCode === 401);
+    await assert.rejects(() => pubOnly.authSignOut(), (err) => err && err.statusCode === 401);
+    await assert.rejects(() => pubOnly.broadcast(), (err) => err && err.statusCode === 500);
   });
 
   it('sends apikey: secretKey and NEVER sets Authorization: Bearer sb_secret_* for server REST queries', async () => {

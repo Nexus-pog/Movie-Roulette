@@ -411,6 +411,7 @@
   let wheelMode = 'sample';
   let wheelSlices = [...OFFLINE_PREVIEW_SLICES];
   let spinInFlight = false;
+  let pendingFilterRedraw = false;
   let onlineMode = false;
   let apiAvailable = false;
 
@@ -2324,7 +2325,7 @@
     }
   }
 
-  function renderPoolAndWheel(preserveSlices = false) {
+  function renderPoolAndWheel(preserveSlices = false, { force = false } = {}) {
     if (!onlineMode) return;
     const eligible = getFilteredEligible();
     if (els.eligibleCount) {
@@ -2346,7 +2347,12 @@
       }
     }
 
-    if (!preserveSlices) {
+    const deferSliceRedraw = !force && !preserveSlices && (spinInFlight || wheel.isSpinning());
+    if (deferSliceRedraw) {
+      pendingFilterRedraw = true;
+    }
+
+    if (!preserveSlices && !deferSliceRedraw) {
       if (wheelMode === 'mood' && moodState) {
         const eligibleIds = new Set(eligible.map((item) => item.id));
         wheelSlices = moodState.items.filter((item) => eligibleIds.has(item.id));
@@ -3526,6 +3532,12 @@
     return spinTs > koTs;
   }
 
+  function flushPendingFilterRedraw(defaultPreserveSlices = true) {
+    const applyQueued = pendingFilterRedraw;
+    pendingFilterRedraw = false;
+    renderPoolAndWheel(applyQueued ? false : defaultPreserveSlices);
+  }
+
   function resetActiveRoomState() {
     roomSessionEpoch += 1;
     teardownRoomRealtime();
@@ -3537,6 +3549,7 @@
     roomLastKnockoutKey = null;
     roomActiveAnimatingKnockoutKey = null;
     spinInFlight = false;
+    pendingFilterRedraw = false;
   }
 
   function cacheRoomItems(itemsList) {
@@ -3611,8 +3624,13 @@
         sound.unlock();
         els.needleReadout?.classList.remove('locked-in');
         motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
-        await wheel.spinToIndex(winnerIndex);
-        if (!activeRoom || activeRoom.code !== targetRoomCode || roomSessionEpoch !== startEpoch) {
+        const spinResult = await wheel.spinToIndex(winnerIndex);
+        if (
+          spinResult?.cancelled ||
+          !activeRoom ||
+          activeRoom.code !== targetRoomCode ||
+          roomSessionEpoch !== startEpoch
+        ) {
           cancelled = true;
           return;
         }
@@ -3631,7 +3649,7 @@
       roomActiveAnimatingSpinId = null;
       spinInFlight = false;
       if (activeRoom?.code === targetRoomCode && roomSessionEpoch === startEpoch) {
-        renderPoolAndWheel(true);
+        flushPendingFilterRedraw(true);
         applyRoomControlLocks();
       }
     }
@@ -3690,8 +3708,13 @@
         sound.unlock();
         els.needleReadout?.classList.remove('locked-in');
         motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
-        await wheel.spinToIndex(elimIdx);
-        if (!activeRoom || activeRoom.code !== targetRoomCode || roomSessionEpoch !== startEpoch) {
+        const spinResult = await wheel.spinToIndex(elimIdx);
+        if (
+          spinResult?.cancelled ||
+          !activeRoom ||
+          activeRoom.code !== targetRoomCode ||
+          roomSessionEpoch !== startEpoch
+        ) {
           cancelled = true;
           return;
         }
@@ -3716,7 +3739,7 @@
       roomActiveAnimatingKnockoutKey = null;
       spinInFlight = false;
       if (activeRoom?.code === targetRoomCode && roomSessionEpoch === startEpoch) {
-        renderPoolAndWheel(true);
+        flushPendingFilterRedraw(true);
         applyRoomControlLocks();
       }
     }
@@ -3762,10 +3785,12 @@
         await settleRoomSpin(activeRoom.activeSpin, { animate: true });
       }
       if (!activeRoom || activeRoom.code !== code || roomSessionEpoch !== startEpoch) return;
-      if (activeRoom.knockout) {
-        await applyRoomKnockoutUpdate(activeRoom.knockout, { action: 'sync', animate: false });
-      } else if (roomLastKnockoutKey && roomLastKnockoutKey !== 'none') {
-        await applyRoomKnockoutUpdate(null, { action: 'reset', animate: false });
+      if (!spinInFlight && !wheel.isSpinning()) {
+        if (activeRoom.knockout) {
+          await applyRoomKnockoutUpdate(activeRoom.knockout, { action: 'sync', animate: false });
+        } else if (roomLastKnockoutKey && roomLastKnockoutKey !== 'none') {
+          await applyRoomKnockoutUpdate(null, { action: 'reset', animate: false });
+        }
       }
       if (activeRoom?.code === code && roomSessionEpoch === startEpoch) {
         renderRoomUi();
@@ -3777,7 +3802,7 @@
         renderRecommendedNavControls();
         renderMediumBreakdown();
         renderRoomUi();
-        renderPoolAndWheel(false);
+        renderPoolAndWheel(false, { force: true });
         showToast('Watch Room ended or expired.');
       }
     }
@@ -3793,7 +3818,7 @@
       renderRecommendedNavControls();
       renderMediumBreakdown();
       renderRoomUi();
-      renderPoolAndWheel(false);
+      renderPoolAndWheel(false, { force: true });
       showToast('The Host ended this Watch Room.');
       return;
     }
@@ -4013,7 +4038,7 @@
     renderRecommendedNavControls();
     renderMediumBreakdown();
     renderRoomUi();
-    renderPoolAndWheel(false);
+    renderPoolAndWheel(false, { force: true });
     if (els.roomModal?.open) {
       await closeDialog(els.roomModal);
     }
@@ -4203,7 +4228,8 @@
 
     const elimIdx = cryptoRandomInt(knockoutState.pool.length);
     const eliminatedItem = knockoutState.pool[elimIdx];
-    await wheel.spinToIndex(elimIdx);
+    const spinResult = await wheel.spinToIndex(elimIdx);
+    if (spinResult?.cancelled) return;
     sound.playWin();
 
     knockoutState.eliminated.push(eliminatedItem);
@@ -4251,7 +4277,7 @@
         showToast(err.message || 'Unable to run knockout spin.');
       } finally {
         spinInFlight = false;
-        if (onlineMode) renderPoolAndWheel(true);
+        if (onlineMode) flushPendingFilterRedraw(true);
       }
       return;
     }
@@ -4267,7 +4293,7 @@
         showToast(err.message || 'Unable to spin Watch Room.');
       } finally {
         spinInFlight = false;
-        if (onlineMode) renderPoolAndWheel(true);
+        if (onlineMode) flushPendingFilterRedraw(true);
       }
       return;
     }
@@ -4352,7 +4378,8 @@
         wheel.setSlices(wheelSlices);
       }
 
-      await wheel.spinToIndex(winnerIndex);
+      const spinResult = await wheel.spinToIndex(winnerIndex);
+      if (spinResult?.cancelled) return;
       sound.playWin();
       if (els.needleText) els.needleText.textContent = formatReadout(selected);
       els.needleReadout?.classList.add('locked-in');
@@ -4374,7 +4401,7 @@
       }
     } finally {
       spinInFlight = false;
-      if (onlineMode) renderPoolAndWheel(true);
+      if (onlineMode) flushPendingFilterRedraw(true);
     }
   }
 

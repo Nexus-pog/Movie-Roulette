@@ -679,10 +679,14 @@ function bootApp({
         isSpinning: () => wheelIsSpinning,
         spinToIndex: async (idx) => {
           spinCalls += 1;
+          let res;
           if (typeof onSpinToIndex === 'function') {
-            await onSpinToIndex(idx);
+            res = await onSpinToIndex(idx);
           }
-          activeSlice = (sandbox.__lastSlices || [])[idx] || activeSlice;
+          if (!res?.cancelled) {
+            activeSlice = (sandbox.__lastSlices || [])[idx] || activeSlice;
+          }
+          return res;
         },
         nudgeSettle: () => {},
         refreshTheme: () => {},
@@ -846,7 +850,6 @@ describe('public/app.js frontend guards', () => {
           };
         }
         if (url === '/api/supabase-auth/logout') {
-          completed = false;
           return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
         }
         if (url === '/api/sessions/me') {
@@ -937,7 +940,6 @@ describe('public/app.js frontend guards', () => {
           };
         }
         if (url === '/api/supabase-auth/logout') {
-          completed = false;
           return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
         }
         if (url === '/api/sessions/me') {
@@ -1016,7 +1018,6 @@ describe('public/app.js frontend guards', () => {
           };
         }
         if (url === '/api/supabase-auth/logout') {
-          completed = false;
           return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
         }
         if (url === '/api/sessions/me') {
@@ -1132,7 +1133,6 @@ describe('public/app.js frontend guards', () => {
           };
         }
         if (url === '/api/supabase-auth/logout') {
-          completed = false;
           return { ok: true, status: 200, json: async () => ({ authenticated: false, authMode: 'guest', serverNow: Date.now() }) };
         }
         if (url === '/api/sessions/me') {
@@ -1943,5 +1943,140 @@ describe('public/app.js frontend guards', () => {
     assert.equal(guestHarness.byId.get('live-room-bar').hidden, true);
     assert.equal(guestHarness.byId.get('winner-modal').open, false);
     assert.equal(guestHarness.byId.get('spin-btn').disabled, false);
+  });
+
+  it('defers Guest filters_updated redraw until spin settles and unlocks spinInFlight when spinToIndex returns cancelled:true', async () => {
+    const items = [
+      { id: '001', title: 'Movie Alpha', year: '2020', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Sci-Fi', synopsis: 'A.' },
+      { id: '002', title: 'Series Beta', year: '2021', language: 'English', type: 'tv', tier: 'essential', subcategory: 'Drama', synopsis: 'B.' },
+    ];
+    const MockWS = createMockWebSocketClass();
+    let resolveSpin = null;
+    const roomObj = {
+      code: 'D3F3R1',
+      hostName: 'HostD',
+      topic: 'cr-room-d3f3r1-sync',
+      filters: { pool: 'all', types: ['movie', 'tv'], tiers: ['underrated', 'essential'], subcategory: 'all', decade: 'all', language: 'all', search: '', recommendedOnly: false, wheelMode: 'sample', wheelScope: 'all' },
+      activeSpin: null,
+      knockout: null,
+      version: 1,
+      createdAt: 500,
+      expiresAt: Date.now() + 86_400_000,
+      isHost: false,
+    };
+
+    const router = createSupabaseApiRouter({
+      items,
+      subcategories: ['Sci-Fi', 'Drama'],
+      onCustomRoute: async ({ url }) => {
+        if (url === '/api/rooms/D3F3R1') {
+          return { ok: true, status: 200, json: async () => ({ room: roomObj, serverNow: Date.now() }) };
+        }
+        if (String(url).startsWith('/api/where-to-watch')) {
+          return { ok: true, status: 200, json: async () => ({ id: '001', region: 'US', mode: 'links_only', tmdb: null, links: [] }) };
+        }
+        return null;
+      },
+    });
+
+    const guestHarness = bootApp({
+      initialLocationSearch: '?room=D3F3R1',
+      WebSocketImpl: MockWS,
+      onFetch: router.handler,
+      onSpinToIndex: () =>
+        new Promise((resolve) => {
+          resolveSpin = resolve;
+        }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const ws = MockWS.instances[0];
+    ws.triggerOpen();
+    const join = ws.sentFrames.find((f) => f.event === 'phx_join');
+    ws.triggerMessage({ topic: join.topic, event: 'phx_reply', ref: join.ref, payload: { status: 'ok', response: {} } });
+
+    // 1. Start spin #1 -> mid-spin filters_updated arrives for Series only
+    ws.triggerMessage({
+      topic: join.topic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'spin_started',
+        payload: {
+          code: 'D3F3R1',
+          version: 2,
+          spin: { spinId: 'spin-1', id: '001', selected: items[0], winnerIndex: 0, sliceIds: ['001', '002'], startedAt: 1000 },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    guestHarness.resetSetSlicesCalls();
+
+    ws.triggerMessage({
+      topic: join.topic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'filters_updated',
+        payload: {
+          code: 'D3F3R1',
+          version: 3,
+          filters: { pool: 'series', types: ['tv'], tiers: ['essential'], subcategory: 'all', decade: 'all', language: 'all', search: '', recommendedOnly: false, wheelMode: 'sample', wheelScope: 'all' },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Must NOT call wheel.setSlices mid-spin (deferred until spin settles)
+    assert.equal(guestHarness.getSetSlicesCalls(), 0);
+    assert.equal(guestHarness.byId.get('eligible-count').textContent, '1 Curated Titles');
+
+    // Finish spin #1 normally -> opens winner modal AND applies deferred filter redraw
+    resolveSpin({ index: 0, item: items[0] });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(guestHarness.byId.get('winner-modal').open, true);
+    assert.ok(guestHarness.getSetSlicesCalls() >= 1);
+    assert.deepEqual(guestHarness.getWheelSlices().map((s) => s.id), ['002']);
+
+    await guestHarness.byId.get('winner-close-btn').dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 2. Spin #2 interrupted with { cancelled: true } -> does NOT pop winner modal and unlocks spinInFlight
+    resolveSpin = null;
+    ws.triggerMessage({
+      topic: join.topic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'spin_started',
+        payload: {
+          code: 'D3F3R1',
+          version: 4,
+          spin: { spinId: 'spin-2', id: '002', selected: items[1], winnerIndex: 0, sliceIds: ['002'], startedAt: 2000 },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    resolveSpin({ index: 0, item: items[1], cancelled: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(guestHarness.byId.get('winner-modal').open, false);
+
+    // Since spinInFlight is unlocked, an immediate filters_updated redraws wheel.setSlices right away
+    guestHarness.resetSetSlicesCalls();
+    ws.triggerMessage({
+      topic: join.topic,
+      event: 'broadcast',
+      payload: {
+        type: 'broadcast',
+        event: 'filters_updated',
+        payload: {
+          code: 'D3F3R1',
+          version: 5,
+          filters: { pool: 'all', types: ['movie', 'tv'], tiers: ['underrated', 'essential'], subcategory: 'all', decade: 'all', language: 'all', search: '', recommendedOnly: false, wheelMode: 'sample', wheelScope: 'all' },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(guestHarness.getSetSlicesCalls(), 1);
   });
 });

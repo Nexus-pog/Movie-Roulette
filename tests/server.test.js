@@ -1883,6 +1883,31 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
         }),
       (err) => err.statusCode === 500,
     );
+    assert.throws(
+      () =>
+        createAppServer({
+          catalogPath: path.resolve('underrated_recommendations.txt'),
+          statePath: path.join(os.tmpdir(), 'unused-http-state.json'),
+          publicDir: path.resolve('public'),
+          supabaseUrl: 'http://example.supabase.co',
+          supabaseSecretKey: 'sb_secret_test',
+          supabasePublishableKey: 'sb_publishable_test',
+        }),
+      (err) => err.statusCode === 500,
+    );
+
+    const noPubServer = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+    });
+    const noPubCfg = await (await fetch(`${noPubServer.base}/api/config`)).json();
+    assert.equal(noPubCfg.supabaseConfigured, false);
+    const noPubAuth = await fetch(`${noPubServer.base}/api/supabase-auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'a@b.com', password: 'password123' }),
+    });
+    assert.equal(noPubAuth.status, 501);
   });
 
   it('supports Supabase Auth lifecycle, mutual-exclusion cookies, rate limits, and isolated user_watchlists routing', async () => {
@@ -2093,20 +2118,41 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
     });
     assert.equal(guestRegion.status, 401);
 
-    // 7. Logout revokes & clears cr_sb_auth
+    // 7. Logout revokes & clears cr_sb_auth AND clears/revokes any lingering cr_session
+    const lingeringSessLogin = await fetch(`${base}/api/sessions/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'switch-test-sess', password: 'strong-password-1' }),
+    });
+    assert.equal(lingeringSessLogin.status, 200);
+    const lingeringSessCookie = extractCookiePair(lingeringSessLogin.headers.getSetCookie(), 'cr_session');
+    assert.ok(lingeringSessCookie);
+
     const logoutRes = await fetch(`${base}/api/supabase-auth/logout`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: aliceFreshCookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: `${aliceFreshCookie}; ${lingeringSessCookie}`,
+      },
       body: '{}',
     });
     assert.equal(logoutRes.status, 200);
     assert.match(findSetCookie(logoutRes.headers.getSetCookie(), 'cr_sb_auth'), /Max-Age=0/);
+    assert.match(findSetCookie(logoutRes.headers.getSetCookie(), 'cr_session'), /Max-Age=0/);
     assert.equal(mock.signOutCalls.length, 1);
 
     const guestAfterLogout = await (await fetch(`${base}/api/auth/session`)).json();
     assert.equal(guestAfterLogout.authenticated, false);
     assert.equal(guestAfterLogout.authMode, 'guest');
     assert.equal(guestAfterLogout.supabaseUser, null);
+
+    // Replaying the old cr_session cookie on /api/sessions/me must also stay guest (token revoked)
+    const replaySessMe = await (
+      await fetch(`${base}/api/sessions/me`, { headers: { Cookie: lingeringSessCookie } })
+    ).json();
+    assert.equal(replaySessMe.authenticated, false);
+    assert.equal(replaySessMe.authMode, 'guest');
+    assert.equal(replaySessMe.session, null);
   });
 
   it('supports Watch Room HTTP lifecycle, Host-only 403 enforcement, Broadcasts, and room close 404', async () => {
@@ -2227,7 +2273,38 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
     });
     assert.equal(emptySpin.status, 400);
 
-    // Host knockout bracket: start -> rounds to champion -> reset
+    // Host knockout bracket: empty filter pool rejects with 400 (even with contestantIds); unsanitized filters sanitize cleanly; start -> rounds to champion -> reset
+    const emptyKoStart = await fetch(`${base}/api/rooms/${roomA.code}/knockout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },
+      body: JSON.stringify({
+        action: 'start',
+        filters: { pool: 'all', types: [], search: 'zzz_missing_knockout_999' },
+        contestantIds: ['001', '002'],
+      }),
+    });
+    assert.equal(emptyKoStart.status, 400);
+
+    const sanitizedKoStart = await fetch(`${base}/api/rooms/${roomA.code}/knockout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },
+      body: JSON.stringify({
+        action: 'start',
+        filters: {
+          pool: 'MOVIE',
+          types: ['ANIME_MOVIE'],
+          tiers: ['ESSENTIAL\u0007'],
+          decade: 'ALL\n',
+          language: 'ALL\t',
+        },
+      }),
+    });
+    assert.equal(sanitizedKoStart.status, 200);
+    const sanitizedKoState = (await sanitizedKoStart.json()).knockout;
+    assert.equal(sanitizedKoState.status, 'active');
+    assert.ok(sanitizedKoState.pool.length >= 1);
+    assert.ok(sanitizedKoState.pool.every((c) => c.type === 'anime_movie' && c.tier === 'essential'));
+
     const koStart = await fetch(`${base}/api/rooms/${roomA.code}/knockout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: hostCookieA },

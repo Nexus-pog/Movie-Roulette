@@ -210,6 +210,7 @@
     let rafId = null;
     let contactTimerIds = [];
     let clapperResetTimer = null;
+    let activeSpinResolve = null;
 
     function getViewportWidth() {
       const measured = (filmstripViewport && filmstripViewport.clientWidth)
@@ -241,6 +242,11 @@
       if (clapperResetTimer !== null) {
         clearTimeout(clapperResetTimer);
         clapperResetTimer = null;
+      }
+      if (activeSpinResolve) {
+        const resolvePending = activeSpinResolve;
+        activeSpinResolve = null;
+        resolvePending();
       }
     }
 
@@ -423,14 +429,14 @@
     }
 
     function setSlices(nextSlices) {
-      slices = Array.isArray(nextSlices) ? nextSlices.filter(Boolean) : [];
-      clearTimers();
       const wasSpinning = spinning;
       spinning = false;
+      clearTimers();
       if (wasSpinning) {
         onSpinStateChange(false);
       }
 
+      slices = Array.isArray(nextSlices) ? nextSlices.filter(Boolean) : [];
       if (slices.length === 0) {
         virtualIndex = 0;
         lastReportedIndex = -1;
@@ -480,6 +486,22 @@
         spinning = true;
         onSpinStateChange(true);
 
+        let settled = false;
+        function settleSpin(result) {
+          if (settled) return;
+          settled = true;
+          if (activeSpinResolve === cancelCurrentSpin) {
+            activeSpinResolve = null;
+          }
+          resolve(result);
+        }
+        function cancelCurrentSpin() {
+          const currentIndex = getActiveSliceIndex();
+          const currentItem = currentIndex >= 0 ? slices[currentIndex] : null;
+          settleSpin({ index: currentIndex, item: currentItem, cancelled: true });
+        }
+        activeSpinResolve = cancelCurrentSpin;
+
         const currentIdx = getActiveSliceIndex();
         const normalizedStart = wrapIndex(currentIdx < 0 ? 0 : currentIdx, n);
         virtualIndex = normalizedStart;
@@ -504,8 +526,8 @@
         let lastSlot = Math.round(startVirtual);
 
         function step(now) {
-          if (!spinning) {
-            resolve({ index: safeTarget, item: targetItem });
+          if (!spinning || settled) {
+            cancelCurrentSpin();
             return;
           }
           const ts = typeof now === 'number' ? now : Date.now();
@@ -547,7 +569,7 @@
             pulseReticle(0);
             spinning = false;
             onSpinStateChange(false);
-            resolve({ index: safeTarget, item: targetItem });
+            settleSpin({ index: safeTarget, item: targetItem });
           }
         }
 
@@ -580,6 +602,7 @@
           || null;
 
         if (!destinationTile || aliveTiles.length === 0) {
+          spinning = false;
           onTick(targetItem, safeTarget);
           onSpinStateChange(false);
           resolve({ index: safeTarget, item: targetItem });
@@ -605,10 +628,26 @@
         spinning = true;
         onSpinStateChange(true);
 
+        let settled = false;
+        function settleSpin(result) {
+          if (settled) return;
+          settled = true;
+          if (activeSpinResolve === cancelCurrentSpin) {
+            activeSpinResolve = null;
+          }
+          resolve(result);
+        }
+        function cancelCurrentSpin() {
+          const currentIndex = getActiveSliceIndex();
+          const currentItem = currentIndex >= 0 ? slices[currentIndex] : null;
+          settleSpin({ index: currentIndex, item: currentItem, cancelled: true });
+        }
+        activeSpinResolve = cancelCurrentSpin;
+
         let cursor = 0;
         function runHop() {
-          if (!spinning) {
-            resolve({ index: safeTarget, item: targetItem });
+          if (!spinning || settled) {
+            cancelCurrentSpin();
             return;
           }
           const tile = hops[cursor];
@@ -633,12 +672,16 @@
             contactTimerIds.push(tid);
           } else {
             const settleTid = setTimeout(() => {
+              if (!spinning || settled) {
+                cancelCurrentSpin();
+                return;
+              }
               virtualIndex = safeTarget;
               lastReportedIndex = safeTarget;
               onTick(targetItem, safeTarget);
               spinning = false;
               onSpinStateChange(false);
-              resolve({ index: safeTarget, item: targetItem });
+              settleSpin({ index: safeTarget, item: targetItem });
             }, 130);
             contactTimerIds.push(settleTid);
           }

@@ -544,6 +544,17 @@ describe('Watch Room Manager (src/rooms.js)', () => {
       () => manager.updateKnockout({ rawCode: room.code, req: hostReq, action: 'start', poolTitles: [] }),
       (err) => err && err.statusCode === 400,
     );
+    await assert.rejects(
+      () =>
+        manager.updateKnockout({
+          rawCode: room.code,
+          req: hostReq,
+          action: 'start',
+          poolTitles: [],
+          contestantIds: ['001', '002'],
+        }),
+      (err) => err && err.statusCode === 400,
+    );
 
     // Start with 8 titles -> selects 5 unique finalists
     const titles8 = makeTitles(8);
@@ -607,6 +618,18 @@ describe('Watch Room Manager (src/rooms.js)', () => {
       ['002', '005', '007'],
     );
     assert.equal(subset.knockout.status, 'active');
+
+    // Unit tests omitting poolTitles (null) with explicit contestantIds still work cleanly
+    const noPoolUnit = await manager.updateKnockout({
+      rawCode: room.code,
+      req: hostReq,
+      action: 'start',
+      contestantIds: ['001', '002'],
+    });
+    assert.deepEqual(
+      noPoolUnit.knockout.order.map((t) => t.id),
+      ['001', '002'],
+    );
 
     // Reset clears knockout bracket cleanly
     const resetRes = await manager.updateKnockout({

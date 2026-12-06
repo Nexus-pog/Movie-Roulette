@@ -82,7 +82,7 @@ function sanitizeStringArray(rawArray, { lowercase = false, maxItems = 20, maxIt
   return out;
 }
 
-function sanitizeRoomFilters(rawFilters, { allowNullish = false } = {}) {
+export function sanitizeRoomFilters(rawFilters, { allowNullish = false } = {}) {
   if (rawFilters === undefined || rawFilters === null) {
     if (!allowNullish) {
       throw createHttpError(400, 'Invalid filters object.');
@@ -290,7 +290,7 @@ function resolveKnockoutFinalists({ poolTitles, contestantIds }) {
     if (cleanIds.length === 0) {
       throw createHttpError(400, 'At least one contender is required to start knockout.');
     }
-    if (dedupedPool.length > 0) {
+    if (poolTitles != null) {
       candidates = cleanIds.map((id) => byId.get(id)).filter(Boolean);
     } else {
       candidates = cleanIds.map((id) => ({ id, title: id }));
@@ -646,7 +646,7 @@ export function createRoomManager({
     };
   }
 
-  async function updateKnockout({ rawCode, req, action, poolTitles = [], contestantIds = null } = {}) {
+  async function updateKnockout({ rawCode, req, action, poolTitles = null, contestantIds = null } = {}) {
     if (typeof action !== 'string' || !VALID_KNOCKOUT_ACTIONS.has(action)) {
       throw createHttpError(400, 'Invalid knockout action.');
     }

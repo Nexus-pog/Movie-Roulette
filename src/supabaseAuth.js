@@ -8,6 +8,7 @@ export const MAX_COOKIE_VALUE_BYTES = 3800;
 
 const REFRESH_WINDOW_MS = 60_000;
 const DEFAULT_EXPIRES_IN_SECONDS = 3600;
+export const MAX_ACCESS_TOKEN_TTL_SECONDS = 86_400;
 const COOKIE_KEY_CONTEXT = 'cinema-roulette-sb-cookie-v1';
 const IV_BYTES = 12;
 const AUTH_TAG_BYTES = 16;
@@ -107,18 +108,54 @@ function normalizeAuthUser(payload, fallbackEmail = '') {
   return { id, email };
 }
 
-function resolveExpiresAtMs({ expiresIn, expiresAt, nowMs }) {
-  if (expiresIn !== undefined && expiresIn !== null && expiresIn !== '') {
-    const num = Number(expiresIn);
-    if (Number.isFinite(num)) {
-      return nowMs + num * 1000;
-    }
+function parsePositiveFiniteNumber(raw) {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
   }
-  if (expiresAt !== undefined && expiresAt !== null && expiresAt !== '') {
-    const num = Number(expiresAt);
-    if (Number.isFinite(num)) {
-      return num > 1e12 ? num : num * 1000;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const num = Number(trimmed);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  }
+  return null;
+}
+
+function readJwtExpMs(accessToken) {
+  if (typeof accessToken !== 'string') return null;
+  const parts = accessToken.split('.');
+  if (parts.length !== 3) return null;
+  if (!parts.every((part) => part.length > 0 && BASE64URL_RE.test(part))) {
+    return null;
+  }
+  try {
+    const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const payload = JSON.parse(payloadJson);
+    if (
+      payload &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      typeof payload.exp === 'number' &&
+      Number.isFinite(payload.exp)
+    ) {
+      return payload.exp * 1000;
     }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function resolveExpiresAtMs({ expiresIn, expiresAt, nowMs }) {
+  const parsedExpiresIn = parsePositiveFiniteNumber(expiresIn);
+  if (parsedExpiresIn !== null) {
+    const boundedSeconds = Math.min(parsedExpiresIn, MAX_ACCESS_TOKEN_TTL_SECONDS);
+    return nowMs + boundedSeconds * 1000;
+  }
+  const parsedExpiresAt = parsePositiveFiniteNumber(expiresAt);
+  if (parsedExpiresAt !== null) {
+    const rawExpiresAtMs = parsedExpiresAt > 1e12 ? parsedExpiresAt : parsedExpiresAt * 1000;
+    return Math.min(rawExpiresAtMs, nowMs + MAX_ACCESS_TOKEN_TTL_SECONDS * 1000);
   }
   return nowMs + DEFAULT_EXPIRES_IN_SECONDS * 1000;
 }
@@ -133,11 +170,15 @@ function extractAuthSession(payload, nowMs, fallbackEmail = '') {
   const user =
     normalizeAuthUser(sessionObj, fallbackEmail) ||
     normalizeAuthUser(payload, fallbackEmail);
-  const expiresAtMs = resolveExpiresAtMs({
+  let expiresAtMs = resolveExpiresAtMs({
     expiresIn: sessionObj?.expires_in,
     expiresAt: sessionObj?.expires_at,
     nowMs,
   });
+  const jwtExpMs = readJwtExpMs(accessToken);
+  if (jwtExpMs !== null) {
+    expiresAtMs = Math.min(expiresAtMs, jwtExpMs);
+  }
 
   return {
     accessToken,
@@ -409,6 +450,11 @@ export function createSupabaseAuthManager({
       throw createHttpError(401, 'Missing access token.');
     }
 
+    const jwtExpMs = readJwtExpMs(cleanAccess);
+    if (jwtExpMs !== null && jwtExpMs <= nowFn()) {
+      throw createHttpError(401, 'Access token has expired.');
+    }
+
     const client = requireSupabaseClient();
     const resolvedReq = reqArg ?? req ?? null;
 
@@ -427,11 +473,18 @@ export function createSupabaseAuthManager({
       throw createHttpError(401, 'Invalid access token user.');
     }
 
-    const expiresAtMs = resolveExpiresAtMs({
+    const nowMs = nowFn();
+    let expiresAtMs = resolveExpiresAtMs({
       expiresIn,
       expiresAt: undefined,
-      nowMs: nowFn(),
+      nowMs,
     });
+    if (jwtExpMs !== null) {
+      if (jwtExpMs <= nowMs) {
+        throw createHttpError(401, 'Access token has expired.');
+      }
+      expiresAtMs = Math.min(expiresAtMs, jwtExpMs);
+    }
     const cookieHeader = await issueCookieHeader(
       {
         accessToken: cleanAccess,

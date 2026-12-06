@@ -1,4 +1,5 @@
 const DEFAULT_TIMEOUT_MS = 4_500;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
 function supabaseError(message, statusCode = 503, code = '') {
   const err = new Error(message);
@@ -22,7 +23,11 @@ function validateSupabaseUrl(rawUrl) {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw supabaseError('SUPABASE_URL must use http or https.', 500);
   }
-  return clean;
+  if (parsed.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw supabaseError('SUPABASE_URL must use https for non-local hosts.', 500);
+  }
+  const cleanPathname = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${cleanPathname}`;
 }
 
 /**
@@ -155,12 +160,16 @@ export function createSupabaseClient({
   const cleanSecretKey = typeof secretKey === 'string' ? secretKey.trim() : '';
   const cleanPublishableKey = typeof publishableKey === 'string' ? publishableKey.trim() : '';
   const cleanTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
-  const realtimeWsUrl = `${cleanUrl.replace(/^http(s?):/, 'ws$1:')}/realtime/v1/websocket`;
+  const realtimeWsUrl = `${cleanUrl.replace(/^http(s?):/i, 'ws$1:')}/realtime/v1/websocket`;
 
   function resolveRestApiKey(accessToken) {
-    const key = accessToken
-      ? cleanPublishableKey || cleanSecretKey
-      : cleanSecretKey || cleanPublishableKey;
+    if (accessToken) {
+      if (!cleanPublishableKey) {
+        throw supabaseError('Supabase publishable key is not configured.', 500);
+      }
+      return cleanPublishableKey;
+    }
+    const key = cleanSecretKey || cleanPublishableKey;
     if (!key) {
       throw supabaseError('Supabase API key is not configured.', 500);
     }
@@ -168,11 +177,10 @@ export function createSupabaseClient({
   }
 
   function resolveAuthApiKey() {
-    const key = cleanPublishableKey || cleanSecretKey;
-    if (!key) {
+    if (!cleanPublishableKey) {
       throw supabaseError('Supabase publishable key is not configured.', 500);
     }
-    return key;
+    return cleanPublishableKey;
   }
 
   function buildRestUrl(table, queryParams = {}, extraParams = {}) {
@@ -304,7 +312,7 @@ export function createSupabaseClient({
     return normalizeRestRows(data);
   }
 
-  async function authSignup({ email, password, emailRedirectTo = '' }) {
+  async function authSignup({ email, password, emailRedirectTo = '' } = {}) {
     const apiKey = resolveAuthApiKey();
     const endpoint = new URL(`${cleanUrl}/auth/v1/signup`);
     const cleanRedirect = typeof emailRedirectTo === 'string' ? emailRedirectTo.trim() : '';
@@ -319,7 +327,7 @@ export function createSupabaseClient({
     return data && typeof data === 'object' ? data : {};
   }
 
-  async function authSignInPassword({ email, password }) {
+  async function authSignInPassword({ email, password } = {}) {
     const apiKey = resolveAuthApiKey();
     const endpoint = `${cleanUrl}/auth/v1/token?grant_type=password`;
     const data = await executeRequest(endpoint, {
@@ -330,7 +338,7 @@ export function createSupabaseClient({
     return data && typeof data === 'object' ? data : {};
   }
 
-  async function authRefreshToken({ refreshToken }) {
+  async function authRefreshToken({ refreshToken } = {}) {
     const cleanRefresh = typeof refreshToken === 'string' ? refreshToken.trim() : '';
     if (!cleanRefresh) {
       throw supabaseError('Missing refresh token.', 400);
@@ -346,7 +354,7 @@ export function createSupabaseClient({
     return data && typeof data === 'object' ? data : {};
   }
 
-  async function authGetUser({ accessToken }) {
+  async function authGetUser({ accessToken } = {}) {
     const cleanAccess = typeof accessToken === 'string' ? accessToken.trim() : '';
     if (!cleanAccess) {
       throw supabaseError('Missing access token.', 401);
@@ -361,7 +369,7 @@ export function createSupabaseClient({
     return data && typeof data === 'object' ? data : {};
   }
 
-  async function authSignOut({ accessToken }) {
+  async function authSignOut({ accessToken } = {}) {
     const cleanAccess = typeof accessToken === 'string' ? accessToken.trim() : '';
     if (!cleanAccess) {
       throw supabaseError('Missing access token.', 401);
@@ -376,7 +384,7 @@ export function createSupabaseClient({
     });
   }
 
-  async function broadcast({ topic, event, payload }) {
+  async function broadcast({ topic, event, payload } = {}) {
     if (!cleanSecretKey) {
       throw supabaseError('Supabase secret key is required for broadcast.', 500);
     }

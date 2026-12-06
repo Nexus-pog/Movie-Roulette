@@ -236,4 +236,50 @@ describe('public/wheel.js Filmstrip & Darkroom Contact Sheet selector', () => {
     assert.equal(visitedIds.includes('002'), false);
     assert.equal(selector.getActiveSlice().id, '003');
   });
+
+  it('resolves interrupted spinToIndex promises with cancelled:true on setSlices and overlapping spins', async () => {
+    const dom = createDomMock();
+    const spinStates = [];
+    const selector = dom.sandbox.CR.createWheel(dom.stageRoot, {
+      onSpinStateChange(state) {
+        spinStates.push(state);
+      },
+    });
+    const slices = [
+      { id: '001', title: 'Alpha', year: '2020', type: 'movie' },
+      { id: '002', title: 'Beta', year: '2021', type: 'movie' },
+      { id: '003', title: 'Gamma', year: '2022', type: 'movie' },
+    ];
+    selector.setSlices(slices);
+
+    // 1. Filmstrip spin interrupted by setSlices() resolves cleanly with cancelled:true
+    const p1 = selector.spinToIndex(2);
+    assert.equal(selector.isSpinning(), true);
+    selector.setSlices([slices[0], slices[1]]);
+    assert.equal(selector.isSpinning(), false);
+    const res1 = await p1;
+    assert.equal(res1.cancelled, true);
+    assert.deepEqual(spinStates, [true, false]);
+
+    // 2. Overlapping filmstrip spin resolves earlier promise cancelled:true and finishes second spin
+    const pFirst = selector.spinToIndex(0);
+    const pSecond = selector.spinToIndex(1);
+    const resFirst = await pFirst;
+    assert.equal(resFirst.cancelled, true);
+    dom.flushFrames(6000, 250);
+    const resSecond = await pSecond;
+    assert.equal(Boolean(resSecond.cancelled), false);
+    assert.equal(selector.getActiveSlice().id, '002');
+    assert.equal(selector.isSpinning(), false);
+
+    // 3. Contact-sheet spin interrupted by setSlices() resolves cancelled:true
+    selector.setStageView('contact', { bracket: slices, eliminatedIds: [], championId: null });
+    selector.setSlices(slices);
+    const pContact = selector.spinToIndex(2);
+    assert.equal(selector.isSpinning(), true);
+    selector.setSlices([slices[0]]);
+    assert.equal(selector.isSpinning(), false);
+    const resContact = await pContact;
+    assert.equal(resContact.cancelled, true);
+  });
 });
