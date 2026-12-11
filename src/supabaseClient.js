@@ -312,6 +312,27 @@ export function createSupabaseClient({
     return normalizeRestRows(data);
   }
 
+  async function restRpc(fnName, params = {}, { accessToken = '' } = {}) {
+    const cleanFn = typeof fnName === 'string' ? fnName.trim() : '';
+    if (!cleanFn) {
+      throw supabaseError('Supabase RPC function name is required.', 500);
+    }
+    const cleanAccess = typeof accessToken === 'string' ? accessToken.trim() : '';
+    const apiKey = resolveRestApiKey(cleanAccess);
+    const endpoint = `${cleanUrl}/rest/v1/rpc/${encodeURIComponent(cleanFn)}`;
+    return executeRequest(endpoint, {
+      method: 'POST',
+      headers: buildApiHeaders({
+        apiKey,
+        bearerToken: cleanAccess,
+        acceptJson: true,
+        contentTypeJson: true,
+      }),
+      body: params && typeof params === 'object' ? params : {},
+      extraSecrets: [cleanAccess],
+    });
+  }
+
   async function authSignup({ email, password, emailRedirectTo = '' } = {}) {
     const apiKey = resolveAuthApiKey();
     const endpoint = new URL(`${cleanUrl}/auth/v1/signup`);
@@ -408,6 +429,7 @@ export function createSupabaseClient({
     restInsert,
     restUpdate,
     restDelete,
+    restRpc,
     authSignup,
     authSignInPassword,
     authRefreshToken,
