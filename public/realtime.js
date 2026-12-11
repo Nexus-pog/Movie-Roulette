@@ -142,17 +142,26 @@
       });
     }
 
+    function sanitizePresenceText(raw, maxLen = 24) {
+      if (typeof raw !== 'string') return '';
+      return raw
+        .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, maxLen);
+    }
+
     function normalizePresence() {
       const members = [];
       for (const [key, metas] of presenceMap.entries()) {
         if (!Array.isArray(metas) || metas.length === 0) continue;
         const primary = metas[0] && typeof metas[0] === 'object' ? metas[0] : {};
         const isHost = Boolean(primary.isHost || primary.role === 'host');
-        const name =
-          typeof primary.name === 'string' && primary.name.trim() ? primary.name.trim() : key;
-        const role = primary.role || (isHost ? 'host' : 'guest');
+        const safeKey = sanitizePresenceText(String(key || ''), 48) || 'guest';
+        const name = sanitizePresenceText(primary.name, 24) || safeKey.slice(0, 24);
+        const role = primary.role === 'host' && isHost ? 'host' : 'guest';
         members.push({
-          key,
+          key: safeKey,
           name,
           isHost,
           role,
