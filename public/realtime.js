@@ -156,23 +156,18 @@
       for (const [key, metas] of presenceMap.entries()) {
         if (!Array.isArray(metas) || metas.length === 0) continue;
         const primary = metas[0] && typeof metas[0] === 'object' ? metas[0] : {};
-        const isHost = Boolean(primary.isHost || primary.role === 'host');
         const safeKey = sanitizePresenceText(String(key || ''), 48) || 'guest';
-        const name = sanitizePresenceText(primary.name, 24) || safeKey.slice(0, 24);
-        const role = primary.role === 'host' && isHost ? 'host' : 'guest';
+        const name = sanitizePresenceText(primary.name, 24) || 'Guest';
         members.push({
           key: safeKey,
           name,
-          isHost,
-          role,
+          isHost: false,
+          role: 'guest',
           meta: primary,
           metas,
         });
       }
-      members.sort((a, b) => {
-        if (a.isHost !== b.isHost) return a.isHost ? -1 : 1;
-        return a.name.localeCompare(b.name) || a.key.localeCompare(b.key);
-      });
+      members.sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
       return {
         count: members.length,
         members,

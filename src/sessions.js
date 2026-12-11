@@ -296,12 +296,19 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
       throw createHttpError(400, pwCheck.error);
     }
 
-    await rateLimiter.consume({
+    const regConsume = await rateLimiter.consume({
       bucketKey: ipKey,
       maxAttempts: maxRegisterAttempts,
       windowMs: registerWindowMs,
       nowMs,
     });
+    if (!regConsume.allowed) {
+      throw createHttpError(
+        429,
+        'Too many session registrations. Please wait a few minutes.',
+        regConsume.retryAfterMs,
+      );
+    }
 
     const id = idCheck.id;
 

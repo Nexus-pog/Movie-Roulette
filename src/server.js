@@ -189,7 +189,7 @@ function buildSetCookieHeaderMap(...cookieHeaders) {
 
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
-  const secureReq = res?.req;
+  const secureReq = res?.req || res?.__crReq;
   const hsts = secureReq && isSecureRequest(secureReq) ? { 'Strict-Transport-Security': HSTS_HEADER } : {};
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -304,9 +304,9 @@ function verifySameOrigin(req, allowedOriginsSet) {
   }
 
   const rawOrigin = headers.origin;
-  if (typeof rawOrigin === 'string' && rawOrigin.trim().length > 0) {
-    const trimmed = rawOrigin.trim();
-    if (trimmed.toLowerCase() === 'null') {
+  if (rawOrigin !== undefined) {
+    const trimmed = typeof rawOrigin === 'string' ? rawOrigin.trim() : '';
+    if (!trimmed || trimmed.toLowerCase() === 'null') {
       const err = new Error('Invalid request origin.');
       err.statusCode = 403;
       throw err;
@@ -363,6 +363,11 @@ async function readJsonBody(req) {
   if (req.body !== undefined && req.readableEnded) {
     if (isPlainObject(req.body)) return sanitizeJsonValue(req.body);
     if (typeof req.body === 'string') {
+      if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
+        const err = new Error('Request body too large');
+        err.statusCode = 413;
+        throw err;
+      }
       const trimmed = req.body.trim();
       if (!trimmed) return {};
       let parsed;
@@ -680,6 +685,10 @@ export function createAppHandler({
     Number(publicRateLimit?.windowMs) >= 1000 ? Math.floor(Number(publicRateLimit.windowMs)) : 5 * 60 * 1000;
   const catalogMaxPerWindow =
     Number(publicRateLimit?.catalogMax) > 0 ? Math.floor(Number(publicRateLimit.catalogMax)) : 30;
+  const recommendationsMaxPerWindow =
+    Number(publicRateLimit?.recommendationsMax) > 0
+      ? Math.floor(Number(publicRateLimit.recommendationsMax))
+      : 60;
   const whereMaxPerWindow =
     Number(publicRateLimit?.whereToWatchMax) > 0
       ? Math.floor(Number(publicRateLimit.whereToWatchMax))
@@ -834,16 +843,6 @@ export function createAppHandler({
     return true;
   }
 
-  let legacyStateLock = Promise.resolve();
-  function serializeLegacyState(fn) {
-    const run = legacyStateLock.then(fn, fn);
-    legacyStateLock = run.then(
-      () => {},
-      () => {},
-    );
-    return run;
-  }
-
   let recStateLock = Promise.resolve();
   function serializeRecommendationsState(fn) {
     const run = recStateLock.then(fn, fn);
@@ -886,32 +885,61 @@ export function createAppHandler({
     }));
   }
 
-  function updateLegacyStateCas(nowMs, buildOutcome) {
-    return serializeLegacyState(() =>
-      store.updateState((current) => {
-        const rec = reconcileExpired(current, nowMs);
-        const result = buildOutcome(rec.state, rec.changed);
-        if (!result) {
-          if (rec.changed) {
-            return { changed: true, next: rec.state, value: null };
-          }
-          return { changed: false, value: null };
-        }
-        return {
-          changed: rec.changed || result.changed,
-          next: result.next,
-          value: result.value,
-        };
-      }),
-    );
+  function hasPlausibleRoomHostCookie(req) {
+    const raw = typeof req?.headers?.cookie === 'string' ? req.headers.cookie : '';
+    return /(?:^|;\s*)cr_room_host=[^;\s]+/.test(raw);
   }
 
-  function getFreshState(nowMs = Date.now()) {
-    return updateLegacyStateCas(nowMs, (state) => ({
-      changed: false,
-      next: state,
-      value: state,
-    }));
+  async function enforceRoomAccessGate(req, res, now, { requireHostCookie = false } = {}) {
+    const clientIp = getClientIp(req);
+    const missGate = await rateLimiter.check({
+      bucketKey: `room-miss:ip:${clientIp}`,
+      maxAttempts: roomMaxMissesPerWindow,
+      windowMs: roomLookupWindowMs,
+      nowMs: now,
+    });
+    if (!missGate.allowed) {
+      sendRateLimit429(
+        res,
+        'Too many room lookup attempts. Please wait a few minutes.',
+        missGate.retryAfterMs,
+      );
+      return false;
+    }
+    const readGate = await rateLimiter.consume({
+      bucketKey: `room-read:ip:${clientIp}`,
+      maxAttempts: roomMaxReadsPerWindow,
+      windowMs: roomLookupWindowMs,
+      nowMs: now,
+    });
+    if (!readGate.allowed) {
+      sendRateLimit429(
+        res,
+        'Too many room requests. Please wait a moment and try again.',
+        readGate.retryAfterMs,
+      );
+      return false;
+    }
+    if (requireHostCookie && !hasPlausibleRoomHostCookie(req)) {
+      await rateLimiter.consume({
+        bucketKey: `room-miss:ip:${clientIp}`,
+        maxAttempts: roomMaxMissesPerWindow,
+        windowMs: roomLookupWindowMs,
+        nowMs: now,
+      });
+      sendJson(res, 403, { error: 'Host authorization required.' });
+      return false;
+    }
+    return true;
+  }
+
+  async function recordRoomMiss(req, now) {
+    await rateLimiter.consume({
+      bucketKey: `room-miss:ip:${getClientIp(req)}`,
+      maxAttempts: roomMaxMissesPerWindow,
+      windowMs: roomLookupWindowMs,
+      nowMs: now,
+    });
   }
 
   function clearSupabaseCookieHeader(req) {
@@ -1123,6 +1151,9 @@ export function createAppHandler({
 
   return async (req, res) => {
     const pendingSetCookies = [];
+    if (req && res && !res.req) {
+      res.__crReq = req;
+    }
     try {
       const rawReqUrl = String(req.url || '/');
       if (rawReqUrl.length > MAX_URL_LENGTH) {
@@ -1218,17 +1249,7 @@ export function createAppHandler({
             buildSetCookieHeaderMap(account.setCookies),
           );
         }
-        if (
-          body.excludeIds !== undefined &&
-          (!Array.isArray(body.excludeIds) || body.excludeIds.some((id) => typeof id !== 'string'))
-        ) {
-          return sendJson(
-            res,
-            400,
-            { error: 'Invalid excludeIds array.' },
-            buildSetCookieHeaderMap(account.setCookies),
-          );
-        }
+        const callerExcluded = validateExcludeIds(body.excludeIds);
         validateSpinFilters(body.filters);
 
         if (!moodService.isConfigured()) {
@@ -1269,7 +1290,7 @@ export function createAppHandler({
         if (!aiAllowed) return;
 
         const { effectiveCatalog } = await getFreshRecommendationsContext(now);
-        const excluded = new Set(Array.isArray(body.excludeIds) ? body.excludeIds : []);
+        const excluded = new Set(callerExcluded);
         const { state } = await supabaseAuthManager.loadUserState(account.supabaseUser.id);
         for (const e of state.activeQueue || []) excluded.add(e.id);
         for (const e of state.archived || []) excluded.add(e.id);
@@ -1303,6 +1324,19 @@ export function createAppHandler({
 
       if (req.method === 'GET' && pathname === '/api/recommendations') {
         const now = Date.now();
+        const recsGate = await rateLimiter.consume({
+          bucketKey: `recs-read:ip:${getClientIp(req)}`,
+          maxAttempts: recommendationsMaxPerWindow,
+          windowMs: publicWindowMs,
+          nowMs: now,
+        });
+        if (!recsGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many recommendation list requests. Please wait a moment.',
+            recsGate.retryAfterMs,
+          );
+        }
         const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
         const { recState, meta } = await getFreshRecommendationsContext(now);
         const safeRecState = sanitizeRecommendationsStateForClient(recState);
@@ -2378,58 +2412,35 @@ export function createAppHandler({
         const rawCode = roomMatch[1];
         if (req.method === 'GET') {
           const now = Date.now();
-          const clientIp = getClientIp(req);
-          const missGate = await rateLimiter.check({
-            bucketKey: `room-miss:ip:${clientIp}`,
-            maxAttempts: roomMaxMissesPerWindow,
-            windowMs: roomLookupWindowMs,
-            nowMs: now,
-          });
-          if (!missGate.allowed) {
-            return sendRateLimit429(
-              res,
-              'Too many room lookup attempts. Please wait a few minutes.',
-              missGate.retryAfterMs,
-            );
-          }
-          const readGate = await rateLimiter.consume({
-            bucketKey: `room-read:ip:${clientIp}`,
-            maxAttempts: roomMaxReadsPerWindow,
-            windowMs: roomLookupWindowMs,
-            nowMs: now,
-          });
-          if (!readGate.allowed) {
-            return sendRateLimit429(
-              res,
-              'Too many room requests. Please wait a moment and try again.',
-              readGate.retryAfterMs,
-            );
-          }
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: false }))) return;
           const room = await roomManager.getRoom(rawCode, req);
           if (!room) {
-            await rateLimiter.consume({
-              bucketKey: `room-miss:ip:${clientIp}`,
-              maxAttempts: roomMaxMissesPerWindow,
-              windowMs: roomLookupWindowMs,
-              nowMs: now,
-            });
+            await recordRoomMiss(req, now);
             return sendJson(res, 404, { error: 'Watch room not found or expired.' });
           }
           return sendJson(res, 200, { room, serverNow: now });
         }
         if (req.method === 'DELETE') {
           const now = Date.now();
-          const { closed, clearedCookieHeader } = await roomManager.closeRoom({ rawCode, req });
-          return sendJson(
-            res,
-            200,
-            {
-              closed,
-              code: normalizeRoomCode(rawCode),
-              serverNow: now,
-            },
-            buildSetCookieHeaderMap(clearedCookieHeader),
-          );
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: true }))) return;
+          try {
+            const { closed, clearedCookieHeader } = await roomManager.closeRoom({ rawCode, req });
+            return sendJson(
+              res,
+              200,
+              {
+                closed,
+                code: normalizeRoomCode(rawCode),
+                serverNow: now,
+              },
+              buildSetCookieHeaderMap(clearedCookieHeader),
+            );
+          } catch (err) {
+            if (err?.statusCode === 403 || err?.statusCode === 404) {
+              await recordRoomMiss(req, now);
+            }
+            throw err;
+          }
         }
       }
 
@@ -2440,18 +2451,28 @@ export function createAppHandler({
 
         if (req.method === 'PATCH' && actionRoute === 'filters') {
           requireJsonContentType(req);
-          const body = await readJsonBody(req);
           const now = Date.now();
-          const room = await roomManager.updateRoomFilters({
-            rawCode,
-            req,
-            filters: normalizeRoomFiltersInput(body.filters),
-          });
-          return sendJson(res, 200, { room, serverNow: now });
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: true }))) return;
+          const body = await readJsonBody(req);
+          try {
+            const room = await roomManager.updateRoomFilters({
+              rawCode,
+              req,
+              filters: normalizeRoomFiltersInput(body.filters),
+            });
+            return sendJson(res, 200, { room, serverNow: now });
+          } catch (err) {
+            if (err?.statusCode === 403 || err?.statusCode === 404) {
+              await recordRoomMiss(req, now);
+            }
+            throw err;
+          }
         }
 
         if (req.method === 'POST' && actionRoute === 'spin') {
           requireJsonContentType(req);
+          const now = Date.now();
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: true }))) return;
           const body = await readJsonBody(req);
           if (body.filters !== undefined && !isPlainObject(body.filters)) {
             return sendJson(res, 400, { error: 'Invalid filters object.' });
@@ -2461,52 +2482,64 @@ export function createAppHandler({
             validateIdArray(body.sliceIds, 'sliceIds');
           }
           const sliceIds = Array.isArray(body.sliceIds) ? body.sliceIds : null;
-          const now = Date.now();
-          const { effectiveCatalog } = await getFreshRecommendationsContext(now);
-          const { room, spin } = await roomManager.spinRoom({
-            rawCode,
-            req,
-            filtersOverride: normalizeRoomFiltersInput(body.filters ?? null),
-            pickTitleFn: ({ filters: effectiveFilters }) => {
-              const mappedFilters = mapRoomFiltersToCatalogFilters(effectiveFilters);
-              let eligible = getEligiblePool(
-                effectiveCatalog,
-                mappedFilters,
-                new Set(callerExcluded),
-              );
-              if (sliceIds && sliceIds.length > 0) {
-                const sliceSet = new Set(sliceIds);
-                eligible = eligible.filter((item) => sliceSet.has(item.id));
-              }
-              if (eligible.length === 0) {
-                const err = new Error(getEmptySpinMessage(mappedFilters, effectiveCatalog));
-                err.statusCode = 400;
-                throw err;
-              }
-              const selected = eligible[crypto.randomInt(0, eligible.length)];
-              if (sliceIds && sliceIds.length > 0) {
+          let cachedCtx = null;
+          try {
+            const { room, spin } = await roomManager.spinRoom({
+              rawCode,
+              req,
+              filtersOverride: normalizeRoomFiltersInput(body.filters ?? null),
+              pickTitleFn: async ({ filters: effectiveFilters }) => {
+                if (!cachedCtx) {
+                  cachedCtx = await getFreshRecommendationsContext(now);
+                }
+                const { effectiveCatalog } = cachedCtx;
+                const mappedFilters = mapRoomFiltersToCatalogFilters(effectiveFilters);
+                let eligible = getEligiblePool(
+                  effectiveCatalog,
+                  mappedFilters,
+                  new Set(callerExcluded),
+                );
+                if (sliceIds && sliceIds.length > 0) {
+                  const sliceSet = new Set(sliceIds);
+                  eligible = eligible.filter((item) => sliceSet.has(item.id));
+                }
+                if (eligible.length === 0) {
+                  const err = new Error(getEmptySpinMessage(mappedFilters, effectiveCatalog));
+                  err.statusCode = 400;
+                  throw err;
+                }
+                const selected = eligible[crypto.randomInt(0, eligible.length)];
+                if (sliceIds && sliceIds.length > 0) {
+                  return {
+                    selected,
+                    winnerIndex: sliceIds.indexOf(selected.id),
+                    sliceIds,
+                  };
+                }
                 return {
                   selected,
-                  winnerIndex: sliceIds.indexOf(selected.id),
-                  sliceIds,
+                  winnerIndex: eligible.indexOf(selected),
                 };
-              }
-              return {
-                selected,
-                winnerIndex: eligible.indexOf(selected),
-              };
-            },
-          });
-          return sendJson(res, 200, {
-            room,
-            spin,
-            selected: spin.selected,
-            serverNow: now,
-          });
+              },
+            });
+            return sendJson(res, 200, {
+              room,
+              spin,
+              selected: spin.selected,
+              serverNow: now,
+            });
+          } catch (err) {
+            if (err?.statusCode === 403 || err?.statusCode === 404) {
+              await recordRoomMiss(req, now);
+            }
+            throw err;
+          }
         }
 
         if (req.method === 'POST' && actionRoute === 'knockout') {
           requireJsonContentType(req);
+          const now = Date.now();
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: true }))) return;
           const body = await readJsonBody(req);
           if (body.filters !== undefined && !isPlainObject(body.filters)) {
             return sendJson(res, 400, { error: 'Invalid filters object.' });
@@ -2515,7 +2548,6 @@ export function createAppHandler({
           if (body.contestantIds !== undefined && body.contestantIds !== null) {
             validateIdArray(body.contestantIds, 'contestantIds');
           }
-          const now = Date.now();
           let poolTitles = [];
           if (body.action === 'start') {
             const existingRoom = await roomManager.getRoom(rawCode, req);
@@ -2538,18 +2570,25 @@ export function createAppHandler({
               }
             }
           }
-          const room = await roomManager.updateKnockout({
-            rawCode,
-            req,
-            action: body.action,
-            poolTitles,
-            contestantIds: body.contestantIds ?? null,
-          });
-          return sendJson(res, 200, {
-            room,
-            knockout: room.knockout,
-            serverNow: now,
-          });
+          try {
+            const room = await roomManager.updateKnockout({
+              rawCode,
+              req,
+              action: body.action,
+              poolTitles,
+              contestantIds: body.contestantIds ?? null,
+            });
+            return sendJson(res, 200, {
+              room,
+              knockout: room.knockout,
+              serverNow: now,
+            });
+          } catch (err) {
+            if (err?.statusCode === 403 || err?.statusCode === 404) {
+              await recordRoomMiss(req, now);
+            }
+            throw err;
+          }
         }
       }
 

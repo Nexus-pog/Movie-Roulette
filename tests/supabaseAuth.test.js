@@ -960,4 +960,46 @@ describe('supabaseAuth manager & encrypted cr_sb_auth cookies', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('locks redirectTo to configured ALLOWED_ORIGINS even with forged X-Forwarded-Host and fails closed on hostless requests', async () => {
+    const { client } = createMockSupabaseClient();
+    const { storage } = createMockStorage();
+    const strictAuth = createSupabaseAuthManager({
+      supabaseClient: client,
+      storage,
+      allowedRedirectOrigins: ['https://app.example.com'],
+      deriveRequestOrigin: (req) => {
+        const h = req?.headers?.['x-forwarded-host'] || req?.headers?.host;
+        return h ? `https://${h}` : '';
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        strictAuth.signUp({
+          email: 'user@example.com',
+          password: 'password123',
+          redirectTo: 'https://attacker.example/steal',
+          req: { headers: { 'x-forwarded-host': 'attacker.example', host: 'attacker.example' } },
+        }),
+      (err) => err && err.statusCode === 400,
+    );
+
+    // Without allowedRedirectOrigins, a hostless HTTP/1.0 request cannot authorize an external https:// redirectTo
+    const unconfiguredAuth = createSupabaseAuthManager({
+      supabaseClient: client,
+      storage,
+      deriveRequestOrigin: () => '',
+    });
+    await assert.rejects(
+      () =>
+        unconfiguredAuth.signUp({
+          email: 'user@example.com',
+          password: 'password123',
+          redirectTo: 'https://attacker.example/steal',
+          req: { headers: {} },
+        }),
+      (err) => err && err.statusCode === 400,
+    );
+  });
 });

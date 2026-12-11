@@ -368,8 +368,9 @@
   let hostKnockoutPending = false;
   let roomReconcilePromise = null;
   let roomReconcileQueued = false;
-  let pendingBroadcastKnockoutAction = null;
   let pendingBroadcastAnimate = false;
+  let roomBroadcastDeferredTimer = null;
+  const roomBroadcastTimestamps = [];
   const roomCancelledSpinIds = new Set();
   let mutationInFlight = false;
   let expirySyncInFlight = false;
@@ -3537,6 +3538,10 @@
   }
 
   function teardownRoomRealtime() {
+    if (roomBroadcastDeferredTimer !== null) {
+      clearTimeout(roomBroadcastDeferredTimer);
+      roomBroadcastDeferredTimer = null;
+    }
     if (roomRealtimeClient) {
       try {
         roomRealtimeClient.close();
@@ -3591,7 +3596,7 @@
     roomActiveAnimatingKnockoutKey = null;
     roomCancelledSpinIds.clear();
     roomReconcileQueued = false;
-    pendingBroadcastKnockoutAction = null;
+    roomBroadcastTimestamps.length = 0;
     pendingBroadcastAnimate = false;
     spinInFlight = false;
     pendingFilterRedraw = false;
@@ -3827,30 +3832,40 @@
     try {
       const data = await apiJson(`/api/rooms/${encodeURIComponent(code)}`, { method: 'GET' });
       if (!data?.room || !activeRoom || activeRoom.code !== code || roomSessionEpoch !== startEpoch) return;
-      const koAction = pendingBroadcastKnockoutAction;
       const animateKo = pendingBroadcastAnimate;
-      pendingBroadcastKnockoutAction = null;
       pendingBroadcastAnimate = false;
 
       const prevFiltersJson = JSON.stringify(activeRoom.filters || {});
+      const prevKoKey = roomLastKnockoutKey;
       activeRoom = { ...data.room, isHost: Boolean(data.room.isHost) };
       if (!activeRoom.isHost && JSON.stringify(activeRoom.filters || {}) !== prevFiltersJson) {
         applyRoomFiltersToLocalState(activeRoom.filters);
         renderPoolAndWheel(false);
         applyRoomControlLocks();
       }
-      if (shouldReplayActiveSpin(activeRoom)) {
+      if (!activeRoom.knockout && prevKoKey && prevKoKey !== 'none' && !spinInFlight && !wheel.isSpinning()) {
+        await applyRoomKnockoutUpdate(null, { action: 'reset', animate: false });
+      }
+      const nextSpin = activeRoom.activeSpin;
+      const nextSpinKey = nextSpin ? (nextSpin.spinId || `${nextSpin.id}:${nextSpin.startedAt || ''}`) : '';
+      const spinNeedsReplay =
+        shouldReplayActiveSpin(activeRoom) &&
+        Boolean(nextSpinKey) &&
+        nextSpinKey !== roomLastSettledSpinId &&
+        nextSpinKey !== roomActiveAnimatingSpinId &&
+        !roomCancelledSpinIds.has(nextSpinKey);
+      if (spinNeedsReplay) {
         void settleRoomSpin(activeRoom.activeSpin, { animate: true });
-      } else if (!spinInFlight && !wheel.isSpinning()) {
-        if (activeRoom.knockout) {
-          const resolvedKoAction =
-            koAction || (animateKo ? (activeRoom.knockout.lastEliminated ? 'round' : 'start') : 'sync');
+      } else if (!spinInFlight && !wheel.isSpinning() && activeRoom.knockout) {
+        const nextKoKey = getKnockoutSettlementKey(activeRoom.knockout);
+        if (nextKoKey !== prevKoKey) {
+          const inferredAction = animateKo
+            ? (activeRoom.knockout.lastEliminated ? 'round' : 'start')
+            : 'sync';
           void applyRoomKnockoutUpdate(activeRoom.knockout, {
-            action: resolvedKoAction,
-            animate: animateKo && resolvedKoAction !== 'sync',
+            action: inferredAction,
+            animate: animateKo && inferredAction !== 'start' && inferredAction !== 'sync',
           });
-        } else if (roomLastKnockoutKey && roomLastKnockoutKey !== 'none') {
-          void applyRoomKnockoutUpdate(null, { action: 'reset', animate: false });
         }
       }
       if (activeRoom?.code === code && roomSessionEpoch === startEpoch) {
@@ -3869,9 +3884,8 @@
     }
   }
 
-  function reconcileRoomStateFromServer(code, { knockoutAction = null, animateKnockout = false } = {}) {
+  function reconcileRoomStateFromServer(code, { animateKnockout = false } = {}) {
     if (!apiAvailable || !activeRoom || activeRoom.code !== code) return Promise.resolve();
-    if (knockoutAction) pendingBroadcastKnockoutAction = knockoutAction;
     if (animateKnockout) pendingBroadcastAnimate = true;
 
     if (roomReconcilePromise) {
@@ -3898,33 +3912,54 @@
     return roomReconcilePromise;
   }
 
+  function scheduleBroadcastReconcile(code, { animateKnockout = false } = {}) {
+    if (!apiAvailable || !activeRoom || activeRoom.code !== code) return;
+    if (animateKnockout) pendingBroadcastAnimate = true;
+    const now = Date.now();
+    while (roomBroadcastTimestamps.length > 0 && now - roomBroadcastTimestamps[0] > 2000) {
+      roomBroadcastTimestamps.shift();
+    }
+    if (roomBroadcastTimestamps.length < 6) {
+      roomBroadcastTimestamps.push(now);
+      reconcileRoomStateFromServer(code, { animateKnockout });
+      return;
+    }
+    if (roomBroadcastDeferredTimer === null) {
+      const startEpoch = roomSessionEpoch;
+      roomBroadcastDeferredTimer = setTimeout(() => {
+        roomBroadcastDeferredTimer = null;
+        if (activeRoom?.code === code && roomSessionEpoch === startEpoch) {
+          roomBroadcastTimestamps.push(Date.now());
+          reconcileRoomStateFromServer(code);
+        }
+      }, 450);
+    }
+  }
+
   function handleRoomBroadcast(eventName, payload) {
     if (!activeRoom) return;
     if (payload?.code && payload.code !== activeRoom.code) return;
 
     if (eventName === 'room_closed') {
-      reconcileRoomStateFromServer(activeRoom.code);
+      scheduleBroadcastReconcile(activeRoom.code);
       return;
     }
 
     if (eventName === 'filters_updated') {
       if (activeRoom.isHost) return;
-      reconcileRoomStateFromServer(activeRoom.code);
+      scheduleBroadcastReconcile(activeRoom.code);
       return;
     }
 
     if (eventName === 'spin_started') {
       if (hostSpinPending) return;
-      reconcileRoomStateFromServer(activeRoom.code);
+      scheduleBroadcastReconcile(activeRoom.code);
       return;
     }
 
     if (eventName === 'knockout_updated') {
       if (hostKnockoutPending || (activeRoom.isHost && payload?.action !== 'sync')) return;
-      reconcileRoomStateFromServer(activeRoom.code, {
-        knockoutAction: typeof payload?.action === 'string' ? payload.action : null,
-        animateKnockout: true,
-      });
+      scheduleBroadcastReconcile(activeRoom.code, { animateKnockout: true });
     }
   }
 
@@ -3943,10 +3978,7 @@
       }
       const fallbackName = room.isHost
         ? room.hostName || 'Host'
-        : roomDisplayName ||
-          (sessionState.authenticated
-            ? sessionState.supabaseUser?.email?.split('@')[0] || sessionState.session?.id || 'Guest'
-            : 'Guest');
+        : roomDisplayName || 'Guest';
       let hasJoinedOnce = false;
       roomRealtimeClient = global.CR.realtime.createRoomRealtimeClient({
         wsUrl: publicConfig.realtimeWsUrl,

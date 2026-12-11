@@ -355,7 +355,7 @@ export function checkRecommendationDuplicate(candidate, recState, baseCatalog) {
     return {
       kind: 'pending',
       message: `Already waiting in Pending batch (recommended by ${pendingMatch.recommendedBy}).`,
-      match: pendingMatch,
+      match: sanitizeRecommendationForClient(pendingMatch, false),
     };
   }
 
@@ -364,7 +364,7 @@ export function checkRecommendationDuplicate(candidate, recState, baseCatalog) {
     return {
       kind: 'active',
       message: `Already active in Friend Recommendations (recommended by ${activeMatch.recommendedBy}).`,
-      match: activeMatch,
+      match: sanitizeRecommendationForClient(activeMatch, true),
     };
   }
 
@@ -375,7 +375,7 @@ export function checkRecommendationDuplicate(candidate, recState, baseCatalog) {
       return {
         kind: 'active',
         message: `Already active in Friend Recommendations (recommended by ${activeByCatalog.recommendedBy}).`,
-        match: activeByCatalog,
+        match: sanitizeRecommendationForClient(activeByCatalog, true),
       };
     }
 
@@ -386,7 +386,7 @@ export function checkRecommendationDuplicate(candidate, recState, baseCatalog) {
       return {
         kind: 'pending',
         message: `Already waiting in Pending batch (recommended by ${pendingByCatalog.recommendedBy}).`,
-        match: pendingByCatalog,
+        match: sanitizeRecommendationForClient(pendingByCatalog, false),
       };
     }
 

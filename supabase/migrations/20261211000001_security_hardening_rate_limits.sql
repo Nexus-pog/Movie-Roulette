@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS public.rate_limits (
   bucket_key text PRIMARY KEY,
   count integer NOT NULL DEFAULT 0,
   reset_at timestamptz NOT NULL,
-  updated_at timestamptz NOT NULL DEFAULT timezone('utc', now())
+  updated_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS rate_limits_reset_at_idx
@@ -42,7 +42,7 @@ DECLARE
   v_key text := COALESCE(NULLIF(btrim(p_bucket_key), ''), 'default');
   v_limit integer := GREATEST(1, COALESCE(p_max_attempts, 10));
   v_window_ms bigint := GREATEST(1000::bigint, COALESCE(p_window_ms, 60000::bigint));
-  v_now timestamptz := timezone('utc', now());
+  v_now timestamptz := now();
   v_next_reset timestamptz := v_now + ((v_window_ms::double precision / 1000.0) * interval '1 second');
   v_count integer := 0;
   v_reset_at timestamptz := v_next_reset;
@@ -54,17 +54,38 @@ BEGIN
     RETURN;
   END IF;
 
-  INSERT INTO public.rate_limits (bucket_key, count, reset_at)
-  VALUES (v_key, 0, v_next_reset)
-  ON CONFLICT (bucket_key) DO NOTHING;
-
   SELECT rl.count, rl.reset_at
     INTO v_count, v_reset_at
     FROM public.rate_limits AS rl
    WHERE rl.bucket_key = v_key
    FOR UPDATE;
 
+  IF NOT FOUND THEN
+    IF NOT COALESCE(p_consume, true) THEN
+      RETURN QUERY SELECT true, 0, v_limit, 0::bigint;
+      RETURN;
+    END IF;
+
+    LOOP
+      INSERT INTO public.rate_limits (bucket_key, count, reset_at)
+      VALUES (v_key, 0, v_next_reset)
+      ON CONFLICT (bucket_key) DO NOTHING;
+
+      SELECT rl.count, rl.reset_at
+        INTO v_count, v_reset_at
+        FROM public.rate_limits AS rl
+       WHERE rl.bucket_key = v_key
+       FOR UPDATE;
+
+      EXIT WHEN FOUND;
+    END LOOP;
+  END IF;
+
   IF v_reset_at IS NULL OR v_reset_at <= v_now THEN
+    IF NOT COALESCE(p_consume, true) THEN
+      RETURN QUERY SELECT true, 0, v_limit, 0::bigint;
+      RETURN;
+    END IF;
     v_count := 0;
     v_reset_at := v_next_reset;
     UPDATE public.rate_limits
@@ -97,7 +118,9 @@ BEGIN
        SELECT rl_old.bucket_key
          FROM public.rate_limits AS rl_old
         WHERE rl_old.reset_at <= v_now
+        ORDER BY rl_old.reset_at ASC
         LIMIT 50
+        FOR UPDATE SKIP LOCKED
      );
   END IF;
 

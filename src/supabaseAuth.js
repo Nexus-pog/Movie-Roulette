@@ -127,21 +127,27 @@ function validateRedirectTo(rawRedirect, req, allowedOrigins = [], deriveRequest
       }
     }
   }
-  if (typeof deriveRequestOrigin === 'function' && req) {
-    const reqOrigin = deriveRequestOrigin(req);
-    if (reqOrigin) allowedSet.add(reqOrigin);
-  } else if (req?.headers?.host) {
-    const host = String(req.headers.host).trim();
-    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https'
-      ? 'https'
-      : 'http';
-    if (host) {
-      try {
-        allowedSet.add(new URL(`${proto}://${host}`).origin);
-      } catch {
-        // Ignore malformed host header
+  if (allowedSet.size === 0 && req) {
+    let reqOrigin = '';
+    if (typeof deriveRequestOrigin === 'function') {
+      reqOrigin = deriveRequestOrigin(req);
+    } else if (req?.headers?.host) {
+      const host = String(req.headers.host).trim();
+      const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https'
+        ? 'https'
+        : 'http';
+      if (host) {
+        try {
+          reqOrigin = new URL(`${proto}://${host}`).origin;
+        } catch {
+          reqOrigin = '';
+        }
       }
     }
+    if (!reqOrigin) {
+      throw createHttpError(400, 'Redirect URL origin could not be verified.');
+    }
+    allowedSet.add(reqOrigin);
   }
 
   if (allowedSet.size > 0 && !allowedSet.has(parsed.origin)) {

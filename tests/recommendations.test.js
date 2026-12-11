@@ -416,5 +416,27 @@ describe('Wave 1 recommendations polish and voting', () => {
     assert.equal(sanitizedState.retired, undefined);
     assert.equal(sanitizedState.active[0].voters, undefined);
     assert.equal(sanitizedState.active[0].voterIds, undefined);
+
+    // checkRecommendationDuplicate strips voters, voterIds, and submittedByUserId from pending & active match
+    const pendingDup = checkRecommendationDuplicate(
+      { title: 'Verified Dedupe Film', year: '2024' },
+      dupPastCap.state,
+      baseCatalog,
+    );
+    assert.equal(pendingDup.kind, 'pending');
+    assert.equal(pendingDup.match.votes, 23);
+    assert.equal(pendingDup.match.voters, undefined);
+    assert.equal(pendingDup.match.voterIds, undefined);
+    assert.equal(pendingDup.match.submittedByUserId, undefined);
+
+    const activeDup = checkRecommendationDuplicate(
+      { title: 'Verified Dedupe Film', year: '2024' },
+      dupActive.state,
+      baseCatalog,
+    );
+    assert.equal(activeDup.kind, 'active');
+    assert.equal(activeDup.match.voters, undefined);
+    assert.equal(activeDup.match.voterIds, undefined);
+    assert.equal(activeDup.match.submittedByUserId, undefined);
   });
 });

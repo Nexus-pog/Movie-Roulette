@@ -3165,4 +3165,160 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
     assert.ok(apiRule);
     assert.ok(apiRule.headers.some((h) => h.key.toLowerCase() === 'x-robots-tag' && h.value === 'noindex, nofollow'));
   });
+
+  it('closes duplicateStatus PII leak, Watch Room oracle/rate-limits, mood excludeIds cap, pre-parsed body cap, /api/health prod minimization, and DELETE CSRF', async () => {
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+      geminiAutofillService: {
+        isConfigured: () => true,
+        autofillTitle: async () => ({
+          available: true,
+          found: true,
+          failed: false,
+          reason: null,
+          draft: { title: 'Duplicate Leak Check', year: '2025', language: 'English', type: 'movie', tier: 'underrated', synopsis: 'Desc.' },
+        }),
+      },
+      publicRateLimit: { catalogMax: 20, whereToWatchMax: 20, statelessSpinMax: 20, recommendationsMax: 2, windowMs: 60_000 },
+      roomLookupRateLimit: { maxMisses: 2, maxReads: 10, windowMs: 60_000 },
+    });
+
+    const alice = mock.seedUser({ email: 'audit-alice@example.com', password: 'strong-password-1' });
+    const comp = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: alice.accessToken, refreshToken: alice.refreshToken, expiresIn: 3600 }),
+    });
+    const sbCookie = extractCookiePair(comp.headers.getSetCookie(), 'cr_sb_auth');
+
+    // 1. Seed a recommendation, then verify check-duplicate & autofill strip voters/voterIds/submittedByUserId
+    const postRec = await fetch(`${base}/api/recommendations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
+      body: JSON.stringify({
+        title: 'Duplicate Leak Check',
+        year: '2025',
+        synopsis: 'Testing duplicate match sanitization.',
+        recommendedBy: 'Alice',
+      }),
+    });
+    assert.equal(postRec.status, 201);
+
+    const dupRes = await fetch(`${base}/api/recommendations/check-duplicate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
+      body: JSON.stringify({ title: 'Duplicate Leak Check', year: '2025' }),
+    });
+    assert.equal(dupRes.status, 200);
+    const dupBody = await dupRes.json();
+    assert.equal(dupBody.duplicateStatus.kind, 'pending');
+    assert.equal(dupBody.duplicateStatus.match.voters, undefined);
+    assert.equal(dupBody.duplicateStatus.match.voterIds, undefined);
+    assert.equal(dupBody.duplicateStatus.match.submittedByUserId, undefined);
+
+    const afDupRes = await fetch(`${base}/api/recommendations/autofill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
+      body: JSON.stringify({ title: 'Duplicate Leak Check' }),
+    });
+    assert.equal(afDupRes.status, 200);
+    const afDupBody = await afDupRes.json();
+    assert.equal(afDupBody.duplicateStatus.match.voters, undefined);
+    assert.equal(afDupBody.duplicateStatus.match.voterIds, undefined);
+    assert.equal(afDupBody.duplicateStatus.match.submittedByUserId, undefined);
+
+    // 2. GET /api/recommendations enforces IP rate limit
+    assert.equal((await fetch(`${base}/api/recommendations`)).status, 200);
+    assert.equal((await fetch(`${base}/api/recommendations`)).status, 200);
+    assert.equal((await fetch(`${base}/api/recommendations`)).status, 429);
+
+    // 3. POST /api/mood-wheel rejects >1000 excludeIds with 400
+    const tooManyIds = Array.from({ length: 1001 }, (_, i) => `id-${i}`);
+    const moodCapRes = await fetch(`${base}/api/mood-wheel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
+      body: JSON.stringify({ mood: 'sci-fi mystery', excludeIds: tooManyIds }),
+    });
+    assert.equal(moodCapRes.status, 400);
+
+    // 4. Missing cr_room_host cookie returns 403 even on nonexistent code (closing 404/403 oracle) and rate-limits misses -> 429;
+    // DELETE also blocks cross-origin CSRF
+    const csrfDel = await fetch(`${base}/api/rooms/NONEX1`, {
+      method: 'DELETE',
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(csrfDel.status, 403);
+
+    const emptyOriginPost = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: '' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(emptyOriginPost.status, 403);
+
+    assert.equal((await fetch(`${base}/api/rooms/NOPE01`, { method: 'DELETE' })).status, 403);
+    assert.equal(
+      (await fetch(`${base}/api/rooms/NOPE02/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })).status,
+      403,
+    );
+    assert.equal((await fetch(`${base}/api/rooms/NOPE03`, { method: 'DELETE' })).status, 429);
+
+    // 5. GET /api/health omits storageBackend in NODE_ENV=production
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const prodHealth = await (await fetch(`${base}/api/health`)).json();
+      assert.equal(prodHealth.ok, true);
+      assert.equal('storageBackend' in prodHealth, false);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // 6. Pre-parsed string req.body exceeding 64KB returns 413 in runtime handler
+    const prevEnv = {
+      SUPABASE_URL: process.env.SUPABASE_URL,
+      SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY,
+      SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY,
+    };
+    process.env.SUPABASE_URL = mock.url;
+    process.env.SUPABASE_SECRET_KEY = mock.secretKey;
+    process.env.SUPABASE_PUBLISHABLE_KEY = mock.publishableKey;
+    try {
+      const { createRuntimeHandler } = await import('../src/server.js');
+      const rtHandler = createRuntimeHandler();
+      const bigStringBody = JSON.stringify({ stateless: true, pad: 'a'.repeat(70 * 1024) });
+      const bigRes = await new Promise((resolve) => {
+        let status = 200;
+        const res = {
+          headersSent: false,
+          writeHead(code) { status = code; res.headersSent = true; },
+          end(body = '') { resolve({ status, body: String(body) }); },
+        };
+        rtHandler(
+          {
+            method: 'POST',
+            url: '/api/spin',
+            headers: { 'content-type': 'application/json' },
+            readableEnded: true,
+            body: bigStringBody,
+          },
+          res,
+        );
+      });
+      assert.equal(bigRes.status, 413);
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

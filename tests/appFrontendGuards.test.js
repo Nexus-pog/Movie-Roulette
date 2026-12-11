@@ -2323,4 +2323,91 @@ describe('public/app.js frontend guards', () => {
     assert.equal(sessRouter.fetchCalls.some((c) => c.url === '/api/supabase-auth/signup'), false);
     assert.match(sessHarness.byId.get('session-feedback').textContent, /8/);
   });
+
+  it('resets Guest Knockout state even when room has previously settled activeSpin, hides private IDs/emails in Presence, and ignores peer host flags', async () => {
+    const items = [
+      { id: '001', title: 'KO Alpha', year: '2020', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Sci-Fi', synopsis: 'A.' },
+      { id: '002', title: 'KO Beta', year: '2021', language: 'English', type: 'movie', tier: 'essential', subcategory: 'Sci-Fi', synopsis: 'B.' },
+    ];
+    const MockWS = createMockWebSocketClass();
+    let truthRoom = {
+      code: 'R3S3T1',
+      hostName: 'Director',
+      topic: 'cr-room-r3s3t1-live',
+      filters: { pool: 'all', types: ['movie'], tiers: ['underrated', 'essential'], subcategory: 'all', decade: 'all', language: 'all', search: '', recommendedOnly: false, wheelMode: 'sample', wheelScope: 'all' },
+      activeSpin: { spinId: 'spin-old', id: '001', selected: items[0], winnerIndex: 0, sliceIds: ['001', '002'], startedAt: 1000 },
+      knockout: null,
+      version: 1,
+      createdAt: 500,
+      expiresAt: Date.now() + 86_400_000,
+      isHost: false,
+    };
+
+    const guestRouter = createSupabaseApiRouter({
+      items,
+      initialAuthState: { authenticated: true, email: 'privateviewer@example.com', region: 'US', activeQueue: [], archived: [] },
+      onCustomRoute: async ({ url }) => {
+        if (url === '/api/rooms/R3S3T1') {
+          return { ok: true, status: 200, json: async () => ({ room: truthRoom, serverNow: Date.now() }) };
+        }
+        return null;
+      },
+    });
+
+    const guestHarness = bootApp({
+      initialLocationSearch: '?room=R3S3T1',
+      WebSocketImpl: MockWS,
+      onFetch: guestRouter.handler,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Close the initial activeSpin winner modal so activeSpin is settled
+    assert.equal(guestHarness.byId.get('winner-modal').open, true);
+    await guestHarness.byId.get('winner-close-btn').dispatch('click');
+    const spinsAfterSettle = guestHarness.getSpinCalls();
+
+    const ws = MockWS.instances[0];
+    ws.triggerOpen();
+    const join = ws.sentFrames.find((f) => f.event === 'phx_join');
+    ws.triggerMessage({ topic: join.topic, event: 'phx_reply', ref: join.ref, payload: { status: 'ok', response: {} } });
+
+    // 1. Unnamed signed-in viewer defaults Presence name to 'Guest' (never email local-part)
+    // and peer-supplied isHost:true/role:'host' in presence_state does NOT display '(Host)' badge
+    const trackFrame = ws.sentFrames.find((f) => f.event === 'presence' && f.payload?.event === 'track');
+    assert.ok(trackFrame);
+    assert.equal(trackFrame.payload.payload.name, 'Guest');
+    assert.equal(String(trackFrame.payload.payload.name).includes('privateviewer'), false);
+
+    ws.triggerMessage({
+      topic: join.topic,
+      event: 'presence_state',
+      payload: {
+        spoofPeer: { metas: [{ phx_ref: 's1', name: 'ViewerAttacker', isHost: true, role: 'host' }] },
+      },
+    });
+    assert.equal(guestHarness.byId.get('room-modal-members-list').children[0].textContent, 'ViewerAttacker');
+
+    // 2. Host starts Knockout -> Guest enters Contact Sheet -> Host resets Knockout (knockout: null while older activeSpin remains)
+    // -> Guest must exit Contact Sheet back to normal wheel WITHOUT replaying spin-old
+    const koStart = { status: 'active', round: 0, order: items, pool: items, eliminated: [], eliminatedIds: [], champion: null, championId: null, updatedAt: 2000 };
+    truthRoom = { ...truthRoom, version: 2, knockout: koStart };
+    ws.triggerMessage({
+      topic: join.topic,
+      event: 'broadcast',
+      payload: { type: 'broadcast', event: 'knockout_updated', payload: { code: 'R3S3T1', action: 'start', knockout: koStart } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(guestHarness.getLastStageView().view, 'contact');
+
+    truthRoom = { ...truthRoom, version: 3, knockout: null };
+    ws.triggerMessage({
+      topic: join.topic,
+      event: 'broadcast',
+      payload: { type: 'broadcast', event: 'knockout_updated', payload: { code: 'R3S3T1', action: 'reset', knockout: null } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(guestHarness.getLastStageView().view, 'filmstrip');
+    assert.equal(guestHarness.getSpinCalls(), spinsAfterSettle);
+  });
 });
