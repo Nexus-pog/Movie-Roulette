@@ -5,6 +5,7 @@ import { parseStateObject } from './state.js';
 import { parseRecommendationsObject } from './recommendations.js';
 import { createSupabaseClient } from './supabaseClient.js';
 import { normalizeRegion } from './watchProviders.js';
+import { createMemoryRateLimiter } from './rateLimiter.js';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_KEY_PREFIX = 'cinema-roulette:';
@@ -24,6 +25,39 @@ const CAS_LUA_SCRIPT = [
   '  return 1',
   'end',
   'return 0',
+].join('\n');
+
+const RATE_LIMIT_LUA_SCRIPT = [
+  "local key = KEYS[1]",
+  "local maxAttempts = tonumber(ARGV[1])",
+  "local windowMs = tonumber(ARGV[2])",
+  "local consume = tonumber(ARGV[3])",
+  "local reset = tonumber(ARGV[4])",
+  "if reset == 1 then",
+  "  redis.call('DEL', key)",
+  "  return { 1, 0, maxAttempts, 0 }",
+  "end",
+  "local current = tonumber(redis.call('GET', key) or '0')",
+  "local ttl = redis.call('PTTL', key)",
+  "if ttl < 0 then",
+  "  current = 0",
+  "end",
+  "if current >= maxAttempts then",
+  "  local retryMs = ttl > 0 and ttl or windowMs",
+  "  if retryMs < 1000 then retryMs = 1000 end",
+  "  return { 0, current, 0, retryMs }",
+  "end",
+  "if consume == 1 then",
+  "  if current == 0 or ttl < 0 then",
+  "    redis.call('SET', key, '1', 'PX', windowMs)",
+  "    current = 1",
+  "  else",
+  "    current = redis.call('INCR', key)",
+  "  end",
+  "end",
+  "local remaining = maxAttempts - current",
+  "if remaining < 0 then remaining = 0 end",
+  "return { 1, current, remaining, 0 }",
 ].join('\n');
 
 function storageError(message, statusCode = 503) {
@@ -288,6 +322,8 @@ const unsupportedWatchlistMethods = {
 
 function createSupabaseTransport({ client, keyPrefix }) {
   const prefix = typeof keyPrefix === 'string' && keyPrefix.trim() ? keyPrefix.trim() : DEFAULT_KEY_PREFIX;
+  const fallbackLimiter = createMemoryRateLimiter();
+  let missingRpcWarned = false;
 
   async function insertIgnoreDuplicates(table, payload, onConflict) {
     try {
@@ -621,6 +657,59 @@ function createSupabaseTransport({ client, keyPrefix }) {
         },
       });
     },
+    async consumeRateLimit({
+      bucketKey,
+      maxAttempts = 10,
+      windowMs = 60_000,
+      consume = true,
+      reset = false,
+      nowMs = Date.now(),
+    } = {}) {
+      const cleanKey = typeof bucketKey === 'string' && bucketKey.trim() ? bucketKey.trim() : 'default';
+      const limit = Number.isFinite(maxAttempts) && maxAttempts >= 1 ? Math.floor(maxAttempts) : 10;
+      const duration = Number.isFinite(windowMs) && windowMs >= 1000 ? Math.floor(windowMs) : 60_000;
+      try {
+        const rows = await client.restRpc('consume_rate_limit', {
+          p_bucket_key: `${prefix}rl:${cleanKey}`,
+          p_max_attempts: limit,
+          p_window_ms: duration,
+          p_consume: Boolean(consume),
+          p_reset: Boolean(reset),
+        });
+        const row = Array.isArray(rows) ? rows[0] : rows;
+        if (!row || typeof row !== 'object') {
+          throw storageError('Invalid Supabase rate-limit response.', 503);
+        }
+        return {
+          allowed: Boolean(row.allowed),
+          count: Number.isFinite(Number(row.current_count)) ? Number(row.current_count) : 0,
+          remaining: Number.isFinite(Number(row.remaining)) ? Number(row.remaining) : 0,
+          retryAfterMs: Number.isFinite(Number(row.retry_after_ms)) ? Number(row.retry_after_ms) : 0,
+        };
+      } catch (err) {
+        const isMissingRpc =
+          err &&
+          (err.code === 'PGRST202' ||
+            (err.statusCode === 404 && /consume_rate_limit|function/i.test(err.message || '')));
+        if (isMissingRpc) {
+          if (!missingRpcWarned) {
+            missingRpcWarned = true;
+            console.error(
+              '[rate-limit] Supabase consume_rate_limit RPC is missing; apply migration 20261211000001_security_hardening_rate_limits.sql. Falling back to process-local rate limit.',
+            );
+          }
+          return fallbackLimiter.consume({
+            bucketKey: cleanKey,
+            maxAttempts: limit,
+            windowMs: duration,
+            consume,
+            reset,
+            nowMs,
+          });
+        }
+        throw err;
+      }
+    },
   };
 }
 
@@ -793,10 +882,39 @@ function createUpstashTransport({ url, token, keyPrefix, fetchImpl, timeoutMs })
       }
       throw storageError('Cloud persistence conflict — please retry.', 503);
     },
+    async consumeRateLimit({
+      bucketKey,
+      maxAttempts = 10,
+      windowMs = 60_000,
+      consume = true,
+      reset = false,
+    } = {}) {
+      const cleanKey = typeof bucketKey === 'string' && bucketKey.trim() ? bucketKey.trim() : 'default';
+      const limit = Number.isFinite(maxAttempts) && maxAttempts >= 1 ? Math.floor(maxAttempts) : 10;
+      const duration = Number.isFinite(windowMs) && windowMs >= 1000 ? Math.floor(windowMs) : 60_000;
+      const res = await runCommand([
+        'EVAL',
+        RATE_LIMIT_LUA_SCRIPT,
+        1,
+        `${prefix}rl:${cleanKey}`,
+        limit,
+        duration,
+        consume ? 1 : 0,
+        reset ? 1 : 0,
+      ]);
+      const arr = Array.isArray(res) ? res : [1, 0, limit, 0];
+      return {
+        allowed: Number(arr[0]) === 1 || arr[0] === true,
+        count: Number(arr[1]) || 0,
+        remaining: Number(arr[2]) || 0,
+        retryAfterMs: Number(arr[3]) || 0,
+      };
+    },
   };
 }
 
 function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
+  const memoryLimiter = createMemoryRateLimiter();
   const resolvedStatePath = statePath ? path.resolve(statePath) : path.resolve('state.json');
   const resolvedRecPath = recommendationsPath
     ? path.resolve(recommendationsPath)
@@ -1010,6 +1128,9 @@ function createFsTransport({ statePath, recommendationsPath, sessionsDir }) {
         await writeFileAtomic(filePath, JSON.stringify(result.room, null, 2), 0o600);
         return result;
       });
+    },
+    async consumeRateLimit(opts = {}) {
+      return memoryLimiter.consume(opts);
     },
   };
 }

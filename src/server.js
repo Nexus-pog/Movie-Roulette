@@ -30,13 +30,13 @@ import {
   voteRecommendation,
   buildEffectiveCatalog,
   buildRecommendationsMeta,
+  sanitizeRecommendationForClient,
+  sanitizeRecommendationsStateForClient,
   VALID_TYPES,
 } from './recommendations.js';
-import {
-  createAutofillRateLimiter,
-  createGeminiAutofillService,
-} from './geminiAutofill.js';
+import { createGeminiAutofillService } from './geminiAutofill.js';
 import { createGeminiMoodService } from './geminiMood.js';
+import { createDistributedRateLimiter } from './rateLimiter.js';
 import { createSupabaseClient } from './supabaseClient.js';
 import {
   COOKIE_NAME as SB_COOKIE_NAME,
@@ -52,12 +52,18 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
   '.ttf': 'font/ttf',
 };
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_URL_LENGTH = 2048;
+const MAX_ID_ARRAY_LEN = 1000;
+const MAX_JSON_DEPTH = 24;
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const VALID_DECADES = new Set(['all', 'pre90s', '90s', '00s', '10s', '20s']);
 const VALID_LANGUAGES = new Set(['all', 'english', 'subtitled']);
 
@@ -133,10 +139,17 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy':
+    'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'X-Permitted-Cross-Domain-Policies': 'none',
 };
 
+const HSTS_HEADER = 'max-age=63072000; includeSubDomains';
+
 const STATIC_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://image.tmdb.org; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://image.tmdb.org; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
 /**
  * Build the response Content-Security-Policy header, dynamically appending the configured
@@ -176,10 +189,14 @@ function buildSetCookieHeaderMap(...cookieHeaders) {
 
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
+  const secureReq = res?.req || res?.__crReq;
+  const hsts = secureReq && isSecureRequest(secureReq) ? { 'Strict-Transport-Security': HSTS_HEADER } : {};
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Robots-Tag': 'noindex, nofollow',
     ...SECURITY_HEADERS,
+    ...hsts,
     ...extraHeaders,
   });
   res.end(body);
@@ -197,21 +214,140 @@ function shouldTrustProxy() {
 function isSecureRequest(req) {
   if (req.socket?.encrypted) return true;
   if (!shouldTrustProxy()) return false;
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const proto = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
   return proto === 'https';
 }
 
-function getClientIp(req) {
+function isVercelRuntime() {
+  return Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+}
+
+/**
+ * Resolve the best available client IP address, trusting Vercel edge headers ahead of
+ * caller-supplied X-Forwarded-For values when running on Vercel.
+ * @param {object} req
+ * @returns {string}
+ */
+export function getClientIp(req) {
+  const headers = req?.headers || {};
+  if (isVercelRuntime()) {
+    const vercelXff = headers['x-vercel-forwarded-for'];
+    if (typeof vercelXff === 'string' && vercelXff.trim().length > 0) {
+      const first = vercelXff.split(',').map((s) => s.trim()).find(Boolean);
+      if (first) return first;
+    }
+    const realIp = headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim().length > 0) {
+      return realIp.trim();
+    }
+  }
   if (shouldTrustProxy()) {
-    const xff = req.headers['x-forwarded-for'];
+    const xff = headers['x-forwarded-for'];
     if (typeof xff === 'string' && xff.trim().length > 0) {
       const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
       if (parts.length > 0) {
         return parts[parts.length - 1];
       }
     }
+    const realIp = headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim().length > 0) {
+      return realIp.trim();
+    }
   }
-  return req.socket?.remoteAddress || '127.0.0.1';
+  return req?.socket?.remoteAddress || '127.0.0.1';
+}
+
+function deriveRequestOrigin(req) {
+  const headers = req?.headers || {};
+  const rawHost = shouldTrustProxy() && typeof headers['x-forwarded-host'] === 'string' && headers['x-forwarded-host'].trim()
+    ? headers['x-forwarded-host'].split(',')[0].trim()
+    : typeof headers.host === 'string'
+      ? headers.host.trim()
+      : '';
+  if (!rawHost) return '';
+  const proto = isSecureRequest(req) ? 'https' : 'http';
+  try {
+    return new URL(`${proto}://${rawHost}`).origin;
+  } catch {
+    return '';
+  }
+}
+
+function buildAllowedOriginsSet(rawOrigins) {
+  const set = new Set();
+  const list = Array.isArray(rawOrigins)
+    ? rawOrigins
+    : typeof rawOrigins === 'string'
+      ? rawOrigins.split(',')
+      : [];
+  for (const item of list) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    try {
+      set.add(new URL(item.trim()).origin);
+    } catch {
+      // Ignore invalid origin entries
+    }
+  }
+  return set;
+}
+
+function verifySameOrigin(req, allowedOriginsSet) {
+  if (!MUTATING_METHODS.has(req?.method)) return;
+  const headers = req?.headers || {};
+  const secFetchSite = typeof headers['sec-fetch-site'] === 'string'
+    ? headers['sec-fetch-site'].trim().toLowerCase()
+    : '';
+  if (secFetchSite === 'cross-site') {
+    const err = new Error('Cross-site request blocked.');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const rawOrigin = headers.origin;
+  if (rawOrigin !== undefined) {
+    const trimmed = typeof rawOrigin === 'string' ? rawOrigin.trim() : '';
+    if (!trimmed || trimmed.toLowerCase() === 'null') {
+      const err = new Error('Invalid request origin.');
+      err.statusCode = 403;
+      throw err;
+    }
+    let parsedOrigin = '';
+    try {
+      parsedOrigin = new URL(trimmed).origin;
+    } catch {
+      const err = new Error('Invalid request origin.');
+      err.statusCode = 403;
+      throw err;
+    }
+    const expectedOrigin = deriveRequestOrigin(req);
+    const matchesRequest = Boolean(expectedOrigin && parsedOrigin === expectedOrigin);
+    const matchesAllowlist = allowedOriginsSet.has(parsedOrigin);
+    if (!matchesRequest && !matchesAllowlist) {
+      const err = new Error('Cross-origin request blocked.');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+}
+
+function sanitizeJsonValue(value, depth = 0) {
+  if (depth > MAX_JSON_DEPTH) {
+    const err = new Error('JSON payload nesting depth exceeded.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonValue(item, depth + 1));
+  }
+  const clean = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (FORBIDDEN_JSON_KEYS.has(key)) continue;
+    clean[key] = sanitizeJsonValue(val, depth + 1);
+  }
+  return clean;
 }
 
 function requireJsonContentType(req) {
@@ -225,8 +361,13 @@ function requireJsonContentType(req) {
 
 async function readJsonBody(req) {
   if (req.body !== undefined && req.readableEnded) {
-    if (isPlainObject(req.body)) return req.body;
+    if (isPlainObject(req.body)) return sanitizeJsonValue(req.body);
     if (typeof req.body === 'string') {
+      if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
+        const err = new Error('Request body too large');
+        err.statusCode = 413;
+        throw err;
+      }
       const trimmed = req.body.trim();
       if (!trimmed) return {};
       let parsed;
@@ -242,7 +383,7 @@ async function readJsonBody(req) {
         err.statusCode = 400;
         throw err;
       }
-      return parsed;
+      return sanitizeJsonValue(parsed);
     }
     const err = new Error('JSON body must be an object');
     err.statusCode = 400;
@@ -275,96 +416,7 @@ async function readJsonBody(req) {
     err.statusCode = 400;
     throw err;
   }
-  return parsed;
-}
-
-function createAuthRateLimiter({
-  maxAttempts = 10,
-  maxRegistrations = 15,
-  windowMs = 5 * 60 * 1000,
-} = {}) {
-  const buckets = new Map();
-  const MAX_KEYS = 2000;
-
-  function prune(key, nowMs) {
-    const cutoff = nowMs - windowMs;
-    const recent = (buckets.get(key) || []).filter((ts) => ts > cutoff);
-    if (recent.length > 0) {
-      buckets.delete(key);
-      buckets.set(key, recent);
-    } else {
-      buckets.delete(key);
-    }
-    while (buckets.size > MAX_KEYS) {
-      const oldestKey = buckets.keys().next().value;
-      buckets.delete(oldestKey);
-    }
-    return recent;
-  }
-
-  function checkLimit(key, limit, nowMs) {
-    const recent = prune(key, nowMs);
-    if (recent.length >= limit) {
-      const retryAfterMs = Math.max(1000, windowMs - (nowMs - recent[0]));
-      return { blocked: true, retryAfterMs };
-    }
-    return { blocked: false, retryAfterMs: 0 };
-  }
-
-  function record(key, nowMs) {
-    const recent = prune(key, nowMs);
-    recent.push(nowMs);
-    buckets.delete(key);
-    buckets.set(key, recent);
-  }
-
-  function normalizeIp(ip) {
-    return typeof ip === 'string' && ip.trim() ? ip.trim() : '127.0.0.1';
-  }
-
-  return {
-    checkSignup(ip, nowMs = Date.now()) {
-      return checkLimit(`sb-signup:${normalizeIp(ip)}`, maxRegistrations, nowMs);
-    },
-    recordSignup(ip, nowMs = Date.now()) {
-      record(`sb-signup:${normalizeIp(ip)}`, nowMs);
-    },
-    checkLogin(ip, email, nowMs = Date.now()) {
-      const cleanIp = normalizeIp(ip);
-      const ipGate = checkLimit(`sb-login-ip:${cleanIp}`, maxAttempts * 3, nowMs);
-      if (ipGate.blocked) return ipGate;
-      if (email) {
-        return checkLimit(`sb-login-pair:${cleanIp}::${email}`, maxAttempts, nowMs);
-      }
-      return { blocked: false, retryAfterMs: 0 };
-    },
-    recordLoginFailure(ip, email, nowMs = Date.now()) {
-      const cleanIp = normalizeIp(ip);
-      record(`sb-login-ip:${cleanIp}`, nowMs);
-      if (email) {
-        record(`sb-login-pair:${cleanIp}::${email}`, nowMs);
-      }
-    },
-    clearLoginFailures(ip, email) {
-      if (email) {
-        buckets.delete(`sb-login-pair:${normalizeIp(ip)}::${email}`);
-      }
-    },
-    checkComplete(ip, nowMs = Date.now()) {
-      const cleanIp = normalizeIp(ip);
-      const failGate = checkLimit(`sb-complete-fail:${cleanIp}`, maxAttempts, nowMs);
-      if (failGate.blocked) return failGate;
-      return checkLimit(`sb-complete-total:${cleanIp}`, maxAttempts * 3, nowMs);
-    },
-    recordCompleteFailure(ip, nowMs = Date.now()) {
-      const cleanIp = normalizeIp(ip);
-      record(`sb-complete-fail:${cleanIp}`, nowMs);
-      record(`sb-complete-total:${cleanIp}`, nowMs);
-    },
-    recordCompleteTotal(ip, nowMs = Date.now()) {
-      record(`sb-complete-total:${normalizeIp(ip)}`, nowMs);
-    },
-  };
+  return sanitizeJsonValue(parsed);
 }
 
 function normalizeRoomFiltersInput(rawFilters) {
@@ -408,47 +460,6 @@ function mapRoomFiltersToCatalogFilters(roomFilters = {}) {
     mapped.search = roomFilters.search.trim();
   }
   return mapped;
-}
-
-function createAdminPinLimiter({ maxFailures = 10, windowMs = 10 * 60 * 1000 } = {}) {
-  const failuresByKey = new Map();
-  const MAX_KEYS = 2000;
-
-  function prune(key, nowMs) {
-    const cutoff = nowMs - windowMs;
-    const recent = (failuresByKey.get(key) || []).filter((ts) => ts > cutoff);
-    if (recent.length > 0) {
-      failuresByKey.delete(key);
-      failuresByKey.set(key, recent);
-    } else {
-      failuresByKey.delete(key);
-    }
-    while (failuresByKey.size > MAX_KEYS) {
-      const oldestKey = failuresByKey.keys().next().value;
-      failuresByKey.delete(oldestKey);
-    }
-    return recent;
-  }
-
-  function checkBlocked(clientKey, nowMs = Date.now()) {
-    const key = String(clientKey || 'unknown');
-    const recent = prune(key, nowMs);
-    if (recent.length >= maxFailures) {
-      const retryAfterMs = Math.max(1000, windowMs - (nowMs - recent[0]));
-      return { blocked: true, retryAfterMs };
-    }
-    return { blocked: false, retryAfterMs: 0 };
-  }
-
-  function recordFailure(clientKey, nowMs = Date.now()) {
-    const key = String(clientKey || 'unknown');
-    const recent = prune(key, nowMs);
-    recent.push(nowMs);
-    failuresByKey.delete(key);
-    failuresByKey.set(key, recent);
-  }
-
-  return { checkBlocked, recordFailure };
 }
 
 function isPinMatch(candidate, expected) {
@@ -530,6 +541,8 @@ function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
  *   storage?: object,
  *   loginRateLimit?: { maxAttempts?: number, maxRegistrations?: number, windowMs?: number },
  *   autofillRateLimit?: { maxAttempts?: number, windowMs?: number },
+ *   publicRateLimit?: { catalogMax?: number, whereToWatchMax?: number, statelessSpinMax?: number, windowMs?: number },
+ *   roomLookupRateLimit?: { maxMisses?: number, maxReads?: number, windowMs?: number },
  *   watchProviderService?: { resolveWhereToWatch: (item: object, region?: string) => Promise<object> },
  *   geminiAutofillService?: { isConfigured: () => boolean, autofillTitle: (input: object) => Promise<object> },
  *   geminiMoodService?: { isConfigured: () => boolean, recommendMoodWheel: (input: object) => Promise<object> },
@@ -557,12 +570,22 @@ export function createAppHandler({
   supabaseKeyPrefix,
   supabaseClient,
   storage,
+  allowedOrigins,
   loginRateLimit,
   autofillRateLimit,
+  publicRateLimit,
+  roomLookupRateLimit,
   watchProviderService,
   geminiAutofillService,
   geminiMoodService,
 }) {
+  const cleanExplicitSecret = typeof authSecret === 'string' ? authSecret.trim() : '';
+  if (cleanExplicitSecret && cleanExplicitSecret.length < 32) {
+    const err = new Error('SESSION_SECRET must be at least 32 characters.');
+    err.statusCode = 500;
+    throw err;
+  }
+  const allowedOriginsSet = buildAllowedOriginsSet(allowedOrigins);
   const catalog = parseRecommendations(catalogPath);
   const resolvedPublicDir = path.resolve(publicDir);
   const resolvedRecommendationsPath =
@@ -642,9 +665,93 @@ export function createAppHandler({
         supabaseClient: resolvedSupabaseClient,
         storage: store,
         isSecureRequest,
+        allowedRedirectOrigins: Array.from(allowedOriginsSet),
+        deriveRequestOrigin,
       })
     : null;
-  const authRateLimiter = createAuthRateLimiter(loginRateLimit);
+  const rateLimiter = createDistributedRateLimiter({ storage: store });
+  const authMaxAttempts = Number(loginRateLimit?.maxAttempts) > 0 ? Math.floor(Number(loginRateLimit.maxAttempts)) : 10;
+  const authMaxRegistrations =
+    Number(loginRateLimit?.maxRegistrations) > 0
+      ? Math.floor(Number(loginRateLimit.maxRegistrations))
+      : 5;
+  const authWindowMs =
+    Number(loginRateLimit?.windowMs) >= 1000 ? Math.floor(Number(loginRateLimit.windowMs)) : 15 * 60 * 1000;
+  const aiMaxAttempts =
+    Number(autofillRateLimit?.maxAttempts) > 0 ? Math.floor(Number(autofillRateLimit.maxAttempts)) : 12;
+  const aiWindowMs =
+    Number(autofillRateLimit?.windowMs) >= 1000 ? Math.floor(Number(autofillRateLimit.windowMs)) : 10 * 60 * 1000;
+  const publicWindowMs =
+    Number(publicRateLimit?.windowMs) >= 1000 ? Math.floor(Number(publicRateLimit.windowMs)) : 5 * 60 * 1000;
+  const catalogMaxPerWindow =
+    Number(publicRateLimit?.catalogMax) > 0 ? Math.floor(Number(publicRateLimit.catalogMax)) : 30;
+  const recommendationsMaxPerWindow =
+    Number(publicRateLimit?.recommendationsMax) > 0
+      ? Math.floor(Number(publicRateLimit.recommendationsMax))
+      : 60;
+  const whereMaxPerWindow =
+    Number(publicRateLimit?.whereToWatchMax) > 0
+      ? Math.floor(Number(publicRateLimit.whereToWatchMax))
+      : 60;
+  const statelessSpinMaxPerWindow =
+    Number(publicRateLimit?.statelessSpinMax) > 0
+      ? Math.floor(Number(publicRateLimit.statelessSpinMax))
+      : 120;
+  const roomLookupWindowMs =
+    Number(roomLookupRateLimit?.windowMs) >= 1000
+      ? Math.floor(Number(roomLookupRateLimit.windowMs))
+      : 10 * 60 * 1000;
+  const roomMaxMissesPerWindow =
+    Number(roomLookupRateLimit?.maxMisses) > 0 ? Math.floor(Number(roomLookupRateLimit.maxMisses)) : 15;
+  const roomMaxReadsPerWindow =
+    Number(roomLookupRateLimit?.maxReads) > 0 ? Math.floor(Number(roomLookupRateLimit.maxReads)) : 180;
+
+  function sendRateLimit429(res, message, retryAfterMs, extraHeaders = {}) {
+    sendJson(
+      res,
+      429,
+      { error: message },
+      {
+        ...extraHeaders,
+        'Retry-After': String(Math.max(1, Math.ceil((retryAfterMs || 1000) / 1000))),
+      },
+    );
+  }
+
+  async function enforceDualRateLimit({
+    checks,
+    now,
+    res,
+    message,
+    extraHeaders = {},
+  }) {
+    for (const check of checks) {
+      const pre = await rateLimiter.check({
+        bucketKey: check.bucketKey,
+        maxAttempts: check.maxAttempts,
+        windowMs: check.windowMs,
+        nowMs: now,
+      });
+      if (!pre.allowed) {
+        sendRateLimit429(res, message, pre.retryAfterMs, extraHeaders);
+        return false;
+      }
+    }
+    for (const check of checks) {
+      const resConsume = await rateLimiter.consume({
+        bucketKey: check.bucketKey,
+        maxAttempts: check.maxAttempts,
+        windowMs: check.windowMs,
+        nowMs: now,
+      });
+      if (!resConsume.allowed) {
+        sendRateLimit429(res, message, resConsume.retryAfterMs, extraHeaders);
+        return false;
+      }
+    }
+    return true;
+  }
+
   const roomManager = createRoomManager({
     storage: store,
     supabaseClient: resolvedSupabaseClient,
@@ -667,42 +774,73 @@ export function createAppHandler({
       apiKey: geminiApiKey || '',
       model: geminiModel || 'gemini-4-hydrogen',
     });
-  const autofillLimiter = createAutofillRateLimiter(autofillRateLimit);
   const cleanAdminPin = typeof adminPin === 'string' ? adminPin.trim() : '';
-  const adminPinLimiter = createAdminPinLimiter();
 
-  function requireAdminPin(req, res, body, now) {
-    if (!cleanAdminPin) return true;
+  async function requireAdminPin(req, res, body, now, userId = '', extraHeaders = {}) {
+    if (!cleanAdminPin) {
+      sendJson(res, 403, { error: 'Moderator PIN is not configured on this server.' }, extraHeaders);
+      return false;
+    }
     const clientIp = getClientIp(req);
-    const gate = adminPinLimiter.checkBlocked(clientIp, now);
-    if (gate.blocked) {
-      sendJson(
+    const pinWindowMs = 10 * 60 * 1000;
+    const ipGate = await rateLimiter.check({
+      bucketKey: `admin-pin:ip:${clientIp}`,
+      maxAttempts: 10,
+      windowMs: pinWindowMs,
+      nowMs: now,
+    });
+    if (!ipGate.allowed) {
+      sendRateLimit429(
         res,
-        429,
-        { error: 'Too many failed moderator PIN attempts. Please wait a few minutes.' },
-        { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+        'Too many failed moderator PIN attempts. Please wait a few minutes.',
+        ipGate.retryAfterMs,
+        extraHeaders,
       );
       return false;
+    }
+    if (userId) {
+      const userGate = await rateLimiter.check({
+        bucketKey: `admin-pin:user:${userId}`,
+        maxAttempts: 10,
+        windowMs: pinWindowMs,
+        nowMs: now,
+      });
+      if (!userGate.allowed) {
+        sendRateLimit429(
+          res,
+          'Too many failed moderator PIN attempts. Please wait a few minutes.',
+          userGate.retryAfterMs,
+          extraHeaders,
+        );
+        return false;
+      }
     }
     const headerPin =
       typeof req.headers?.['x-admin-pin'] === 'string' ? req.headers['x-admin-pin'] : '';
     const candidate = typeof body?.pin === 'string' ? body.pin : headerPin;
     if (!isPinMatch(candidate, cleanAdminPin)) {
-      adminPinLimiter.recordFailure(clientIp, now);
-      sendJson(res, 403, { error: 'Moderator PIN required or incorrect.' });
+      await rateLimiter.consume({
+        bucketKey: `admin-pin:ip:${clientIp}`,
+        maxAttempts: 10,
+        windowMs: pinWindowMs,
+        nowMs: now,
+      });
+      if (userId) {
+        await rateLimiter.consume({
+          bucketKey: `admin-pin:user:${userId}`,
+          maxAttempts: 10,
+          windowMs: pinWindowMs,
+          nowMs: now,
+        });
+      }
+      sendJson(res, 403, { error: 'Moderator PIN required or incorrect.' }, extraHeaders);
       return false;
     }
+    await rateLimiter.reset({ bucketKey: `admin-pin:ip:${clientIp}`, nowMs: now });
+    if (userId) {
+      await rateLimiter.reset({ bucketKey: `admin-pin:user:${userId}`, nowMs: now });
+    }
     return true;
-  }
-
-  let legacyStateLock = Promise.resolve();
-  function serializeLegacyState(fn) {
-    const run = legacyStateLock.then(fn, fn);
-    legacyStateLock = run.then(
-      () => {},
-      () => {},
-    );
-    return run;
   }
 
   let recStateLock = Promise.resolve();
@@ -747,32 +885,61 @@ export function createAppHandler({
     }));
   }
 
-  function updateLegacyStateCas(nowMs, buildOutcome) {
-    return serializeLegacyState(() =>
-      store.updateState((current) => {
-        const rec = reconcileExpired(current, nowMs);
-        const result = buildOutcome(rec.state, rec.changed);
-        if (!result) {
-          if (rec.changed) {
-            return { changed: true, next: rec.state, value: null };
-          }
-          return { changed: false, value: null };
-        }
-        return {
-          changed: rec.changed || result.changed,
-          next: result.next,
-          value: result.value,
-        };
-      }),
-    );
+  function hasPlausibleRoomHostCookie(req) {
+    const raw = typeof req?.headers?.cookie === 'string' ? req.headers.cookie : '';
+    return /(?:^|;\s*)cr_room_host=[^;\s]+/.test(raw);
   }
 
-  function getFreshState(nowMs = Date.now()) {
-    return updateLegacyStateCas(nowMs, (state) => ({
-      changed: false,
-      next: state,
-      value: state,
-    }));
+  async function enforceRoomAccessGate(req, res, now, { requireHostCookie = false } = {}) {
+    const clientIp = getClientIp(req);
+    const missGate = await rateLimiter.check({
+      bucketKey: `room-miss:ip:${clientIp}`,
+      maxAttempts: roomMaxMissesPerWindow,
+      windowMs: roomLookupWindowMs,
+      nowMs: now,
+    });
+    if (!missGate.allowed) {
+      sendRateLimit429(
+        res,
+        'Too many room lookup attempts. Please wait a few minutes.',
+        missGate.retryAfterMs,
+      );
+      return false;
+    }
+    const readGate = await rateLimiter.consume({
+      bucketKey: `room-read:ip:${clientIp}`,
+      maxAttempts: roomMaxReadsPerWindow,
+      windowMs: roomLookupWindowMs,
+      nowMs: now,
+    });
+    if (!readGate.allowed) {
+      sendRateLimit429(
+        res,
+        'Too many room requests. Please wait a moment and try again.',
+        readGate.retryAfterMs,
+      );
+      return false;
+    }
+    if (requireHostCookie && !hasPlausibleRoomHostCookie(req)) {
+      await rateLimiter.consume({
+        bucketKey: `room-miss:ip:${clientIp}`,
+        maxAttempts: roomMaxMissesPerWindow,
+        windowMs: roomLookupWindowMs,
+        nowMs: now,
+      });
+      sendJson(res, 403, { error: 'Host authorization required.' });
+      return false;
+    }
+    return true;
+  }
+
+  async function recordRoomMiss(req, now) {
+    await rateLimiter.consume({
+      bucketKey: `room-miss:ip:${getClientIp(req)}`,
+      maxAttempts: roomMaxMissesPerWindow,
+      windowMs: roomLookupWindowMs,
+      nowMs: now,
+    });
   }
 
   function clearSupabaseCookieHeader(req) {
@@ -833,6 +1000,30 @@ export function createAppHandler({
     };
   }
 
+  async function requireSupabaseAccount(req, res, now, pendingCookies = null) {
+    const account = await resolveRequestAccountContext(req, now, pendingCookies);
+    if (account.authMode === 'supabase') {
+      return account;
+    }
+    const headers = buildSetCookieHeaderMap(account.setCookies);
+    if (account.authMode === 'session') {
+      sendJson(
+        res,
+        403,
+        { error: 'Verify an email account to use this feature.' },
+        headers,
+      );
+      return null;
+    }
+    sendJson(
+      res,
+      401,
+      { error: 'Email sign-in required for this feature.' },
+      headers,
+    );
+    return null;
+  }
+
   async function mutateForAccount(account, now, mutatorFn) {
     if (account.authMode === 'supabase') {
       const updated = await supabaseAuthManager.mutateUserState(
@@ -867,18 +1058,9 @@ export function createAppHandler({
         supabaseUser: null,
       };
     }
-    const updatedState = await updateLegacyStateCas(now, (currentState) => {
-      const next = mutatorFn(currentState);
-      return { changed: true, next, value: next };
-    });
-    return {
-      activeQueue: updatedState.activeQueue,
-      archived: updatedState.archived,
-      state: updatedState,
-      session: null,
-      authMode: 'guest',
-      supabaseUser: null,
-    };
+    const err = new Error('Authentication required to modify watchlist state.');
+    err.statusCode = 401;
+    throw err;
   }
 
   async function handleWatchlistItemMutation(req, res, { requireAuth, sessionShape, buildMutator }, pendingCookies) {
@@ -929,16 +1111,22 @@ export function createAppHandler({
     );
   }
 
-  function validateExcludeIds(excludeIds) {
+  function validateIdArray(rawIds, fieldName) {
     if (
-      excludeIds !== undefined &&
-      (!Array.isArray(excludeIds) || excludeIds.some((id) => typeof id !== 'string'))
+      rawIds !== undefined &&
+      (!Array.isArray(rawIds) ||
+        rawIds.length > MAX_ID_ARRAY_LEN ||
+        rawIds.some((id) => typeof id !== 'string'))
     ) {
-      const err = new Error('Invalid excludeIds array.');
+      const err = new Error(`Invalid ${fieldName} array.`);
       err.statusCode = 400;
       throw err;
     }
-    return Array.isArray(excludeIds) ? excludeIds : [];
+    return Array.isArray(rawIds) ? rawIds : [];
+  }
+
+  function validateExcludeIds(excludeIds) {
+    return validateIdArray(excludeIds, 'excludeIds');
   }
 
   async function executeAccountSpin({ account, now, effectiveCatalog, filters, callerExcluded }) {
@@ -963,8 +1151,15 @@ export function createAppHandler({
 
   return async (req, res) => {
     const pendingSetCookies = [];
+    if (req && res && !res.req) {
+      res.__crReq = req;
+    }
     try {
-      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const rawReqUrl = String(req.url || '/');
+      if (rawReqUrl.length > MAX_URL_LENGTH) {
+        return sendJson(res, 414, { error: 'Request URL too long.' });
+      }
+      const reqUrl = new URL(rawReqUrl, 'http://127.0.0.1');
       let pathname;
       try {
         pathname = decodeURIComponent(reqUrl.pathname);
@@ -976,11 +1171,21 @@ export function createAppHandler({
         return res.end('Not Found');
       }
 
-      if (req.method === 'GET' && (pathname === '/healthz' || pathname === '/api/health')) {
+      verifySameOrigin(req, allowedOriginsSet);
+
+      if (req.method === 'GET' && pathname === '/healthz') {
+        return sendJson(res, 200, {
+          ok: true,
+          serverNow: Date.now(),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/health') {
+        const isProd = process.env.NODE_ENV === 'production' || isVercelRuntime();
         return sendJson(res, 200, {
           ok: true,
           catalogCount: catalog.items.length,
-          storageBackend: store.backend,
+          ...(isProd ? {} : { storageBackend: store.backend }),
           serverNow: Date.now(),
         });
       }
@@ -991,6 +1196,19 @@ export function createAppHandler({
 
       if (req.method === 'GET' && pathname === '/api/catalog') {
         const now = Date.now();
+        const catGate = await rateLimiter.consume({
+          bucketKey: `catalog:ip:${getClientIp(req)}`,
+          maxAttempts: catalogMaxPerWindow,
+          windowMs: publicWindowMs,
+          nowMs: now,
+        });
+        if (!catGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many catalog requests. Please wait a moment and try again.',
+            catGate.retryAfterMs,
+          );
+        }
         const { effectiveCatalog, meta } = await getFreshRecommendationsContext(now);
         return sendJson(res, 200, {
           items: effectiveCatalog.items,
@@ -1003,6 +1221,9 @@ export function createAppHandler({
 
       if (req.method === 'POST' && pathname === '/api/mood-wheel') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
         const body = await readJsonBody(req);
         const cleanMood =
           typeof body.mood === 'string'
@@ -1013,53 +1234,67 @@ export function createAppHandler({
                 .trim()
             : '';
         if (cleanMood.length < 3 || cleanMood.length > 240) {
-          return sendJson(res, 400, { error: 'Describe a mood in 3–240 characters.' });
-        }
-        if (body.filters !== undefined && !isPlainObject(body.filters)) {
-          return sendJson(res, 400, { error: 'Invalid filters object.' });
-        }
-        if (
-          body.excludeIds !== undefined &&
-          (!Array.isArray(body.excludeIds) || body.excludeIds.some((id) => typeof id !== 'string'))
-        ) {
-          return sendJson(res, 400, { error: 'Invalid excludeIds array.' });
-        }
-        validateSpinFilters(body.filters);
-
-        const now = Date.now();
-        if (!moodService.isConfigured()) {
-          return sendJson(res, 200, {
-            available: false,
-            failed: false,
-            reason: 'not_configured',
-            rationale: '',
-            items: [],
-            mood: cleanMood,
-            serverNow: now,
-          });
-        }
-
-        const limitCheck = autofillLimiter.checkAndRecord(getClientIp(req), now);
-        if (!limitCheck.allowed) {
           return sendJson(
             res,
-            429,
-            { error: 'Too many Gemini requests. Please wait a moment and try again.' },
-            { 'Retry-After': String(Math.ceil(limitCheck.retryAfterMs / 1000)) },
+            400,
+            { error: 'Describe a mood in 3–240 characters.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
+        if (body.filters !== undefined && !isPlainObject(body.filters)) {
+          return sendJson(
+            res,
+            400,
+            { error: 'Invalid filters object.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
+        const callerExcluded = validateExcludeIds(body.excludeIds);
+        validateSpinFilters(body.filters);
+
+        if (!moodService.isConfigured()) {
+          return sendJson(
+            res,
+            200,
+            {
+              available: false,
+              failed: false,
+              reason: 'not_configured',
+              rationale: '',
+              items: [],
+              mood: cleanMood,
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(account.setCookies),
           );
         }
 
+        const aiAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `ai:user:${account.supabaseUser.id}`,
+              maxAttempts: aiMaxAttempts,
+              windowMs: aiWindowMs,
+            },
+            {
+              bucketKey: `ai:ip:${getClientIp(req)}`,
+              maxAttempts: aiMaxAttempts * 2,
+              windowMs: aiWindowMs,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many Gemini requests. Please wait a moment and try again.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!aiAllowed) return;
+
         const { effectiveCatalog } = await getFreshRecommendationsContext(now);
-        const excluded = new Set(Array.isArray(body.excludeIds) ? body.excludeIds : []);
-        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
-        if (account.authMode === 'supabase') {
-          const { state } = await supabaseAuthManager.loadUserState(account.supabaseUser.id);
-          for (const e of state.activeQueue || []) excluded.add(e.id);
-          for (const e of state.archived || []) excluded.add(e.id);
-        } else if (account.authMode === 'session') {
-          for (const e of account.session.activeQueue || []) excluded.add(e.id);
-          for (const e of account.session.archived || []) excluded.add(e.id);
-        }
+        const excluded = new Set(callerExcluded);
+        const { state } = await supabaseAuthManager.loadUserState(account.supabaseUser.id);
+        for (const e of state.activeQueue || []) excluded.add(e.id);
+        for (const e of state.archived || []) excluded.add(e.id);
+
         const eligible = getEligiblePool(effectiveCatalog, body.filters, excluded);
         if (eligible.length === 0) {
           return sendJson(
@@ -1089,19 +1324,46 @@ export function createAppHandler({
 
       if (req.method === 'GET' && pathname === '/api/recommendations') {
         const now = Date.now();
-        const { recState, meta } = await getFreshRecommendationsContext(now);
-        return sendJson(res, 200, {
-          ...recState,
-          quota: meta.quota,
-          nextSyncAt: meta.nextSyncAt,
-          geminiConfigured: autofillService.isConfigured(),
-          adminPinRequired: Boolean(cleanAdminPin),
-          serverNow: now,
+        const recsGate = await rateLimiter.consume({
+          bucketKey: `recs-read:ip:${getClientIp(req)}`,
+          maxAttempts: recommendationsMaxPerWindow,
+          windowMs: publicWindowMs,
+          nowMs: now,
         });
+        if (!recsGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many recommendation list requests. Please wait a moment.',
+            recsGate.retryAfterMs,
+          );
+        }
+        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
+        const { recState, meta } = await getFreshRecommendationsContext(now);
+        const safeRecState = sanitizeRecommendationsStateForClient(recState);
+        return sendJson(
+          res,
+          200,
+          {
+            ...safeRecState,
+            quota: meta.quota,
+            nextSyncAt: meta.nextSyncAt,
+            ...(account.authMode === 'supabase'
+              ? {
+                  geminiConfigured: autofillService.isConfigured(),
+                  adminPinRequired: true,
+                }
+              : {}),
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/autofill') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
         const body = await readJsonBody(req);
         const rawTitle =
           typeof body.title === 'string'
@@ -1111,7 +1373,12 @@ export function createAppHandler({
                 .trim()
             : '';
         if (!rawTitle || rawTitle.length > 120) {
-          return sendJson(res, 400, { error: 'Title is required (1–120 characters).' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Title is required (1–120 characters).' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
         const yearHint = typeof body.yearHint === 'string' ? body.yearHint.trim().slice(0, 24) : '';
         const typeHint =
@@ -1119,16 +1386,25 @@ export function createAppHandler({
             ? body.typeHint
             : 'movie';
 
-        const now = Date.now();
-        const limitCheck = autofillLimiter.checkAndRecord(getClientIp(req), now);
-        if (!limitCheck.allowed) {
-          return sendJson(
-            res,
-            429,
-            { error: 'Too many auto-fill requests. Please wait a moment and try again.' },
-            { 'Retry-After': String(Math.ceil(limitCheck.retryAfterMs / 1000)) },
-          );
-        }
+        const aiAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `ai:user:${account.supabaseUser.id}`,
+              maxAttempts: aiMaxAttempts,
+              windowMs: aiWindowMs,
+            },
+            {
+              bucketKey: `ai:ip:${getClientIp(req)}`,
+              maxAttempts: aiMaxAttempts * 2,
+              windowMs: aiWindowMs,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many auto-fill requests. Please wait a moment and try again.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!aiAllowed) return;
 
         const result = await autofillService.autofillTitle({
           title: rawTitle,
@@ -1141,61 +1417,156 @@ export function createAppHandler({
           recState,
           catalog,
         );
-        return sendJson(res, 200, { ...result, duplicateStatus, serverNow: now });
+        return sendJson(
+          res,
+          200,
+          { ...result, duplicateStatus, serverNow: now },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/check-duplicate') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const dupGate = await rateLimiter.consume({
+          bucketKey: `rec-dup:user:${account.supabaseUser.id}`,
+          maxAttempts: 30,
+          windowMs: 5 * 60 * 1000,
+          nowMs: now,
+        });
+        if (!dupGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many duplicate check requests. Please wait a moment.',
+            dupGate.retryAfterMs,
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
         const body = await readJsonBody(req);
         if (typeof body.title !== 'string') {
-          return sendJson(res, 400, { error: 'Title must be a string.' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Title must be a string.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
-        const now = Date.now();
         const { recState } = await getFreshRecommendationsContext(now);
         const duplicateStatus = checkRecommendationDuplicate(
           { title: body.title, year: typeof body.year === 'string' ? body.year : '' },
           recState,
           catalog,
         );
-        return sendJson(res, 200, { duplicateStatus, serverNow: now });
+        return sendJson(
+          res,
+          200,
+          { duplicateStatus, serverNow: now },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations') {
         requireJsonContentType(req);
-        const body = await readJsonBody(req);
         const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const createAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `rec-create:user:${account.supabaseUser.id}`,
+              maxAttempts: 10,
+              windowMs: 15 * 60 * 1000,
+            },
+            {
+              bucketKey: `rec-create:ip:${getClientIp(req)}`,
+              maxAttempts: 20,
+              windowMs: 15 * 60 * 1000,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many recommendation submissions. Please wait a few minutes.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!createAllowed) return;
+        const body = await readJsonBody(req);
         const outcome = await updateRecommendationsCas(now, (recState) => {
-          const added = addPendingRecommendation(recState, body, catalog, now, batchQuota);
+          const added = addPendingRecommendation(
+            recState,
+            body,
+            catalog,
+            now,
+            batchQuota,
+            account.supabaseUser.id,
+          );
           const meta = buildRecommendationsMeta(added.state, batchQuota, now);
           return {
             changed: true,
             next: added.state,
             value: {
-              accepted: added.accepted,
+              accepted: sanitizeRecommendationForClient(added.accepted, false),
               autoSynced: added.autoSynced,
               duplicateOfCatalog: added.duplicateOfCatalog,
-              state: added.state,
+              state: sanitizeRecommendationsStateForClient(added.state),
               catalogMeta: meta,
             },
           };
         });
-        return sendJson(res, 201, { ...outcome, serverNow: now });
+        return sendJson(
+          res,
+          201,
+          { ...outcome, serverNow: now },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/vote') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const voteAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `rec-vote:user:${account.supabaseUser.id}`,
+              maxAttempts: 30,
+              windowMs: 5 * 60 * 1000,
+            },
+            {
+              bucketKey: `rec-vote:ip:${getClientIp(req)}`,
+              maxAttempts: 60,
+              windowMs: 5 * 60 * 1000,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many vote requests. Please wait a moment.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!voteAllowed) return;
         const body = await readJsonBody(req);
         const hasPendingId = typeof body.pendingId === 'string' && body.pendingId.trim().length > 0;
         const hasId = typeof body.id === 'string' && body.id.trim().length > 0;
         if (!hasPendingId && !hasId) {
-          return sendJson(res, 400, { error: 'Provide pendingId or id to vote.' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Provide pendingId or id to vote.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
-        const now = Date.now();
+        const voterLabel =
+          typeof body.voterName === 'string' && body.voterName.trim()
+            ? body.voterName
+            : account.supabaseUser.email?.split('@')[0] || 'Friend';
         const outcome = await updateRecommendationsCas(now, (recState) => {
           const voted = voteRecommendation(
             recState,
             { pendingId: body.pendingId, id: body.id },
-            typeof body.voterName === 'string' ? body.voterName : 'Friend',
+            voterLabel,
+            account.supabaseUser.id,
           );
           const meta = buildRecommendationsMeta(voted.state, batchQuota, now);
           return {
@@ -1205,32 +1576,52 @@ export function createAppHandler({
               voted: !voted.alreadyVoted,
               alreadyVoted: voted.alreadyVoted,
               kind: voted.kind,
-              entry: voted.entry,
-              state: voted.state,
+              entry: sanitizeRecommendationForClient(voted.entry, voted.kind === 'active'),
+              state: sanitizeRecommendationsStateForClient(voted.state),
               catalogMeta: meta,
             },
           };
         });
-        return sendJson(res, 200, { ...outcome, serverNow: now });
+        return sendJson(
+          res,
+          200,
+          { ...outcome, serverNow: now },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/verify-pin') {
         requireJsonContentType(req);
-        const body = await readJsonBody(req);
         const now = Date.now();
-        if (!requireAdminPin(req, res, body, now)) return;
-        return sendJson(res, 200, {
-          ok: true,
-          required: Boolean(cleanAdminPin),
-          serverNow: now,
-        });
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const body = await readJsonBody(req);
+        const cookieHeaders = buildSetCookieHeaderMap(account.setCookies);
+        if (!(await requireAdminPin(req, res, body, now, account.supabaseUser.id, cookieHeaders))) {
+          return;
+        }
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            required: true,
+            serverNow: now,
+          },
+          cookieHeaders,
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/sync') {
         requireJsonContentType(req);
-        const body = await readJsonBody(req);
         const now = Date.now();
-        if (!requireAdminPin(req, res, body, now)) return;
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const body = await readJsonBody(req);
+        const cookieHeaders = buildSetCookieHeaderMap(account.setCookies);
+        if (!(await requireAdminPin(req, res, body, now, account.supabaseUser.id, cookieHeaders))) {
+          return;
+        }
         const outcome = await serializeRecommendationsState(() =>
           store.updateRecommendations((loaded) => {
             const synced = applyBatchSync(loaded, catalog, now);
@@ -1240,25 +1631,30 @@ export function createAppHandler({
               next: synced.state,
               value: {
                 syncedCount: synced.syncedCount,
-                state: synced.state,
+                state: sanitizeRecommendationsStateForClient(synced.state),
                 catalogMeta: meta,
               },
             };
           }),
         );
-        return sendJson(res, 200, { ...outcome, serverNow: now });
+        return sendJson(res, 200, { ...outcome, serverNow: now }, cookieHeaders);
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/remove') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
         const body = await readJsonBody(req);
+        const cookieHeaders = buildSetCookieHeaderMap(account.setCookies);
         const hasPendingId = typeof body.pendingId === 'string' && body.pendingId.trim().length > 0;
         const hasId = typeof body.id === 'string' && body.id.trim().length > 0;
         if (!hasPendingId && !hasId) {
-          return sendJson(res, 400, { error: 'Provide pendingId or id to remove.' });
+          return sendJson(res, 400, { error: 'Provide pendingId or id to remove.' }, cookieHeaders);
         }
-        const now = Date.now();
-        if (!requireAdminPin(req, res, body, now)) return;
+        if (!(await requireAdminPin(req, res, body, now, account.supabaseUser.id, cookieHeaders))) {
+          return;
+        }
         const outcome = await updateRecommendationsCas(now, (recState) => {
           const rem = removeRecommendation(recState, { pendingId: body.pendingId, id: body.id });
           if (!rem.removed) return null;
@@ -1266,13 +1662,17 @@ export function createAppHandler({
           return {
             changed: true,
             next: rem.state,
-            value: { removed: true, state: rem.state, catalogMeta: meta },
+            value: {
+              removed: true,
+              state: sanitizeRecommendationsStateForClient(rem.state),
+              catalogMeta: meta,
+            },
           };
         });
         if (!outcome) {
-          return sendJson(res, 404, { error: 'Recommendation not found.' });
+          return sendJson(res, 404, { error: 'Recommendation not found.' }, cookieHeaders);
         }
-        return sendJson(res, 200, { ...outcome, serverNow: now });
+        return sendJson(res, 200, { ...outcome, serverNow: now }, cookieHeaders);
       }
 
       if (req.method === 'GET' && pathname === '/api/state') {
@@ -1307,12 +1707,12 @@ export function createAppHandler({
             buildSetCookieHeaderMap(account.setCookies),
           );
         }
-        const state = await getFreshState(now);
         return sendJson(
           res,
           200,
           {
-            ...state,
+            activeQueue: [],
+            archived: [],
             authMode: 'guest',
             supabaseUser: null,
             serverNow: now,
@@ -1335,8 +1735,22 @@ export function createAppHandler({
         const now = Date.now();
         const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
         const isStateless = body.stateless === true;
-        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         if (isStateless) {
+          const spinGate = await rateLimiter.consume({
+            bucketKey: `spin-stateless:ip:${getClientIp(req)}`,
+            maxAttempts: statelessSpinMaxPerWindow,
+            windowMs: publicWindowMs,
+            nowMs: now,
+          });
+          if (!spinGate.allowed) {
+            return sendRateLimit429(
+              res,
+              'Too many spin requests. Please wait a moment and try again.',
+              spinGate.retryAfterMs,
+              buildSetCookieHeaderMap(account.setCookies),
+            );
+          }
+          const { effectiveCatalog } = await getFreshRecommendationsContext(now);
           const selected = pickRandomEligibleTitle(effectiveCatalog, body.filters, new Set(callerExcluded));
           if (!selected) {
             return sendJson(
@@ -1358,6 +1772,16 @@ export function createAppHandler({
           );
         }
 
+        if (account.authMode === 'guest') {
+          return sendJson(
+            res,
+            401,
+            { error: 'Authentication required to save watchlist spins.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
+
+        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         const spinResult = await executeAccountSpin({
           account,
           now,
@@ -1365,17 +1789,6 @@ export function createAppHandler({
           filters: body.filters,
           callerExcluded,
         });
-        if (account.authMode === 'guest') {
-          return sendJson(
-            res,
-            200,
-            {
-              selected: spinResult.selected,
-              state: { ...spinResult.state, serverNow: now },
-            },
-            buildSetCookieHeaderMap(account.setCookies),
-          );
-        }
         return sendJson(
           res,
           200,
@@ -1399,7 +1812,7 @@ export function createAppHandler({
         return await handleWatchlistItemMutation(
           req,
           res,
-          { requireAuth: false, sessionShape: false, buildMutator: (body, now) => (st) => addSelection(st, body.id, now) },
+          { requireAuth: true, sessionShape: false, buildMutator: (body, now) => (st) => addSelection(st, body.id, now) },
           pendingSetCookies,
         );
       }
@@ -1408,7 +1821,7 @@ export function createAppHandler({
         return await handleWatchlistItemMutation(
           req,
           res,
-          { requireAuth: false, sessionShape: false, buildMutator: (body) => (st) => restoreItem(st, body.id) },
+          { requireAuth: true, sessionShape: false, buildMutator: (body) => (st) => restoreItem(st, body.id) },
           pendingSetCookies,
         );
       }
@@ -1418,7 +1831,7 @@ export function createAppHandler({
           req,
           res,
           {
-            requireAuth: false,
+            requireAuth: true,
             sessionShape: false,
             buildMutator: (body, now) => {
               const hasRatingPayload = body.rating !== undefined || body.note !== undefined;
@@ -1435,7 +1848,7 @@ export function createAppHandler({
           req,
           res,
           {
-            requireAuth: false,
+            requireAuth: true,
             sessionShape: false,
             buildMutator: (body, now) => (st) =>
               rateArchivedItem(st, body.id, { rating: body.rating, note: body.note }, now),
@@ -1708,17 +2121,20 @@ export function createAppHandler({
         }
         const now = Date.now();
         const clientIp = getClientIp(req);
-        const gate = authRateLimiter.checkSignup(clientIp, now);
-        if (gate.blocked) {
-          return sendJson(
+        const signupGate = await rateLimiter.consume({
+          bucketKey: `sb-signup:${clientIp}`,
+          maxAttempts: authMaxRegistrations,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!signupGate.allowed) {
+          return sendRateLimit429(
             res,
-            429,
-            { error: 'Too many signup attempts. Please wait a few minutes.' },
-            { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+            'Too many signup attempts. Please wait a few minutes.',
+            signupGate.retryAfterMs,
           );
         }
         const body = await readJsonBody(req);
-        authRateLimiter.recordSignup(clientIp, now);
         const result = await supabaseAuthManager.signUp({
           email: body.email,
           password: body.password,
@@ -1764,14 +2180,33 @@ export function createAppHandler({
         const now = Date.now();
         const clientIp = getClientIp(req);
         const emailKey = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-        const gate = authRateLimiter.checkLogin(clientIp, emailKey, now);
-        if (gate.blocked) {
-          return sendJson(
+        const ipGate = await rateLimiter.check({
+          bucketKey: `sb-login-ip:${clientIp}`,
+          maxAttempts: authMaxAttempts * 3,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!ipGate.allowed) {
+          return sendRateLimit429(
             res,
-            429,
-            { error: 'Too many login attempts. Please wait a few minutes.' },
-            { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+            'Too many login attempts. Please wait a few minutes.',
+            ipGate.retryAfterMs,
           );
+        }
+        if (emailKey) {
+          const pairGate = await rateLimiter.check({
+            bucketKey: `sb-login-pair:${clientIp}::${emailKey}`,
+            maxAttempts: authMaxAttempts,
+            windowMs: authWindowMs,
+            nowMs: now,
+          });
+          if (!pairGate.allowed) {
+            return sendRateLimit429(
+              res,
+              'Too many login attempts. Please wait a few minutes.',
+              pairGate.retryAfterMs,
+            );
+          }
         }
         try {
           const result = await supabaseAuthManager.signIn({
@@ -1779,7 +2214,12 @@ export function createAppHandler({
             password: body.password,
             req,
           });
-          authRateLimiter.clearLoginFailures(clientIp, emailKey);
+          if (emailKey) {
+            await rateLimiter.reset({
+              bucketKey: `sb-login-pair:${clientIp}::${emailKey}`,
+              nowMs: now,
+            });
+          }
           return sendJson(
             res,
             200,
@@ -1797,7 +2237,20 @@ export function createAppHandler({
           );
         } catch (err) {
           if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
-            authRateLimiter.recordLoginFailure(clientIp, emailKey, now);
+            await rateLimiter.consume({
+              bucketKey: `sb-login-ip:${clientIp}`,
+              maxAttempts: authMaxAttempts * 3,
+              windowMs: authWindowMs,
+              nowMs: now,
+            });
+            if (emailKey) {
+              await rateLimiter.consume({
+                bucketKey: `sb-login-pair:${clientIp}::${emailKey}`,
+                maxAttempts: authMaxAttempts,
+                windowMs: authWindowMs,
+                nowMs: now,
+              });
+            }
           }
           throw err;
         }
@@ -1811,13 +2264,30 @@ export function createAppHandler({
         const body = await readJsonBody(req);
         const now = Date.now();
         const clientIp = getClientIp(req);
-        const gate = authRateLimiter.checkComplete(clientIp, now);
-        if (gate.blocked) {
-          return sendJson(
+        const failGate = await rateLimiter.check({
+          bucketKey: `sb-complete-fail:${clientIp}`,
+          maxAttempts: authMaxAttempts,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!failGate.allowed) {
+          return sendRateLimit429(
             res,
-            429,
-            { error: 'Too many authentication attempts. Please wait a few minutes.' },
-            { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+            'Too many authentication attempts. Please wait a few minutes.',
+            failGate.retryAfterMs,
+          );
+        }
+        const totalGate = await rateLimiter.check({
+          bucketKey: `sb-complete-total:${clientIp}`,
+          maxAttempts: authMaxAttempts * 3,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!totalGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many authentication attempts. Please wait a few minutes.',
+            totalGate.retryAfterMs,
           );
         }
         try {
@@ -1827,7 +2297,12 @@ export function createAppHandler({
             expiresIn: body.expiresIn ?? body.expires_in,
             req,
           });
-          authRateLimiter.recordCompleteTotal(clientIp, now);
+          await rateLimiter.consume({
+            bucketKey: `sb-complete-total:${clientIp}`,
+            maxAttempts: authMaxAttempts * 3,
+            windowMs: authWindowMs,
+            nowMs: now,
+          });
           return sendJson(
             res,
             200,
@@ -1845,7 +2320,18 @@ export function createAppHandler({
           );
         } catch (err) {
           if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
-            authRateLimiter.recordCompleteFailure(clientIp, now);
+            await rateLimiter.consume({
+              bucketKey: `sb-complete-fail:${clientIp}`,
+              maxAttempts: authMaxAttempts,
+              windowMs: authWindowMs,
+              nowMs: now,
+            });
+            await rateLimiter.consume({
+              bucketKey: `sb-complete-total:${clientIp}`,
+              maxAttempts: authMaxAttempts * 3,
+              windowMs: authWindowMs,
+              nowMs: now,
+            });
           }
           throw err;
         }
@@ -1881,8 +2367,29 @@ export function createAppHandler({
 
       if (req.method === 'POST' && pathname === '/api/rooms') {
         requireJsonContentType(req);
-        const body = await readJsonBody(req);
         const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const roomAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `room-create:user:${account.supabaseUser.id}`,
+              maxAttempts: 10,
+              windowMs: 15 * 60 * 1000,
+            },
+            {
+              bucketKey: `room-create:ip:${getClientIp(req)}`,
+              maxAttempts: 20,
+              windowMs: 15 * 60 * 1000,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many room creation requests. Please wait a few minutes.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!roomAllowed) return;
+        const body = await readJsonBody(req);
         const { room, hostCookieHeader } = await roomManager.createRoom({
           hostName: body.hostName,
           filters: normalizeRoomFiltersInput(body.filters),
@@ -1896,7 +2403,7 @@ export function createAppHandler({
             shareUrl: `/?room=${room.code}`,
             serverNow: now,
           },
-          buildSetCookieHeaderMap(hostCookieHeader),
+          buildSetCookieHeaderMap(account.setCookies, hostCookieHeader),
         );
       }
 
@@ -1905,25 +2412,35 @@ export function createAppHandler({
         const rawCode = roomMatch[1];
         if (req.method === 'GET') {
           const now = Date.now();
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: false }))) return;
           const room = await roomManager.getRoom(rawCode, req);
           if (!room) {
+            await recordRoomMiss(req, now);
             return sendJson(res, 404, { error: 'Watch room not found or expired.' });
           }
           return sendJson(res, 200, { room, serverNow: now });
         }
         if (req.method === 'DELETE') {
           const now = Date.now();
-          const { closed, clearedCookieHeader } = await roomManager.closeRoom({ rawCode, req });
-          return sendJson(
-            res,
-            200,
-            {
-              closed,
-              code: normalizeRoomCode(rawCode),
-              serverNow: now,
-            },
-            buildSetCookieHeaderMap(clearedCookieHeader),
-          );
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: true }))) return;
+          try {
+            const { closed, clearedCookieHeader } = await roomManager.closeRoom({ rawCode, req });
+            return sendJson(
+              res,
+              200,
+              {
+                closed,
+                code: normalizeRoomCode(rawCode),
+                serverNow: now,
+              },
+              buildSetCookieHeaderMap(clearedCookieHeader),
+            );
+          } catch (err) {
+            if (err?.statusCode === 403 || err?.statusCode === 404) {
+              await recordRoomMiss(req, now);
+            }
+            throw err;
+          }
         }
       }
 
@@ -1934,82 +2451,103 @@ export function createAppHandler({
 
         if (req.method === 'PATCH' && actionRoute === 'filters') {
           requireJsonContentType(req);
-          const body = await readJsonBody(req);
           const now = Date.now();
-          const room = await roomManager.updateRoomFilters({
-            rawCode,
-            req,
-            filters: normalizeRoomFiltersInput(body.filters),
-          });
-          return sendJson(res, 200, { room, serverNow: now });
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: true }))) return;
+          const body = await readJsonBody(req);
+          try {
+            const room = await roomManager.updateRoomFilters({
+              rawCode,
+              req,
+              filters: normalizeRoomFiltersInput(body.filters),
+            });
+            return sendJson(res, 200, { room, serverNow: now });
+          } catch (err) {
+            if (err?.statusCode === 403 || err?.statusCode === 404) {
+              await recordRoomMiss(req, now);
+            }
+            throw err;
+          }
         }
 
         if (req.method === 'POST' && actionRoute === 'spin') {
           requireJsonContentType(req);
+          const now = Date.now();
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: true }))) return;
           const body = await readJsonBody(req);
           if (body.filters !== undefined && !isPlainObject(body.filters)) {
             return sendJson(res, 400, { error: 'Invalid filters object.' });
           }
           const callerExcluded = validateExcludeIds(body.excludeIds);
-          if (
-            body.sliceIds !== undefined &&
-            (!Array.isArray(body.sliceIds) || body.sliceIds.some((id) => typeof id !== 'string'))
-          ) {
-            return sendJson(res, 400, { error: 'Invalid sliceIds array.' });
+          if (body.sliceIds !== undefined) {
+            validateIdArray(body.sliceIds, 'sliceIds');
           }
           const sliceIds = Array.isArray(body.sliceIds) ? body.sliceIds : null;
-          const now = Date.now();
-          const { effectiveCatalog } = await getFreshRecommendationsContext(now);
-          const { room, spin } = await roomManager.spinRoom({
-            rawCode,
-            req,
-            filtersOverride: normalizeRoomFiltersInput(body.filters ?? null),
-            pickTitleFn: ({ filters: effectiveFilters }) => {
-              const mappedFilters = mapRoomFiltersToCatalogFilters(effectiveFilters);
-              let eligible = getEligiblePool(
-                effectiveCatalog,
-                mappedFilters,
-                new Set(callerExcluded),
-              );
-              if (sliceIds && sliceIds.length > 0) {
-                const sliceSet = new Set(sliceIds);
-                eligible = eligible.filter((item) => sliceSet.has(item.id));
-              }
-              if (eligible.length === 0) {
-                const err = new Error(getEmptySpinMessage(mappedFilters, effectiveCatalog));
-                err.statusCode = 400;
-                throw err;
-              }
-              const selected = eligible[crypto.randomInt(0, eligible.length)];
-              if (sliceIds && sliceIds.length > 0) {
+          let cachedCtx = null;
+          try {
+            const { room, spin } = await roomManager.spinRoom({
+              rawCode,
+              req,
+              filtersOverride: normalizeRoomFiltersInput(body.filters ?? null),
+              pickTitleFn: async ({ filters: effectiveFilters }) => {
+                if (!cachedCtx) {
+                  cachedCtx = await getFreshRecommendationsContext(now);
+                }
+                const { effectiveCatalog } = cachedCtx;
+                const mappedFilters = mapRoomFiltersToCatalogFilters(effectiveFilters);
+                let eligible = getEligiblePool(
+                  effectiveCatalog,
+                  mappedFilters,
+                  new Set(callerExcluded),
+                );
+                if (sliceIds && sliceIds.length > 0) {
+                  const sliceSet = new Set(sliceIds);
+                  eligible = eligible.filter((item) => sliceSet.has(item.id));
+                }
+                if (eligible.length === 0) {
+                  const err = new Error(getEmptySpinMessage(mappedFilters, effectiveCatalog));
+                  err.statusCode = 400;
+                  throw err;
+                }
+                const selected = eligible[crypto.randomInt(0, eligible.length)];
+                if (sliceIds && sliceIds.length > 0) {
+                  return {
+                    selected,
+                    winnerIndex: sliceIds.indexOf(selected.id),
+                    sliceIds,
+                  };
+                }
                 return {
                   selected,
-                  winnerIndex: sliceIds.indexOf(selected.id),
-                  sliceIds,
+                  winnerIndex: eligible.indexOf(selected),
                 };
-              }
-              return {
-                selected,
-                winnerIndex: eligible.indexOf(selected),
-              };
-            },
-          });
-          return sendJson(res, 200, {
-            room,
-            spin,
-            selected: spin.selected,
-            serverNow: now,
-          });
+              },
+            });
+            return sendJson(res, 200, {
+              room,
+              spin,
+              selected: spin.selected,
+              serverNow: now,
+            });
+          } catch (err) {
+            if (err?.statusCode === 403 || err?.statusCode === 404) {
+              await recordRoomMiss(req, now);
+            }
+            throw err;
+          }
         }
 
         if (req.method === 'POST' && actionRoute === 'knockout') {
           requireJsonContentType(req);
+          const now = Date.now();
+          if (!(await enforceRoomAccessGate(req, res, now, { requireHostCookie: true }))) return;
           const body = await readJsonBody(req);
           if (body.filters !== undefined && !isPlainObject(body.filters)) {
             return sendJson(res, 400, { error: 'Invalid filters object.' });
           }
           const callerExcluded = validateExcludeIds(body.excludeIds);
-          const now = Date.now();
+          if (body.contestantIds !== undefined && body.contestantIds !== null) {
+            validateIdArray(body.contestantIds, 'contestantIds');
+          }
           let poolTitles = [];
           if (body.action === 'start') {
             const existingRoom = await roomManager.getRoom(rawCode, req);
@@ -2032,24 +2570,45 @@ export function createAppHandler({
               }
             }
           }
-          const room = await roomManager.updateKnockout({
-            rawCode,
-            req,
-            action: body.action,
-            poolTitles,
-            contestantIds: body.contestantIds ?? null,
-          });
-          return sendJson(res, 200, {
-            room,
-            knockout: room.knockout,
-            serverNow: now,
-          });
+          try {
+            const room = await roomManager.updateKnockout({
+              rawCode,
+              req,
+              action: body.action,
+              poolTitles,
+              contestantIds: body.contestantIds ?? null,
+            });
+            return sendJson(res, 200, {
+              room,
+              knockout: room.knockout,
+              serverNow: now,
+            });
+          } catch (err) {
+            if (err?.statusCode === 403 || err?.statusCode === 404) {
+              await recordRoomMiss(req, now);
+            }
+            throw err;
+          }
         }
       }
 
       if (req.method === 'GET' && pathname === '/api/where-to-watch') {
+        const now = Date.now();
+        const whereGate = await rateLimiter.consume({
+          bucketKey: `where:ip:${getClientIp(req)}`,
+          maxAttempts: whereMaxPerWindow,
+          windowMs: publicWindowMs,
+          nowMs: now,
+        });
+        if (!whereGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many provider lookup requests. Please wait a moment and try again.',
+            whereGate.retryAfterMs,
+          );
+        }
         const id = reqUrl.searchParams.get('id');
-        const { effectiveCatalog } = await getFreshRecommendationsContext(Date.now());
+        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         if (!id || !effectiveCatalog.allItemsById.has(id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
@@ -2099,10 +2658,12 @@ export function createAppHandler({
 
         if (fs.statSync(realFilePath).isFile()) {
           const ext = path.extname(realFilePath).toLowerCase();
+          const hsts = isSecureRequest(req) ? { 'Strict-Transport-Security': HSTS_HEADER } : {};
           res.writeHead(200, {
             'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
             'Cache-Control': 'no-store',
             ...SECURITY_HEADERS,
+            ...hsts,
             'Content-Security-Policy': cspHeader,
           });
           const stream = fs.createReadStream(realFilePath);
@@ -2121,10 +2682,21 @@ export function createAppHandler({
       if (status >= 500) {
         console.error(`[server] ${req.method} ${req.url} failed:`, err);
       }
+      const extraHeaders = { ...buildSetCookieHeaderMap(pendingSetCookies) };
+      if (status === 429 && Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0) {
+        extraHeaders['Retry-After'] = String(Math.max(1, Math.ceil(err.retryAfterMs / 1000)));
+      }
       const message = status >= 500 ? 'Internal Server Error' : err.message || 'Request failed.';
-      return sendJson(res, status, { error: message }, buildSetCookieHeaderMap(pendingSetCookies));
+      return sendJson(res, status, { error: message }, extraHeaders);
     }
   };
+}
+
+function applyServerTimeouts(server) {
+  server.requestTimeout = 15_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 5_000;
+  return server;
 }
 
 /**
@@ -2132,7 +2704,7 @@ export function createAppHandler({
  * @param {object} options
  */
 export function createAppServer(options) {
-  return http.createServer(createAppHandler(options));
+  return applyServerTimeouts(http.createServer(createAppHandler(options)));
 }
 
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2227,6 +2799,7 @@ export function createRuntimeHandler() {
     supabaseSecretKey: process.env.SUPABASE_SECRET_KEY || '',
     supabasePublishableKey: process.env.SUPABASE_PUBLISHABLE_KEY || '',
     supabaseKeyPrefix: process.env.SUPABASE_KEY_PREFIX || undefined,
+    allowedOrigins: process.env.ALLOWED_ORIGINS || '',
     autofillRateLimit,
   });
 }
@@ -2302,7 +2875,7 @@ if (isDirectExecution()) {
   loadLocalEnvFile(resolveBundledPath('.env'));
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
-  const server = http.createServer(createRuntimeHandler());
+  const server = applyServerTimeouts(http.createServer(createRuntimeHandler()));
 
   server.listen(port, host, () => {
     console.log(`Spin The Wheel server running at http://${host}:${port}`);

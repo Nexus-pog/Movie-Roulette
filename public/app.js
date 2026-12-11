@@ -366,6 +366,12 @@
   let roomSessionEpoch = 0;
   let hostSpinPending = false;
   let hostKnockoutPending = false;
+  let roomReconcilePromise = null;
+  let roomReconcileQueued = false;
+  let pendingBroadcastAnimate = false;
+  let roomBroadcastDeferredTimer = null;
+  const roomBroadcastTimestamps = [];
+  const roomCancelledSpinIds = new Set();
   let mutationInFlight = false;
   let expirySyncInFlight = false;
   let lastExpirySyncAt = 0;
@@ -1072,6 +1078,7 @@
 
   function clearPrivateViewState() {
     sessionState = { authenticated: false, authMode: 'guest', supabaseUser: null, session: null };
+    adminPinToken = '';
     pendingSaveId = null;
     pendingEmailConfirmation = null;
     currentWinnerId = null;
@@ -1083,6 +1090,7 @@
     openNoteEditorIds.clear();
     noteDraftById.clear();
     ratingErrorById.clear();
+    if (els.recAdminPinInput) els.recAdminPinInput.value = '';
     if (els.authEmail) els.authEmail.value = '';
     if (els.authSessionId) els.authSessionId.value = '';
     if (els.authPassword) els.authPassword.value = '';
@@ -2675,7 +2683,8 @@
       els.authTabRegister.textContent = isEmail ? 'Create Account' : 'Create Session';
     }
     if (els.authPassword) {
-      els.authPassword.placeholder = isEmail ? 'Minimum 6 characters' : 'Minimum 8 characters';
+      els.authPassword.placeholder =
+        authMode === 'register' || !isEmail ? 'Minimum 8 characters' : 'Account password';
     }
     if (!isEmail) {
       pendingEmailConfirmation = null;
@@ -2700,6 +2709,9 @@
     if (els.authConfirmRow) els.authConfirmRow.hidden = !isRegister;
     if (els.authPassword) {
       els.authPassword.autocomplete = isRegister ? 'new-password' : 'current-password';
+      els.authPassword.minLength = isRegister ? 8 : 6;
+      els.authPassword.placeholder =
+        isRegister || !isEmail ? 'Minimum 8 characters' : 'Account password';
     }
     if (els.authSubmitBtn) {
       if (isEmail) {
@@ -2770,10 +2782,38 @@
     }
   }
 
-  function openSessionModal(defaultTab = 'login', nextPendingPickId = null, initialFeedback = '') {
+  function isEmailAuthenticated() {
+    return Boolean(apiAvailable && sessionState.authenticated && sessionState.authMode === 'supabase');
+  }
+
+  function closeDialogsBeforeAuthModal() {
+    [els.moodModal, els.recommendModal, els.roomModal].forEach((dlg) => {
+      if (dlg?.open) {
+        try {
+          dlg.close?.();
+        } catch {
+          // Ignore dialog close errors in non-DOM test mocks
+        }
+      }
+    });
+  }
+
+  function requireEmailAuthForFeature(featureLabel) {
+    if (!apiAvailable || isEmailAuthenticated()) return true;
+    closeDialogsBeforeAuthModal();
+    const promptMsg =
+      sessionState.authMode === 'session'
+        ? `Sign in with a verified Email account to ${featureLabel} (Session IDs only store watchlists).`
+        : `Sign in with a verified Email account to ${featureLabel}.`;
+    openSessionModal('login', null, promptMsg, { forceEmailAuth: true });
+    showToast(`Email sign-in required to ${featureLabel}.`);
+    return false;
+  }
+
+  function openSessionModal(defaultTab = 'login', nextPendingPickId = null, initialFeedback = '', options = {}) {
     pendingSaveId = nextPendingPickId || null;
     pendingEmailConfirmation = null;
-    showAuthViewWhileSignedIn = false;
+    showAuthViewWhileSignedIn = Boolean(options?.forceEmailAuth);
     authMode = defaultTab === 'register' ? 'register' : 'login';
     authMethod = publicConfig.supabaseConfigured ? 'email' : 'session';
     if (els.authEmail) els.authEmail.value = '';
@@ -2828,9 +2868,9 @@
         return;
       }
       if (authMode === 'register') {
-        if (password.trim().length === 0 || password.length < 6 || password.length > 128) {
+        if (password.trim().length === 0 || password.length < 8 || password.length > 128) {
           if (els.sessionFeedback) {
-            els.sessionFeedback.textContent = 'Password must be 6–128 characters and not whitespace only.';
+            els.sessionFeedback.textContent = 'Password must be 8–128 characters and not whitespace only.';
           }
           els.authPassword?.focus();
           return;
@@ -2931,6 +2971,7 @@
 
         applySessionResponse(data);
         await hydrateSessionMeAfterAuth();
+        await refreshCatalogAndRecommendations({ preserveSlices: Boolean(activeRoom) }).catch(() => {});
       } else {
         const endpoint = authMode === 'register' ? '/api/sessions/register' : '/api/sessions/login';
         data = await apiJson(endpoint, {
@@ -3023,6 +3064,7 @@
       clearPrivateViewState();
       await closeDialog(els.sessionModal);
       renderPoolAndWheel(Boolean(activeRoom));
+      await refreshCatalogAndRecommendations({ preserveSlices: true }).catch(() => {});
       motion.animateLedgerUnlock(els.panelQueue);
       motion.animateLedgerUnlock(els.panelArchive);
     }
@@ -3496,6 +3538,10 @@
   }
 
   function teardownRoomRealtime() {
+    if (roomBroadcastDeferredTimer !== null) {
+      clearTimeout(roomBroadcastDeferredTimer);
+      roomBroadcastDeferredTimer = null;
+    }
     if (roomRealtimeClient) {
       try {
         roomRealtimeClient.close();
@@ -3548,6 +3594,10 @@
     roomActiveAnimatingSpinId = null;
     roomLastKnockoutKey = null;
     roomActiveAnimatingKnockoutKey = null;
+    roomCancelledSpinIds.clear();
+    roomReconcileQueued = false;
+    roomBroadcastTimestamps.length = 0;
+    pendingBroadcastAnimate = false;
     spinInFlight = false;
     pendingFilterRedraw = false;
   }
@@ -3566,7 +3616,12 @@
     const targetRoomCode = activeRoom.code;
     const startEpoch = roomSessionEpoch;
     const spinKey = spin.spinId || `${spin.id}:${spin.startedAt || ''}`;
-    if (spinKey && (spinKey === roomLastSettledSpinId || spinKey === roomActiveAnimatingSpinId)) {
+    if (
+      spinKey &&
+      (spinKey === roomLastSettledSpinId ||
+        spinKey === roomActiveAnimatingSpinId ||
+        roomCancelledSpinIds.has(spinKey))
+    ) {
       return;
     }
     roomActiveAnimatingSpinId = spinKey;
@@ -3625,6 +3680,9 @@
         els.needleReadout?.classList.remove('locked-in');
         motion.animateSpinStart(els.wheelShell, null, els.spinBtn);
         const spinResult = await wheel.spinToIndex(winnerIndex);
+        if (spinResult?.cancelled && spinKey) {
+          roomCancelledSpinIds.add(spinKey);
+        }
         if (
           spinResult?.cancelled ||
           !activeRoom ||
@@ -3768,28 +3826,46 @@
     }
   }
 
-  async function reconcileRoomStateFromServer(code) {
+  async function runSingleRoomReconcile(code) {
     if (!apiAvailable || !activeRoom || activeRoom.code !== code) return;
     const startEpoch = roomSessionEpoch;
     try {
       const data = await apiJson(`/api/rooms/${encodeURIComponent(code)}`, { method: 'GET' });
       if (!data?.room || !activeRoom || activeRoom.code !== code || roomSessionEpoch !== startEpoch) return;
+      const animateKo = pendingBroadcastAnimate;
+      pendingBroadcastAnimate = false;
+
       const prevFiltersJson = JSON.stringify(activeRoom.filters || {});
+      const prevKoKey = roomLastKnockoutKey;
       activeRoom = { ...data.room, isHost: Boolean(data.room.isHost) };
       if (!activeRoom.isHost && JSON.stringify(activeRoom.filters || {}) !== prevFiltersJson) {
         applyRoomFiltersToLocalState(activeRoom.filters);
         renderPoolAndWheel(false);
         applyRoomControlLocks();
       }
-      if (shouldReplayActiveSpin(activeRoom)) {
-        await settleRoomSpin(activeRoom.activeSpin, { animate: true });
+      if (!activeRoom.knockout && prevKoKey && prevKoKey !== 'none' && !spinInFlight && !wheel.isSpinning()) {
+        await applyRoomKnockoutUpdate(null, { action: 'reset', animate: false });
       }
-      if (!activeRoom || activeRoom.code !== code || roomSessionEpoch !== startEpoch) return;
-      if (!spinInFlight && !wheel.isSpinning()) {
-        if (activeRoom.knockout) {
-          await applyRoomKnockoutUpdate(activeRoom.knockout, { action: 'sync', animate: false });
-        } else if (roomLastKnockoutKey && roomLastKnockoutKey !== 'none') {
-          await applyRoomKnockoutUpdate(null, { action: 'reset', animate: false });
+      const nextSpin = activeRoom.activeSpin;
+      const nextSpinKey = nextSpin ? (nextSpin.spinId || `${nextSpin.id}:${nextSpin.startedAt || ''}`) : '';
+      const spinNeedsReplay =
+        shouldReplayActiveSpin(activeRoom) &&
+        Boolean(nextSpinKey) &&
+        nextSpinKey !== roomLastSettledSpinId &&
+        nextSpinKey !== roomActiveAnimatingSpinId &&
+        !roomCancelledSpinIds.has(nextSpinKey);
+      if (spinNeedsReplay) {
+        void settleRoomSpin(activeRoom.activeSpin, { animate: true });
+      } else if (!spinInFlight && !wheel.isSpinning() && activeRoom.knockout) {
+        const nextKoKey = getKnockoutSettlementKey(activeRoom.knockout);
+        if (nextKoKey !== prevKoKey) {
+          const inferredAction = animateKo
+            ? (activeRoom.knockout.lastEliminated ? 'round' : 'start')
+            : 'sync';
+          void applyRoomKnockoutUpdate(activeRoom.knockout, {
+            action: inferredAction,
+            animate: animateKo && inferredAction !== 'start' && inferredAction !== 'sync',
+          });
         }
       }
       if (activeRoom?.code === code && roomSessionEpoch === startEpoch) {
@@ -3808,52 +3884,82 @@
     }
   }
 
+  function reconcileRoomStateFromServer(code, { animateKnockout = false } = {}) {
+    if (!apiAvailable || !activeRoom || activeRoom.code !== code) return Promise.resolve();
+    if (animateKnockout) pendingBroadcastAnimate = true;
+
+    if (roomReconcilePromise) {
+      roomReconcileQueued = true;
+      return roomReconcilePromise;
+    }
+
+    const startEpoch = roomSessionEpoch;
+    roomReconcilePromise = (async () => {
+      do {
+        roomReconcileQueued = false;
+        await runSingleRoomReconcile(code);
+      } while (
+        roomReconcileQueued &&
+        activeRoom &&
+        activeRoom.code === code &&
+        roomSessionEpoch === startEpoch
+      );
+    })().finally(() => {
+      roomReconcilePromise = null;
+      roomReconcileQueued = false;
+    });
+
+    return roomReconcilePromise;
+  }
+
+  function scheduleBroadcastReconcile(code, { animateKnockout = false } = {}) {
+    if (!apiAvailable || !activeRoom || activeRoom.code !== code) return;
+    if (animateKnockout) pendingBroadcastAnimate = true;
+    const now = Date.now();
+    while (roomBroadcastTimestamps.length > 0 && now - roomBroadcastTimestamps[0] > 2000) {
+      roomBroadcastTimestamps.shift();
+    }
+    if (roomBroadcastTimestamps.length < 6) {
+      roomBroadcastTimestamps.push(now);
+      reconcileRoomStateFromServer(code, { animateKnockout });
+      return;
+    }
+    if (roomBroadcastDeferredTimer === null) {
+      const startEpoch = roomSessionEpoch;
+      roomBroadcastDeferredTimer = setTimeout(() => {
+        roomBroadcastDeferredTimer = null;
+        if (activeRoom?.code === code && roomSessionEpoch === startEpoch) {
+          roomBroadcastTimestamps.push(Date.now());
+          reconcileRoomStateFromServer(code);
+        }
+      }, 450);
+    }
+  }
+
   function handleRoomBroadcast(eventName, payload) {
     if (!activeRoom) return;
     if (payload?.code && payload.code !== activeRoom.code) return;
 
     if (eventName === 'room_closed') {
-      resetActiveRoomState();
-      applyRoomControlLocks();
-      renderRecommendedNavControls();
-      renderMediumBreakdown();
-      renderRoomUi();
-      renderPoolAndWheel(false, { force: true });
-      showToast('The Host ended this Watch Room.');
+      scheduleBroadcastReconcile(activeRoom.code);
       return;
     }
 
     if (eventName === 'filters_updated') {
       if (activeRoom.isHost) return;
-      if (payload?.room) {
-        activeRoom = { ...payload.room, isHost: false };
-      } else if (payload?.filters) {
-        activeRoom.filters = payload.filters;
-      }
-      applyRoomFiltersToLocalState(payload?.filters || activeRoom.filters);
-      renderPoolAndWheel(false);
-      applyRoomControlLocks();
-      renderRoomUi();
+      scheduleBroadcastReconcile(activeRoom.code);
       return;
     }
 
     if (eventName === 'spin_started') {
       if (hostSpinPending) return;
-      const spin = payload?.spin || payload?.room?.activeSpin || null;
-      if (payload?.room) {
-        activeRoom = { ...payload.room, isHost: activeRoom.isHost };
-      }
-      settleRoomSpin(spin, { animate: true });
+      scheduleBroadcastReconcile(activeRoom.code);
       return;
     }
 
     if (eventName === 'knockout_updated') {
       if (hostKnockoutPending || (activeRoom.isHost && payload?.action !== 'sync')) return;
-      const ko = payload?.knockout ?? payload?.room?.knockout ?? null;
-      if (payload?.room) {
-        activeRoom = { ...payload.room, isHost: activeRoom.isHost };
-      }
-      applyRoomKnockoutUpdate(ko, { action: payload?.action || 'round', animate: true });
+      scheduleBroadcastReconcile(activeRoom.code, { animateKnockout: true });
     }
   }
 
@@ -3872,10 +3978,7 @@
       }
       const fallbackName = room.isHost
         ? room.hostName || 'Host'
-        : roomDisplayName ||
-          (sessionState.authenticated
-            ? sessionState.supabaseUser?.email || sessionState.session?.id || 'Guest'
-            : 'Guest');
+        : roomDisplayName || 'Guest';
       let hasJoinedOnce = false;
       roomRealtimeClient = global.CR.realtime.createRoomRealtimeClient({
         wsUrl: publicConfig.realtimeWsUrl,
@@ -3917,6 +4020,7 @@
 
   async function createRoom(hostName = '') {
     if (!apiAvailable || roomInFlight) return null;
+    if (!requireEmailAuthForFeature('create a Watch Room')) return null;
     roomInFlight = true;
     if (els.roomCreateSubmitBtn) els.roomCreateSubmitBtn.disabled = true;
     try {
@@ -5009,7 +5113,7 @@
   }
 
   async function runDuplicateCheck(title, year) {
-    if (!apiAvailable) return;
+    if (!apiAvailable || !isEmailAuthenticated()) return;
     const cleanTitle = String(title || '').trim();
     if (!cleanTitle) {
       renderDuplicateBanner(null);
@@ -5060,6 +5164,7 @@
   }
 
   function openManualReviewPanel(statusMessage = '') {
+    if (apiAvailable && !requireEmailAuthForFeature('submit a friend recommendation')) return;
     if (statusMessage && els.recLookupStatus) {
       els.recLookupStatus.textContent = statusMessage;
     } else if (els.recLookupStatus) {
@@ -5250,6 +5355,7 @@
 
   function openMoodModal() {
     if (isRoomGuest() || !els.moodModal) return;
+    if (!requireEmailAuthForFeature('use the AI Mood Wheel')) return;
     if (els.moodFeedback) {
       els.moodFeedback.textContent = apiAvailable
         ? ''
@@ -5343,9 +5449,11 @@
   async function openRecommendModal() {
     if (!els.recommendModal) return;
     if (els.recLookupStatus) {
-      els.recLookupStatus.textContent = apiAvailable
-        ? ''
-        : 'Offline Preview · Start the local server (npm start) to add and sync friend recommendations.';
+      els.recLookupStatus.textContent = !apiAvailable
+        ? 'Offline Preview · Start the local server (npm start) to add and sync friend recommendations.'
+        : isEmailAuthenticated()
+          ? ''
+          : 'Sign in with a verified Email account to autofill, submit, or vote on friend recommendations.';
     }
     if (els.recAutofillBtn) els.recAutofillBtn.disabled = !apiAvailable || autofillInFlight;
     if (els.recManualBtn) els.recManualBtn.disabled = !apiAvailable;
@@ -5364,6 +5472,7 @@
   async function handleAutofillSubmit(e) {
     e.preventDefault();
     if (autofillInFlight) return;
+    if (!requireEmailAuthForFeature('use Gemini auto-fill')) return;
 
     const title = (els.recTitleInput?.value || '').trim();
     if (!title) {
@@ -5445,6 +5554,7 @@
 
   async function handleAcceptRecommendation() {
     if (!apiAvailable || recMutationInFlight) return;
+    if (!requireEmailAuthForFeature('submit a friend recommendation')) return;
     const payload = {
       title: (els.recEditTitle?.value || '').trim(),
       year: (els.recEditYear?.value || '').trim(),
@@ -5505,6 +5615,7 @@
 
   async function handleVerifyAdminPin() {
     if (!apiAvailable || recMutationInFlight) return;
+    if (!requireEmailAuthForFeature('verify the moderator PIN')) return;
     const pin = (els.recAdminPinInput?.value || '').trim();
     if (!pin) {
       if (els.recBatchFeedback) els.recBatchFeedback.textContent = 'Enter a moderator PIN first.';
@@ -5553,6 +5664,7 @@
 
   async function handleVoteRecommendation(target) {
     if (!apiAvailable || recMutationInFlight) return;
+    if (!requireEmailAuthForFeature('vote on friend recommendations')) return;
     const reviewVisible = Boolean(els.recReviewPanel && !els.recReviewPanel.hidden);
     const voterName = (
       (reviewVisible ? els.recEditFriend?.value : '') ||
@@ -5588,6 +5700,7 @@
 
   async function handleSyncRecommendationsNow() {
     if (!apiAvailable || recMutationInFlight || suggestOnlyMode) return;
+    if (!requireEmailAuthForFeature('sync recommendations')) return;
     const pin = getResolvedAdminPin();
     if (recommendationsState.adminPinRequired && !pin) {
       if (els.recBatchFeedback) els.recBatchFeedback.textContent = 'Enter moderator PIN above before syncing.';
@@ -5623,6 +5736,7 @@
 
   async function handleRemoveRecommendation(target) {
     if (!apiAvailable || recMutationInFlight || suggestOnlyMode) return;
+    if (!requireEmailAuthForFeature('remove recommendations')) return;
     const pin = getResolvedAdminPin();
     if (recommendationsState.adminPinRequired && !pin) {
       if (els.recBatchFeedback) els.recBatchFeedback.textContent = 'Enter moderator PIN above before removing.';
@@ -5888,6 +6002,7 @@
       });
       applySessionResponse(data);
       guestExcludedIds.clear();
+      await refreshCatalogAndRecommendations({ preserveSlices: true }).catch(() => {});
       return { completed: true, data };
     } catch (err) {
       return {

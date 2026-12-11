@@ -17,6 +17,8 @@ import {
   reconcileRecommendations,
   removeRecommendation,
   voteRecommendation,
+  sanitizeRecommendationForClient,
+  sanitizeRecommendationsStateForClient,
   buildEffectiveCatalog,
   buildRecommendationsMeta,
 } from '../src/recommendations.js';
@@ -351,5 +353,90 @@ describe('Wave 1 recommendations polish and voting', () => {
       () => voteRecommendation(activeVote.state, { id: 'missing-id' }, 'Maya'),
       (err) => err.statusCode === 404,
     );
+  });
+
+  it('deduplicates votes by verified voterId even past 20 voters or changed display names, and strips PII in client sanitizers', () => {
+    const t0 = 1_700_000_000_000;
+    const added = addPendingRecommendation(
+      {},
+      {
+        title: 'Verified Dedupe Film',
+        year: '2024',
+        language: 'English',
+        type: 'movie',
+        tier: 'underrated',
+        synopsis: 'Tests user-ID vote deduplication.',
+        recommendedBy: 'Alice',
+      },
+      baseCatalog,
+      t0,
+      5,
+      'user-alice',
+    );
+    const pendingId = added.accepted.pendingId;
+
+    // Same user ID cannot vote again even by spoofing a different voterName
+    const selfDup = voteRecommendation(added.state, { pendingId }, 'DifferentName', 'user-alice');
+    assert.equal(selfDup.alreadyVoted, true);
+    assert.equal(selfDup.entry.votes, 1);
+
+    // Fill 22 distinct verified voter IDs (past MAX_STORED_VOTERS = 20)
+    let state = selfDup.state;
+    for (let i = 1; i <= 22; i += 1) {
+      const res = voteRecommendation(state, { pendingId }, 'Friend', `user-${i}`);
+      assert.equal(res.alreadyVoted, false);
+      state = res.state;
+    }
+    assert.equal(state.pending[0].votes, 23);
+
+    // User #22 (past the 20-voter display cap!) is STILL blocked from double-voting
+    const dupPastCap = voteRecommendation(state, { pendingId }, 'SpoofedName', 'user-22');
+    assert.equal(dupPastCap.alreadyVoted, true);
+    assert.equal(dupPastCap.entry.votes, 23);
+
+    // Sync carries voterIds over to active, and client sanitizers strip voters, voterIds, submittedByUserId, and retired
+    const synced = applyBatchSync(dupPastCap.state, baseCatalog, t0 + 1000, 5);
+    const activeEntry = synced.state.active[0];
+    const dupActive = voteRecommendation(synced.state, { id: activeEntry.id }, 'Spoofed', 'user-22');
+    assert.equal(dupActive.alreadyVoted, true);
+
+    const removed = removeRecommendation(dupActive.state, { id: activeEntry.id });
+    assert.equal(removed.state.retired.length, 1);
+
+    const sanitizedPending = sanitizeRecommendationForClient(dupPastCap.state.pending[0], false);
+    assert.equal(sanitizedPending.votes, 23);
+    assert.equal(sanitizedPending.voters, undefined);
+    assert.equal(sanitizedPending.voterIds, undefined);
+    assert.equal(sanitizedPending.submittedByUserId, undefined);
+
+    const sanitizedState = sanitizeRecommendationsStateForClient({
+      ...dupActive.state,
+      retired: removed.state.retired,
+    });
+    assert.equal(sanitizedState.retired, undefined);
+    assert.equal(sanitizedState.active[0].voters, undefined);
+    assert.equal(sanitizedState.active[0].voterIds, undefined);
+
+    // checkRecommendationDuplicate strips voters, voterIds, and submittedByUserId from pending & active match
+    const pendingDup = checkRecommendationDuplicate(
+      { title: 'Verified Dedupe Film', year: '2024' },
+      dupPastCap.state,
+      baseCatalog,
+    );
+    assert.equal(pendingDup.kind, 'pending');
+    assert.equal(pendingDup.match.votes, 23);
+    assert.equal(pendingDup.match.voters, undefined);
+    assert.equal(pendingDup.match.voterIds, undefined);
+    assert.equal(pendingDup.match.submittedByUserId, undefined);
+
+    const activeDup = checkRecommendationDuplicate(
+      { title: 'Verified Dedupe Film', year: '2024' },
+      dupActive.state,
+      baseCatalog,
+    );
+    assert.equal(activeDup.kind, 'active');
+    assert.equal(activeDup.match.voters, undefined);
+    assert.equal(activeDup.match.voterIds, undefined);
+    assert.equal(activeDup.match.submittedByUserId, undefined);
   });
 });

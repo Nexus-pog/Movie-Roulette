@@ -32,6 +32,7 @@ function emptyRecommendationsState() {
 }
 
 const MAX_STORED_VOTERS = 20;
+const MAX_STORED_VOTER_IDS = 500;
 
 function sanitizeText(value, maxLen) {
   if (typeof value !== 'string') return '';
@@ -106,9 +107,30 @@ function normalizeVotesAndVoters(entry, fallbackVoter) {
     pushVoter(fallbackVoter || 'Friend');
   }
 
+  const rawVoterIds = Array.isArray(entry?.voterIds) ? entry.voterIds : [];
+  const voterIds = [];
+  const seenVoterIds = new Set();
+  const pushVoterId = (idValue) => {
+    const cleanId = sanitizeText(String(idValue ?? ''), 128);
+    if (!cleanId) return;
+    const key = cleanId.toLowerCase();
+    if (seenVoterIds.has(key)) return;
+    seenVoterIds.add(key);
+    if (voterIds.length < MAX_STORED_VOTER_IDS) {
+      voterIds.push(cleanId);
+    }
+  };
+  for (const candidateId of rawVoterIds) {
+    pushVoterId(candidateId);
+  }
+  const submittedByUserId = sanitizeText(String(entry?.submittedByUserId ?? ''), 128);
+  if (submittedByUserId && rawVoterIds.length === 0) {
+    pushVoterId(submittedByUserId);
+  }
+
   const rawVotes = Number.isInteger(entry?.votes) && entry.votes >= 1 ? entry.votes : voters.length;
-  const votes = Math.max(rawVotes, voters.length, 1);
-  return { votes, voters };
+  const votes = Math.max(rawVotes, voters.length, voterIds.length, 1);
+  return { votes, voters, voterIds, submittedByUserId };
 }
 
 function sanitizeStoredItem(entry, isActive = false) {
@@ -123,7 +145,7 @@ function sanitizeStoredItem(entry, isActive = false) {
   const language = sanitizeText(entry.language, 60) || 'English';
   const subcategory = sanitizeText(entry.subcategory, 80) || 'Friend Recommendations';
   const recommendedBy = sanitizeText(entry.recommendedBy, 40) || 'Friend';
-  const { votes, voters } = normalizeVotesAndVoters(entry, recommendedBy);
+  const { votes, voters, voterIds, submittedByUserId } = normalizeVotesAndVoters(entry, recommendedBy);
 
   if (!isActive) {
     const pendingId = sanitizeText(entry.pendingId, 64);
@@ -140,6 +162,8 @@ function sanitizeStoredItem(entry, isActive = false) {
       recommendedBy,
       votes,
       voters,
+      ...(voterIds.length > 0 ? { voterIds } : {}),
+      ...(submittedByUserId ? { submittedByUserId } : {}),
       acceptedAt: Number.isFinite(entry.acceptedAt) ? entry.acceptedAt : Date.now(),
       autofillSource: entry.autofillSource === 'gemini' ? 'gemini' : 'manual',
     };
@@ -167,6 +191,8 @@ function sanitizeStoredItem(entry, isActive = false) {
     recommendedBy,
     votes,
     voters,
+    ...(voterIds.length > 0 ? { voterIds } : {}),
+    ...(submittedByUserId ? { submittedByUserId } : {}),
     acceptedAt: Number.isFinite(entry.acceptedAt) ? entry.acceptedAt : Date.now(),
     syncedAt: Number.isFinite(entry.syncedAt) ? entry.syncedAt : Date.now(),
     isFriendRecommended: true,
@@ -329,7 +355,7 @@ export function checkRecommendationDuplicate(candidate, recState, baseCatalog) {
     return {
       kind: 'pending',
       message: `Already waiting in Pending batch (recommended by ${pendingMatch.recommendedBy}).`,
-      match: pendingMatch,
+      match: sanitizeRecommendationForClient(pendingMatch, false),
     };
   }
 
@@ -338,7 +364,7 @@ export function checkRecommendationDuplicate(candidate, recState, baseCatalog) {
     return {
       kind: 'active',
       message: `Already active in Friend Recommendations (recommended by ${activeMatch.recommendedBy}).`,
-      match: activeMatch,
+      match: sanitizeRecommendationForClient(activeMatch, true),
     };
   }
 
@@ -349,7 +375,7 @@ export function checkRecommendationDuplicate(candidate, recState, baseCatalog) {
       return {
         kind: 'active',
         message: `Already active in Friend Recommendations (recommended by ${activeByCatalog.recommendedBy}).`,
-        match: activeByCatalog,
+        match: sanitizeRecommendationForClient(activeByCatalog, true),
       };
     }
 
@@ -360,7 +386,7 @@ export function checkRecommendationDuplicate(candidate, recState, baseCatalog) {
       return {
         kind: 'pending',
         message: `Already waiting in Pending batch (recommended by ${pendingByCatalog.recommendedBy}).`,
-        match: pendingByCatalog,
+        match: sanitizeRecommendationForClient(pendingByCatalog, false),
       };
     }
 
@@ -406,7 +432,7 @@ export function applyBatchSync(recState, baseCatalog, nowMs = Date.now()) {
     }
 
     const catalogMatch = (baseCatalog?.items || []).find((item) => isSameTitleAndYear(entry, item));
-    const { votes, voters } = normalizeVotesAndVoters(entry, entry.recommendedBy);
+    const { votes, voters, voterIds, submittedByUserId } = normalizeVotesAndVoters(entry, entry.recommendedBy);
     if (catalogMatch) {
       if (
         suppressedSet.has(catalogMatch.id) ||
@@ -431,6 +457,8 @@ export function applyBatchSync(recState, baseCatalog, nowMs = Date.now()) {
         recommendedBy: entry.recommendedBy,
         votes,
         voters,
+        ...(voterIds.length > 0 ? { voterIds } : {}),
+        ...(submittedByUserId ? { submittedByUserId } : {}),
         acceptedAt: entry.acceptedAt,
         syncedAt: nowMs,
         isFriendRecommended: true,
@@ -463,6 +491,8 @@ export function applyBatchSync(recState, baseCatalog, nowMs = Date.now()) {
       recommendedBy: entry.recommendedBy,
       votes,
       voters,
+      ...(voterIds.length > 0 ? { voterIds } : {}),
+      ...(submittedByUserId ? { submittedByUserId } : {}),
       acceptedAt: entry.acceptedAt,
       syncedAt: nowMs,
       isFriendRecommended: true,
@@ -523,6 +553,7 @@ export function reconcileRecommendations(
  * @param {{ items: Array<object> }} baseCatalog
  * @param {number} [nowMs]
  * @param {number} [quota]
+ * @param {string} [voterId]
  */
 export function addPendingRecommendation(
   recState,
@@ -530,10 +561,12 @@ export function addPendingRecommendation(
   baseCatalog,
   nowMs = Date.now(),
   quota = DEFAULT_BATCH_QUOTA,
+  voterId = '',
 ) {
   const safeState = recState || emptyRecommendationsState();
   const effectiveQuota = clampBatchQuota(quota);
   const clean = validateRecommendationInput(payload);
+  const cleanVoterId = sanitizeText(typeof voterId === 'string' ? voterId : '', 128);
 
   const dup = checkRecommendationDuplicate(clean, safeState, baseCatalog);
   if (dup.kind === 'pending' || dup.kind === 'active') {
@@ -553,6 +586,7 @@ export function addPendingRecommendation(
     ...clean,
     votes: 1,
     voters: [clean.recommendedBy],
+    ...(cleanVoterId ? { voterIds: [cleanVoterId], submittedByUserId: cleanVoterId } : {}),
     acceptedAt: nowMs,
   };
 
@@ -632,15 +666,55 @@ export function removeRecommendation(recState, target = {}) {
   return { state: safeState, removed: false };
 }
 
-function applyVoteToEntry(entry, rawVoterName) {
+function applyVoteToEntry(entry, rawVoterName, rawVoterId = '') {
   const voter =
     sanitizeText(typeof rawVoterName === 'string' ? rawVoterName : '', 40) || 'Friend';
-  const { votes, voters } = normalizeVotesAndVoters(entry, entry.recommendedBy);
+  const cleanVoterId = sanitizeText(typeof rawVoterId === 'string' ? rawVoterId : '', 128);
+  const { votes, voters, voterIds, submittedByUserId } = normalizeVotesAndVoters(entry, entry.recommendedBy);
+
+  if (cleanVoterId) {
+    const voterIdKey = cleanVoterId.toLowerCase();
+    if (voterIds.some((existingId) => existingId.toLowerCase() === voterIdKey)) {
+      return {
+        alreadyVoted: true,
+        entry: {
+          ...entry,
+          votes,
+          voters,
+          voterIds,
+          ...(submittedByUserId ? { submittedByUserId } : {}),
+        },
+      };
+    }
+    const nextVoterIds =
+      voterIds.length < MAX_STORED_VOTER_IDS ? [...voterIds, cleanVoterId] : [...voterIds];
+    const voterKey = voter.toLowerCase();
+    const hasDisplayName = voters.some((existing) => existing.toLowerCase() === voterKey);
+    const nextVoters =
+      !hasDisplayName && voters.length < MAX_STORED_VOTERS ? [...voters, voter] : [...voters];
+    return {
+      alreadyVoted: false,
+      entry: {
+        ...entry,
+        votes: votes + 1,
+        voters: nextVoters,
+        voterIds: nextVoterIds,
+        ...(submittedByUserId ? { submittedByUserId } : {}),
+      },
+    };
+  }
+
   const voterKey = voter.toLowerCase();
   if (voters.some((existing) => existing.toLowerCase() === voterKey)) {
     return {
       alreadyVoted: true,
-      entry: { ...entry, votes, voters },
+      entry: {
+        ...entry,
+        votes,
+        voters,
+        ...(voterIds.length > 0 ? { voterIds } : {}),
+        ...(submittedByUserId ? { submittedByUserId } : {}),
+      },
     };
   }
   const nextVoters = voters.length < MAX_STORED_VOTERS ? [...voters, voter] : [...voters];
@@ -650,17 +724,20 @@ function applyVoteToEntry(entry, rawVoterName) {
       ...entry,
       votes: votes + 1,
       voters: nextVoters,
+      ...(voterIds.length > 0 ? { voterIds } : {}),
+      ...(submittedByUserId ? { submittedByUserId } : {}),
     },
   };
 }
 
 /**
- * Cast a +1 friend vote on a pending or active recommendation with case-insensitive voter dedupe.
+ * Cast a +1 friend vote on a pending or active recommendation with verified voterId or name dedupe.
  * @param {object} recState
  * @param {{ pendingId?: string, id?: string }} target
  * @param {string} [voterName]
+ * @param {string} [voterId]
  */
-export function voteRecommendation(recState, target = {}, voterName = 'Friend') {
+export function voteRecommendation(recState, target = {}, voterName = 'Friend', voterId = '') {
   const safeState = recState || emptyRecommendationsState();
   const pendingId = typeof target?.pendingId === 'string' ? target.pendingId.trim() : '';
   const activeId = typeof target?.id === 'string' ? target.id.trim() : '';
@@ -673,7 +750,7 @@ export function voteRecommendation(recState, target = {}, voterName = 'Friend') 
     const pendingList = Array.isArray(safeState.pending) ? safeState.pending : [];
     const idx = pendingList.findIndex((entry) => entry.pendingId === pendingId);
     if (idx !== -1) {
-      const updated = applyVoteToEntry(pendingList[idx], voterName);
+      const updated = applyVoteToEntry(pendingList[idx], voterName, voterId);
       const nextPending = pendingList.map((entry, i) => (i === idx ? updated.entry : entry));
       return {
         state: {
@@ -691,7 +768,7 @@ export function voteRecommendation(recState, target = {}, voterName = 'Friend') 
     const activeList = Array.isArray(safeState.active) ? safeState.active : [];
     const idx = activeList.findIndex((entry) => entry.id === activeId);
     if (idx !== -1) {
-      const updated = applyVoteToEntry(activeList[idx], voterName);
+      const updated = applyVoteToEntry(activeList[idx], voterName, voterId);
       const nextActive = activeList.map((entry, i) => (i === idx ? updated.entry : entry));
       return {
         state: {
@@ -709,6 +786,35 @@ export function voteRecommendation(recState, target = {}, voterName = 'Friend') 
 }
 
 /**
+ * Strip voter lists and internal submitter IDs before returning recommendation entries to clients.
+ * @param {object} entry
+ * @param {boolean} [isActive]
+ */
+export function sanitizeRecommendationForClient(entry, isActive = false) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const { voters, voterIds, submittedByUserId, retired, ...safe } = entry;
+  return safe;
+}
+
+/**
+ * Sanitize recommendations state for client responses by removing voter arrays, internal IDs, and retired history.
+ * @param {object} recState
+ */
+export function sanitizeRecommendationsStateForClient(recState) {
+  const safeState = recState || emptyRecommendationsState();
+  const { retired, ...rest } = safeState;
+  return {
+    ...rest,
+    pending: Array.isArray(safeState.pending)
+      ? safeState.pending.map((entry) => sanitizeRecommendationForClient(entry, false)).filter(Boolean)
+      : [],
+    active: Array.isArray(safeState.active)
+      ? safeState.active.map((entry) => sanitizeRecommendationForClient(entry, true)).filter(Boolean)
+      : [],
+  };
+}
+
+/**
  * Build effective normal, recommended, and lookup catalog views from base catalog + recommendations state.
  * @param {{ items: Array<object>, parts: string[], subcategories: string[] }} baseCatalog
  * @param {object} recState
@@ -721,13 +827,16 @@ export function buildEffectiveCatalog(baseCatalog, recState) {
 
   const customActive = active
     .filter((entry) => entry.source === 'custom')
-    .map((entry) => ({ ...entry, isFriendRecommended: true }));
+    .map((entry) => ({ ...sanitizeRecommendationForClient(entry, true), isFriendRecommended: true }));
 
   const items = [
     ...baseCatalog.items.filter((item) => !suppressedSet.has(item.id)),
     ...customActive,
   ];
-  const recommendedItems = active.map((entry) => ({ ...entry, isFriendRecommended: true }));
+  const recommendedItems = active.map((entry) => ({
+    ...sanitizeRecommendationForClient(entry, true),
+    isFriendRecommended: true,
+  }));
 
   const allItemsById = new Map();
   for (const item of baseCatalog.items) {

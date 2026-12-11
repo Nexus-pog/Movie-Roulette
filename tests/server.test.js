@@ -10,6 +10,7 @@ import {
   loadLocalEnvFile,
   resolveRuntimeDataDir,
 } from '../src/server.js';
+import { createStorageAdapter } from '../src/storage.js';
 
 function rawGetStatus(baseUrl, rawPath) {
   const url = new URL(baseUrl);
@@ -26,6 +27,44 @@ function rawGetStatus(baseUrl, rawPath) {
   });
 }
 
+async function registerSessionCookie(base, sessionId = 'test-session-1', password = 'strong-password-1') {
+  const reg = await fetch(`${base}/api/sessions/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, password }),
+  });
+  assert.equal(reg.status, 201);
+  return reg.headers.get('set-cookie').split(';')[0];
+}
+
+async function startTestSupabaseAuth(baseOrEnvTarget) {
+  const mock = createMockSupabaseHttpServer();
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${mock.server.address().port}`;
+  return {
+    ...mock,
+    url,
+    async close() {
+      mock.server.closeAllConnections?.();
+      await new Promise((resolve) => mock.server.close(resolve));
+    },
+    async signInUser(targetBase, email = 'rec-tester@example.com', password = 'strong-password-1') {
+      const user = mock.seedUser({ email, password });
+      const res = await fetch(`${targetBase}/api/supabase-auth/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accessToken: user.accessToken,
+          refreshToken: user.refreshToken,
+          expiresIn: 3600,
+        }),
+      });
+      assert.equal(res.status, 200);
+      return extractCookiePair(res.headers.getSetCookie(), 'cr_sb_auth');
+    },
+  };
+}
+
 describe('HTTP API', () => {
   let server;
   afterEach(
@@ -40,6 +79,7 @@ describe('HTTP API', () => {
   async function startTestServer(extraOptions = {}) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-api-'));
     const statePath = path.join(tmpDir, 'state.json');
+    const sessionsDir = path.join(tmpDir, 'sessions');
     const publicDir = path.join(tmpDir, 'public');
     fs.mkdirSync(publicDir, { recursive: true });
     fs.writeFileSync(path.join(publicDir, 'index.html'), '<!doctype html><title>Test</title>', 'utf8');
@@ -47,12 +87,13 @@ describe('HTTP API', () => {
     server = createAppServer({
       catalogPath: path.resolve('underrated_recommendations.txt'),
       statePath,
+      sessionsDir,
       publicDir,
       ...extraOptions,
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const { port } = server.address();
-    return { base: `http://127.0.0.1:${port}`, statePath, tmpDir };
+    return { base: `http://127.0.0.1:${port}`, statePath, sessionsDir, tmpDir };
   }
 
   it('serves catalog, static index, and initial empty state', async () => {
@@ -76,9 +117,10 @@ describe('HTTP API', () => {
 
   it('spins uniformly from filtered pool, tracks 24h queue, and supports archive/restore', async () => {
     const { base } = await startTestServer();
+    const sessCookie = await registerSessionCookie(base, 'spin-archive-1');
     const spinRes = await fetch(`${base}/api/spin`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ filters: { type: 'anime_movie', tier: 'essential' } }),
     });
     assert.equal(spinRes.status, 200);
@@ -90,7 +132,7 @@ describe('HTTP API', () => {
 
     const archRes = await fetch(`${base}/api/archive-now`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ id: spinData.selected.id }),
     });
     assert.equal(archRes.status, 200);
@@ -100,7 +142,7 @@ describe('HTTP API', () => {
 
     const restRes = await fetch(`${base}/api/restore`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ id: spinData.selected.id }),
     });
     assert.equal(restRes.status, 200);
@@ -114,6 +156,7 @@ describe('HTTP API', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        stateless: true,
         filters: { types: ['anime_movie', 'other'], tiers: ['underrated'] },
       }),
     });
@@ -125,55 +168,57 @@ describe('HTTP API', () => {
     const emptyTypesRes = await fetch(`${base}/api/spin`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filters: { types: [], tiers: ['underrated', 'essential'] } }),
+      body: JSON.stringify({ stateless: true, filters: { types: [], tiers: ['underrated', 'essential'] } }),
     });
     assert.equal(emptyTypesRes.status, 400);
   });
 
   it('returns 400 when eligible pool is empty, body is null/invalid, or filters invalid', async () => {
     const { base } = await startTestServer();
+    const sessCookie = await registerSessionCookie(base, 'validation-sess-1');
     const emptyRes = await fetch(`${base}/api/spin`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ filters: { search: 'zzz_nonexistent_title_999' } }),
     });
     assert.equal(emptyRes.status, 400);
 
     const badJsonRes = await fetch(`${base}/api/spin`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: '{invalid',
     });
     assert.equal(badJsonRes.status, 400);
 
     const nullBodyRes = await fetch(`${base}/api/spin`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: 'null',
     });
     assert.equal(nullBodyRes.status, 400);
 
     const badFiltersRes = await fetch(`${base}/api/spin`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ filters: 'not-an-object' }),
     });
     assert.equal(badFiltersRes.status, 400);
 
     const badRestoreRes = await fetch(`${base}/api/restore`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ id: '999' }),
     });
     assert.equal(badRestoreRes.status, 400);
   });
 
   it('excludes spun item until restored and reconciles expired 24h entries via HTTP', async () => {
-    const { base, statePath } = await startTestServer();
+    const { base, sessionsDir } = await startTestServer();
+    const sessCookie = await registerSessionCookie(base, 'reconcile-sess-1');
     // Single-title filter
     const spin1 = await fetch(`${base}/api/spin`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ filters: { search: 'Beyond the Infinite Two Minutes' } }),
     });
     assert.equal(spin1.status, 200);
@@ -181,35 +226,37 @@ describe('HTTP API', () => {
 
     const spin2 = await fetch(`${base}/api/spin`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ filters: { search: 'Beyond the Infinite Two Minutes' } }),
     });
     assert.equal(spin2.status, 400);
 
     await fetch(`${base}/api/restore`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ id: selected.id }),
     });
 
     const spin3 = await fetch(`${base}/api/spin`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
       body: JSON.stringify({ filters: { search: 'Beyond the Infinite Two Minutes' } }),
     });
     assert.equal(spin3.status, 200);
 
-    // Pre-seed expired entry directly on disk and verify GET /api/state reconciles it
+    // Pre-seed expired entry directly on the session file and verify GET /api/state reconciles it
     const past = Date.now() - 1000;
-    fs.writeFileSync(
-      statePath,
-      JSON.stringify({
-        activeQueue: [{ id: '002', selectedAt: past - 86400000, expiresAt: past }],
-        archived: [],
-      }),
-      'utf8',
-    );
-    const stateRes = await fetch(`${base}/api/state`);
+    const sessionFile = fs
+      .readdirSync(sessionsDir)
+      .find((name) => name.endsWith('.json') && !name.startsWith('.'));
+    assert.ok(sessionFile);
+    const sessionFullPath = path.join(sessionsDir, sessionFile);
+    const savedSession = JSON.parse(fs.readFileSync(sessionFullPath, 'utf8'));
+    savedSession.activeQueue = [{ id: '002', selectedAt: past - 86400000, expiresAt: past }];
+    savedSession.archived = [];
+    fs.writeFileSync(sessionFullPath, JSON.stringify(savedSession), 'utf8');
+
+    const stateRes = await fetch(`${base}/api/state`, { headers: { Cookie: sessCookie } });
     assert.equal(stateRes.status, 200);
     const state = await stateRes.json();
     assert.equal(state.activeQueue.length, 0);
@@ -608,14 +655,19 @@ describe('HTTP API', () => {
 
   it('serves health check probes at /healthz and /api/health', async () => {
     const { base } = await startTestServer();
-    for (const route of ['/healthz', '/api/health']) {
-      const res = await fetch(`${base}${route}`);
-      assert.equal(res.status, 200);
-      const data = await res.json();
-      assert.equal(data.ok, true);
-      assert.equal(data.catalogCount, 750);
-      assert.equal(typeof data.serverNow, 'number');
-    }
+    const hzRes = await fetch(`${base}/healthz`);
+    assert.equal(hzRes.status, 200);
+    const hzData = await hzRes.json();
+    assert.equal(hzData.ok, true);
+    assert.equal('catalogCount' in hzData, false);
+    assert.equal(typeof hzData.serverNow, 'number');
+
+    const apiRes = await fetch(`${base}/api/health`);
+    assert.equal(apiRes.status, 200);
+    const apiData = await apiRes.json();
+    assert.equal(apiData.ok, true);
+    assert.equal(apiData.catalogCount, 750);
+    assert.equal(typeof apiData.serverNow, 'number');
   });
 
   it('supports Vercel serverless api/index.js with VERCEL=1 and pre-parsed req.body', async () => {
@@ -710,14 +762,18 @@ describe('HTTP API', () => {
 
 describe('Friend Recommendations HTTP API', () => {
   let server;
-  afterEach(
-    () =>
-      new Promise((resolve) => {
-        if (!server) return resolve();
-        server.closeAllConnections?.();
-        server.close(resolve);
-      }),
-  );
+  let sbAuth;
+  afterEach(async () => {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+      server = null;
+    }
+    if (sbAuth) {
+      await sbAuth.close();
+      sbAuth = null;
+    }
+  });
 
   async function startRecServer(extraOptions = {}) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-rec-api-'));
@@ -727,16 +783,30 @@ describe('Friend Recommendations HTTP API', () => {
     fs.mkdirSync(publicDir, { recursive: true });
     fs.writeFileSync(path.join(publicDir, 'index.html'), '<!doctype html><title>Test</title>', 'utf8');
 
+    sbAuth = await startTestSupabaseAuth();
+    const localStorage = createStorageAdapter({
+      statePath,
+      recommendationsPath,
+      sessionsDir: path.join(tmpDir, 'sessions'),
+    });
+
     server = createAppServer({
       catalogPath: path.resolve('underrated_recommendations.txt'),
       statePath,
       recommendationsPath,
       publicDir,
+      adminPin: 'rec-admin-pin-1',
+      supabaseUrl: sbAuth.url,
+      supabaseSecretKey: sbAuth.secretKey,
+      supabasePublishableKey: sbAuth.publishableKey,
+      storage: localStorage,
       ...extraOptions,
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const { port } = server.address();
-    return { base: `http://127.0.0.1:${port}`, recommendationsPath, tmpDir };
+    const base = `http://127.0.0.1:${port}`;
+    const sbCookie = await sbAuth.signInUser(base, 'alice@example.com', 'strong-password-1');
+    return { base, recommendationsPath, tmpDir, sbCookie, sbAuth };
   }
 
   it('supports autofill with rate limiting, duplicate checking, batch sync, and Recommended wheel spins', async () => {
@@ -759,12 +829,14 @@ describe('Friend Recommendations HTTP API', () => {
       }),
     };
 
-    const { base, recommendationsPath } = await startRecServer({
+    const { base, recommendationsPath, sbCookie } = await startRecServer({
       geminiAutofillService: mockGemini,
       autofillRateLimit: { maxAttempts: 2, windowMs: 60_000 },
     });
 
-    const initialRecRes = await fetch(`${base}/api/recommendations`);
+    const initialRecRes = await fetch(`${base}/api/recommendations`, {
+      headers: { Cookie: sbCookie },
+    });
     assert.equal(initialRecRes.status, 200);
     const initialRec = await initialRecRes.json();
     assert.equal(initialRec.pending.length, 0);
@@ -780,10 +852,10 @@ describe('Friend Recommendations HTTP API', () => {
     });
     assert.equal(emptyRecSpin.status, 400);
 
-    // Autofill returns draft + catalog duplicate detection and honors IP rate limit
+    // Autofill returns draft + catalog duplicate detection and honors rate limit
     const af1 = await fetch(`${base}/api/recommendations/autofill`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
       body: JSON.stringify({ title: 'Cure' }),
     });
     assert.equal(af1.status, 200);
@@ -793,7 +865,7 @@ describe('Friend Recommendations HTTP API', () => {
 
     const af2 = await fetch(`${base}/api/recommendations/autofill`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
       body: JSON.stringify({ title: 'Skyfall Midnight Test' }),
     });
     assert.equal(af2.status, 200);
@@ -801,7 +873,7 @@ describe('Friend Recommendations HTTP API', () => {
 
     const af3 = await fetch(`${base}/api/recommendations/autofill`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
       body: JSON.stringify({ title: 'Another' }),
     });
     assert.equal(af3.status, 429);
@@ -809,7 +881,7 @@ describe('Friend Recommendations HTTP API', () => {
     // Accept #022 Cure + brand-new film into Pending
     const post1 = await fetch(`${base}/api/recommendations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
       body: JSON.stringify({
         title: 'Cure',
         year: '1997',
@@ -830,14 +902,14 @@ describe('Friend Recommendations HTTP API', () => {
     // Duplicate in Pending returns 409
     const dupRes = await fetch(`${base}/api/recommendations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
       body: JSON.stringify({ title: 'Cure', year: '1997', synopsis: 'Duplicate' }),
     });
     assert.equal(dupRes.status, 409);
 
     const post2 = await fetch(`${base}/api/recommendations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
       body: JSON.stringify({
         title: 'Skyfall Midnight Test',
         year: '2026',
@@ -850,7 +922,11 @@ describe('Friend Recommendations HTTP API', () => {
     // Manual Sync Now processes both
     const syncRes = await fetch(`${base}/api/recommendations/sync`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sbCookie,
+        'x-admin-pin': 'rec-admin-pin-1',
+      },
       body: '{}',
     });
     assert.equal(syncRes.status, 200);
@@ -901,14 +977,22 @@ describe('Friend Recommendations HTTP API', () => {
     // Remove #022 restores it to normal catalog; removing rec-001 retires it cleanly
     const remCatRes = await fetch(`${base}/api/recommendations/remove`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sbCookie,
+        'x-admin-pin': 'rec-admin-pin-1',
+      },
       body: JSON.stringify({ id: '022' }),
     });
     assert.equal(remCatRes.status, 200);
 
     const remCustomRes = await fetch(`${base}/api/recommendations/remove`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sbCookie,
+        'x-admin-pin': 'rec-admin-pin-1',
+      },
       body: JSON.stringify({ id: 'rec-001' }),
     });
     assert.equal(remCustomRes.status, 200);
@@ -953,7 +1037,7 @@ describe('Friend Recommendations HTTP API', () => {
   });
 
   it('reports accurate syncedCount on manual sync after 24h expiry and auto-syncs during POST /api/spin', async () => {
-    const { base, recommendationsPath } = await startRecServer();
+    const { base, recommendationsPath, sbCookie } = await startRecServer();
     const oldTs = Date.now() - (25 * 60 * 60 * 1000);
     const seedPending = (title) => ({
       version: 1,
@@ -984,7 +1068,11 @@ describe('Friend Recommendations HTTP API', () => {
     fs.writeFileSync(recommendationsPath, JSON.stringify(seedPending('Expired Sync Count Test')), 'utf8');
     const syncRes = await fetch(`${base}/api/recommendations/sync`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sbCookie,
+        'x-admin-pin': 'rec-admin-pin-1',
+      },
       body: '{}',
     });
     assert.equal(syncRes.status, 200);
@@ -1050,33 +1138,57 @@ describe('Friend Recommendations HTTP API', () => {
     const prevVercel = process.env.VERCEL;
     const prevDataDir = process.env.DATA_DIR;
     const prevRecPath = process.env.RECOMMENDATIONS_PATH;
+    const prevSbUrl = process.env.SUPABASE_URL;
+    const prevSbSecret = process.env.SUPABASE_SECRET_KEY;
+    const prevSbPub = process.env.SUPABASE_PUBLISHABLE_KEY;
     const tmpRec = path.join(os.tmpdir(), `stw-vercel-rec-${Date.now()}.json`);
+    const localSb = await startTestSupabaseAuth();
+    const seededUser = localSb.seedUser({ email: 'runtime-rec@example.com', password: 'strong-password-1' });
     process.env.VERCEL = '1';
     process.env.DATA_DIR = '.';
     process.env.RECOMMENDATIONS_PATH = tmpRec;
+    process.env.SUPABASE_URL = localSb.url;
+    process.env.SUPABASE_SECRET_KEY = localSb.secretKey;
+    process.env.SUPABASE_PUBLISHABLE_KEY = localSb.publishableKey;
     try {
       const { createRuntimeHandler } = await import('../src/server.js');
       const handler = createRuntimeHandler();
       const invoke = (req) =>
         new Promise((resolve) => {
           let status = 200;
+          let headers = {};
           const res = {
             headersSent: false,
-            writeHead(code) {
+            writeHead(code, hdrs = {}) {
               status = code;
+              headers = hdrs;
               res.headersSent = true;
             },
             end(body = '') {
-              resolve({ status, body: String(body) });
+              resolve({ status, headers, body: String(body) });
             },
           };
           handler(req, res);
         });
 
+      const completeRes = await invoke({
+        method: 'POST',
+        url: '/api/supabase-auth/complete',
+        headers: { 'content-type': 'application/json' },
+        readableEnded: true,
+        body: {
+          accessToken: seededUser.accessToken,
+          refreshToken: seededUser.refreshToken,
+          expiresIn: 3600,
+        },
+      });
+      assert.equal(completeRes.status, 200);
+      const sbCookie = extractCookiePair(completeRes.headers['Set-Cookie'], 'cr_sb_auth');
+
       const postRes = await invoke({
         method: 'POST',
         url: '/api/recommendations',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', cookie: sbCookie },
         readableEnded: true,
         body: {
           title: 'Serverless Accept Test',
@@ -1086,6 +1198,7 @@ describe('Friend Recommendations HTTP API', () => {
       });
       assert.equal(postRes.status, 201);
     } finally {
+      await localSb.close();
       fs.rmSync(tmpRec, { force: true });
       if (prevVercel === undefined) delete process.env.VERCEL;
       else process.env.VERCEL = prevVercel;
@@ -1093,29 +1206,42 @@ describe('Friend Recommendations HTTP API', () => {
       else process.env.DATA_DIR = prevDataDir;
       if (prevRecPath === undefined) delete process.env.RECOMMENDATIONS_PATH;
       else process.env.RECOMMENDATIONS_PATH = prevRecPath;
+      if (prevSbUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSbUrl;
+      if (prevSbSecret === undefined) delete process.env.SUPABASE_SECRET_KEY;
+      else process.env.SUPABASE_SECRET_KEY = prevSbSecret;
+      if (prevSbPub === undefined) delete process.env.SUPABASE_PUBLISHABLE_KEY;
+      else process.env.SUPABASE_PUBLISHABLE_KEY = prevSbPub;
     }
   });
 
   it('supports Wave 1 decade/language filters, control-char autofill rejection, voting, unified recommended empty error, and ADMIN_PIN rate limiting', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-wave1-'));
-    const server = createAppServer({
+    const localSb = await startTestSupabaseAuth();
+    const waveServer = createAppServer({
       catalogPath: path.resolve('underrated_recommendations.txt'),
       statePath: path.join(tmpDir, 'state.json'),
       recommendationsPath: path.join(tmpDir, 'recommendations.json'),
       sessionsDir: path.join(tmpDir, 'sessions'),
       publicDir: path.resolve('public'),
       adminPin: 'secret-pin-42',
+      supabaseUrl: localSb.url,
+      supabaseSecretKey: localSb.secretKey,
+      supabasePublishableKey: localSb.publishableKey,
     });
 
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const port = server.address().port;
+    await new Promise((resolve) => waveServer.listen(0, '127.0.0.1', resolve));
+    const port = waveServer.address().port;
     const base = `http://127.0.0.1:${port}`;
 
     try {
+      const aliceCookie = await localSb.signInUser(base, 'alice@example.com', 'strong-password-1');
+      const jordanCookie = await localSb.signInUser(base, 'jordan@example.com', 'strong-password-1');
+
       // Unified empty-recommended error on stateful (non-stateless) /api/spin
       const statefulEmptyRecSpin = await fetch(`${base}/api/spin`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
         body: JSON.stringify({ filters: { mode: 'recommended' } }),
       });
       assert.equal(statefulEmptyRecSpin.status, 400);
@@ -1171,15 +1297,15 @@ describe('Friend Recommendations HTTP API', () => {
       // Control-char-only title on /api/recommendations/autofill returns 400
       const ctrlAutofill = await fetch(`${base}/api/recommendations/autofill`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
         body: JSON.stringify({ title: '\u0007\n\t' }),
       });
       assert.equal(ctrlAutofill.status, 400);
 
-      // Submit a pending recommendation and vote on it
+      // Submit a pending recommendation and vote on it with verified voter accounts
       const postRec = await fetch(`${base}/api/recommendations`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
         body: JSON.stringify({
           title: 'Wave 1 Original Film',
           year: '2021',
@@ -1196,7 +1322,7 @@ describe('Friend Recommendations HTTP API', () => {
 
       const vote1 = await fetch(`${base}/api/recommendations/vote`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: jordanCookie },
         body: JSON.stringify({ pendingId: created.accepted.pendingId, voterName: 'Jordan' }),
       });
       assert.equal(vote1.status, 200);
@@ -1206,21 +1332,23 @@ describe('Friend Recommendations HTTP API', () => {
 
       const voteDup = await fetch(`${base}/api/recommendations/vote`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pendingId: created.accepted.pendingId, voterName: 'jordan' }),
+        headers: { 'Content-Type': 'application/json', Cookie: jordanCookie },
+        body: JSON.stringify({ pendingId: created.accepted.pendingId, voterName: 'DifferentName' }),
       });
       assert.equal(voteDup.status, 200);
       assert.equal((await voteDup.json()).alreadyVoted, true);
 
       // ADMIN_PIN metadata + verify-pin + sync/remove gating
-      const getRecs = await fetch(`${base}/api/recommendations`);
+      const getRecs = await fetch(`${base}/api/recommendations`, {
+        headers: { Cookie: aliceCookie },
+      });
       assert.equal((await getRecs.json()).adminPinRequired, true);
 
-      // Valid PIN never increments failure limiter even across 12+ requests
+      // Valid PIN resets failure limiter across repeated checks
       for (let i = 0; i < 12; i += 1) {
         const verifyGoodLoop = await fetch(`${base}/api/recommendations/verify-pin`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
           body: JSON.stringify({ pin: 'secret-pin-42' }),
         });
         assert.equal(verifyGoodLoop.status, 200);
@@ -1228,7 +1356,7 @@ describe('Friend Recommendations HTTP API', () => {
 
       const verifyGood = await fetch(`${base}/api/recommendations/verify-pin`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
         body: JSON.stringify({ pin: 'secret-pin-42' }),
       });
       assert.equal(verifyGood.status, 200);
@@ -1236,7 +1364,7 @@ describe('Friend Recommendations HTTP API', () => {
 
       const syncNoPin = await fetch(`${base}/api/recommendations/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
         body: '{}',
       });
       assert.equal(syncNoPin.status, 403);
@@ -1245,6 +1373,7 @@ describe('Friend Recommendations HTTP API', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Cookie: aliceCookie,
           'x-admin-pin': 'secret-pin-42',
         },
         body: '{}',
@@ -1253,24 +1382,26 @@ describe('Friend Recommendations HTTP API', () => {
       const syncedData = await syncWithPin.json();
       const activeId = syncedData.state.active[0].id;
 
-      // Remove requires PIN and triggers 429 after 10 failures across admin endpoints (1 used above + 9 more = 10 -> 11th returns 429)
-      for (let attempt = 2; attempt <= 10; attempt += 1) {
+      // Remove requires PIN and triggers 429 after 10 failures (11th returns 429 with Retry-After)
+      for (let attempt = 1; attempt <= 10; attempt += 1) {
         const badVerify = await fetch(`${base}/api/recommendations/verify-pin`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
           body: JSON.stringify({ pin: `wrong-${attempt}` }),
         });
         assert.equal(badVerify.status, 403);
       }
       const lockedOut = await fetch(`${base}/api/recommendations/remove`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
         body: JSON.stringify({ id: activeId, pin: 'secret-pin-42' }),
       });
       assert.equal(lockedOut.status, 429);
       assert.ok(Number(lockedOut.headers.get('retry-after')) >= 1);
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      waveServer.closeAllConnections?.();
+      await new Promise((resolve) => waveServer.close(resolve));
+      await localSb.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
@@ -1278,32 +1409,56 @@ describe('Friend Recommendations HTTP API', () => {
   it('honors RECOMMENDATION_AUTOFILL_RATE_LIMIT env var in createRuntimeHandler', async () => {
     const prevRateLimit = process.env.RECOMMENDATION_AUTOFILL_RATE_LIMIT;
     const prevRecPath = process.env.RECOMMENDATIONS_PATH;
+    const prevSbUrl = process.env.SUPABASE_URL;
+    const prevSbSecret = process.env.SUPABASE_SECRET_KEY;
+    const prevSbPub = process.env.SUPABASE_PUBLISHABLE_KEY;
     const tmpRec = path.join(os.tmpdir(), `stw-autofill-rl-${Date.now()}.json`);
+    const localSb = await startTestSupabaseAuth();
+    const seededUser = localSb.seedUser({ email: 'rl-user@example.com', password: 'strong-password-1' });
     process.env.RECOMMENDATION_AUTOFILL_RATE_LIMIT = '1';
     process.env.RECOMMENDATIONS_PATH = tmpRec;
+    process.env.SUPABASE_URL = localSb.url;
+    process.env.SUPABASE_SECRET_KEY = localSb.secretKey;
+    process.env.SUPABASE_PUBLISHABLE_KEY = localSb.publishableKey;
     try {
       const { createRuntimeHandler } = await import('../src/server.js');
       const handler = createRuntimeHandler();
       const invoke = (req) =>
         new Promise((resolve) => {
           let status = 200;
+          let headers = {};
           const res = {
             headersSent: false,
-            writeHead(code) {
+            writeHead(code, hdrs = {}) {
               status = code;
+              headers = hdrs;
               res.headersSent = true;
             },
             end(body = '') {
-              resolve({ status, body: String(body) });
+              resolve({ status, headers, body: String(body) });
             },
           };
           handler(req, res);
         });
 
+      const completeRes = await invoke({
+        method: 'POST',
+        url: '/api/supabase-auth/complete',
+        headers: { 'content-type': 'application/json' },
+        readableEnded: true,
+        body: {
+          accessToken: seededUser.accessToken,
+          refreshToken: seededUser.refreshToken,
+          expiresIn: 3600,
+        },
+      });
+      assert.equal(completeRes.status, 200);
+      const sbCookie = extractCookiePair(completeRes.headers['Set-Cookie'], 'cr_sb_auth');
+
       const first = await invoke({
         method: 'POST',
         url: '/api/recommendations/autofill',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', cookie: sbCookie },
         readableEnded: true,
         body: { title: 'Cure' },
       });
@@ -1312,29 +1467,40 @@ describe('Friend Recommendations HTTP API', () => {
       const second = await invoke({
         method: 'POST',
         url: '/api/recommendations/autofill',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', cookie: sbCookie },
         readableEnded: true,
         body: { title: 'Pulse' },
       });
       assert.equal(second.status, 429);
     } finally {
+      await localSb.close();
       fs.rmSync(tmpRec, { force: true });
       if (prevRateLimit === undefined) delete process.env.RECOMMENDATION_AUTOFILL_RATE_LIMIT;
       else process.env.RECOMMENDATION_AUTOFILL_RATE_LIMIT = prevRateLimit;
       if (prevRecPath === undefined) delete process.env.RECOMMENDATIONS_PATH;
       else process.env.RECOMMENDATIONS_PATH = prevRecPath;
+      if (prevSbUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSbUrl;
+      if (prevSbSecret === undefined) delete process.env.SUPABASE_SECRET_KEY;
+      else process.env.SUPABASE_SECRET_KEY = prevSbSecret;
+      if (prevSbPub === undefined) delete process.env.SUPABASE_PUBLISHABLE_KEY;
+      else process.env.SUPABASE_PUBLISHABLE_KEY = prevSbPub;
     }
   });
 
   it('serves TMDB poster CSP origin and supports POST /api/mood-wheel validation and curation', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-wave2-srv-'));
     let capturedMoodInput = null;
-    const server = createAppServer({
+    const localSb = await startTestSupabaseAuth();
+    const moodServer = createAppServer({
       catalogPath: path.resolve('underrated_recommendations.txt'),
       statePath: path.join(tmpDir, 'state.json'),
       recommendationsPath: path.join(tmpDir, 'recommendations.json'),
       sessionsDir: path.join(tmpDir, 'sessions'),
       publicDir: path.resolve('public'),
+      supabaseUrl: localSb.url,
+      supabaseSecretKey: localSb.secretKey,
+      supabasePublishableKey: localSb.publishableKey,
       geminiMoodService: {
         isConfigured: () => true,
         async recommendMoodWheel(opts) {
@@ -1351,11 +1517,12 @@ describe('Friend Recommendations HTTP API', () => {
       },
     });
 
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const port = server.address().port;
+    await new Promise((resolve) => moodServer.listen(0, '127.0.0.1', resolve));
+    const port = moodServer.address().port;
     const base = `http://127.0.0.1:${port}`;
 
     try {
+      const sbCookie = await localSb.signInUser(base, 'mood@example.com', 'strong-password-1');
       const indexRes = await fetch(`${base}/`);
       assert.equal(indexRes.status, 200);
       const csp = indexRes.headers.get('content-security-policy') || '';
@@ -1363,14 +1530,14 @@ describe('Friend Recommendations HTTP API', () => {
 
       const shortMood = await fetch(`${base}/api/mood-wheel`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
         body: JSON.stringify({ mood: '\u0007hi' }),
       });
       assert.equal(shortMood.status, 400);
 
       const goodMood = await fetch(`${base}/api/mood-wheel`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
         body: JSON.stringify({
           mood: 'mind-bending nineties cyberpunk',
           count: 6,
@@ -1386,13 +1553,16 @@ describe('Friend Recommendations HTTP API', () => {
       assert.ok(data.items.length >= 1 && data.items.length <= 6);
       assert.ok(capturedMoodInput.candidates.every((c) => /^199\d/.test(c.year)));
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      moodServer.closeAllConnections?.();
+      await new Promise((resolve) => moodServer.close(resolve));
+      await localSb.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
   it('persists state, recommendations, votes, and private sessions across instances via Upstash REST backend', async () => {
     const redisStore = new Map();
+    const rateCounters = new Map();
     const httpModule = await import('node:http');
     const upstashServer = httpModule.default.createServer(async (req, res) => {
       if (req.headers.authorization !== 'Bearer test-upstash-token') {
@@ -1415,14 +1585,33 @@ describe('Friend Recommendations HTTP API', () => {
         }
       } else if (cmd === 'EVAL') {
         const evalKey = String(args[3] || '');
-        const expected = String(args[4] ?? '');
-        const next = String(args[5] ?? '');
-        const cur = redisStore.has(evalKey) ? redisStore.get(evalKey) : null;
-        if ((cur === null && expected === '') || cur === expected) {
-          redisStore.set(evalKey, next);
-          result = 1;
+        if (evalKey.includes(':rl:')) {
+          const limit = Number(args[4]) || 10;
+          const shouldConsume = Number(args[6]) === 1;
+          const shouldReset = Number(args[7]) === 1;
+          let count = rateCounters.get(evalKey) || 0;
+          if (shouldReset) {
+            rateCounters.delete(evalKey);
+            result = [1, 0, limit, 0];
+          } else if (count >= limit) {
+            result = [0, count, 0, 1000];
+          } else {
+            if (shouldConsume) {
+              count += 1;
+              rateCounters.set(evalKey, count);
+            }
+            result = [1, count, Math.max(0, limit - count), 0];
+          }
         } else {
-          result = 0;
+          const expected = String(args[4] ?? '');
+          const next = String(args[5] ?? '');
+          const cur = redisStore.has(evalKey) ? redisStore.get(evalKey) : null;
+          if ((cur === null && expected === '') || cur === expected) {
+            redisStore.set(evalKey, next);
+            result = 1;
+          } else {
+            result = 0;
+          }
         }
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1433,6 +1622,17 @@ describe('Friend Recommendations HTTP API', () => {
     const upstashUrl = `http://127.0.0.1:${upstashServer.address().port}`;
     const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-upstash-a-'));
     const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-upstash-b-'));
+    const localSb = await startTestSupabaseAuth();
+    const storeA = createStorageAdapter({
+      upstashUrl,
+      upstashToken: 'test-upstash-token',
+      keyPrefix: 'stw-e2e:',
+    });
+    const storeB = createStorageAdapter({
+      upstashUrl,
+      upstashToken: 'test-upstash-token',
+      keyPrefix: 'stw-e2e:',
+    });
 
     const serverA = createAppServer({
       catalogPath: path.resolve('underrated_recommendations.txt'),
@@ -1440,9 +1640,10 @@ describe('Friend Recommendations HTTP API', () => {
       recommendationsPath: path.join(dirA, 'recommendations.json'),
       sessionsDir: path.join(dirA, 'sessions'),
       publicDir: path.resolve('public'),
-      upstashUrl,
-      upstashToken: 'test-upstash-token',
-      keyPrefix: 'stw-e2e:',
+      storage: storeA,
+      supabaseUrl: localSb.url,
+      supabaseSecretKey: localSb.secretKey,
+      supabasePublishableKey: localSb.publishableKey,
     });
     const serverB = createAppServer({
       catalogPath: path.resolve('underrated_recommendations.txt'),
@@ -1450,9 +1651,10 @@ describe('Friend Recommendations HTTP API', () => {
       recommendationsPath: path.join(dirB, 'recommendations.json'),
       sessionsDir: path.join(dirB, 'sessions'),
       publicDir: path.resolve('public'),
-      upstashUrl,
-      upstashToken: 'test-upstash-token',
-      keyPrefix: 'stw-e2e:',
+      storage: storeB,
+      supabaseUrl: localSb.url,
+      supabaseSecretKey: localSb.secretKey,
+      supabasePublishableKey: localSb.publishableKey,
     });
 
     await new Promise((resolve) => serverA.listen(0, '127.0.0.1', resolve));
@@ -1464,10 +1666,19 @@ describe('Friend Recommendations HTTP API', () => {
       const healthA = await (await fetch(`${baseA}/api/health`)).json();
       assert.equal(healthA.storageBackend, 'upstash');
 
-      // Instance A mutates legacy state, recommendations, and private session
-      const spinA = await fetch(`${baseA}/api/spin`, {
+      const regA = await fetch(`${baseA}/api/sessions/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'cloud-club-1', password: 'password1234' }),
+      });
+      assert.equal(regA.status, 201);
+      const cookieHeader = regA.headers.get('set-cookie').split(';')[0];
+      const sbCookie = await localSb.signInUser(baseA, 'upstash-rec@example.com', 'strong-password-1');
+
+      // Instance A mutates private session, recommendations, and rate-limit state in Upstash
+      const spinA = await fetch(`${baseA}/api/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
         body: JSON.stringify({}),
       });
       assert.equal(spinA.status, 200);
@@ -1475,7 +1686,7 @@ describe('Friend Recommendations HTTP API', () => {
 
       const recA = await fetch(`${baseA}/api/recommendations`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
         body: JSON.stringify({
           title: 'Upstash Synced Gem',
           year: '2025',
@@ -1485,16 +1696,11 @@ describe('Friend Recommendations HTTP API', () => {
       });
       assert.equal(recA.status, 201);
 
-      const regA = await fetch(`${baseA}/api/sessions/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: 'cloud-club-1', password: 'password1234' }),
-      });
-      assert.equal(regA.status, 201);
-      const cookieHeader = regA.headers.get('set-cookie').split(';')[0];
+      // Instance B (separate empty local disk!) sees session state, recommendations, and keeps guest /api/state empty
+      const guestStateB = await (await fetch(`${baseB}/api/state`)).json();
+      assert.deepEqual(guestStateB.activeQueue, []);
 
-      // Instance B (separate empty local disk!) sees all persisted state AND authenticates cookie
-      const stateB = await (await fetch(`${baseB}/api/state`)).json();
+      const stateB = await (await fetch(`${baseB}/api/state`, { headers: { Cookie: cookieHeader } })).json();
       assert.equal(stateB.activeQueue[0].id, spunTitleId);
 
       const recsB = await (await fetch(`${baseB}/api/recommendations`)).json();
@@ -1515,6 +1721,7 @@ describe('Friend Recommendations HTTP API', () => {
       await new Promise((resolve) => serverA.close(resolve));
       await new Promise((resolve) => serverB.close(resolve));
       await new Promise((resolve) => upstashServer.close(resolve));
+      await localSb.close();
       fs.rmSync(dirA, { recursive: true, force: true });
       fs.rmSync(dirB, { recursive: true, force: true });
     }
@@ -1545,6 +1752,7 @@ function createMockSupabaseHttpServer({
   const sessionRows = new Map();
   const watchlistRows = new Map();
   const roomRows = new Map();
+  const rateLimitRows = new Map();
   const broadcasts = [];
   const signOutCalls = [];
   const usersByEmail = new Map();
@@ -1683,6 +1891,44 @@ function createMockSupabaseHttpServer({
       }
       res.writeHead(202);
       return res.end();
+    }
+
+    if (reqUrl.pathname === '/rest/v1/rpc/consume_rate_limit' && req.method === 'POST') {
+      if (apiKey !== secretKey || authHeader) {
+        return send(401, { message: 'Server RPC calls require apikey secretKey without Bearer' });
+      }
+      const key = String(body.p_bucket_key || 'default');
+      const maxAttempts = Math.max(1, Number(body.p_max_attempts || 10));
+      const windowMs = Math.max(1000, Number(body.p_window_ms || 60000));
+      const consume = body.p_consume !== false;
+      const reset = body.p_reset === true;
+      const now = Date.now();
+      if (reset) {
+        rateLimitRows.delete(key);
+        return send(200, [{ allowed: true, current_count: 0, remaining: maxAttempts, retry_after_ms: 0 }]);
+      }
+      let entry = rateLimitRows.get(key);
+      if (!entry || entry.resetAt <= now) {
+        entry = { count: 0, resetAt: now + windowMs };
+      }
+      if (entry.count >= maxAttempts) {
+        return send(200, [{
+          allowed: false,
+          current_count: entry.count,
+          remaining: 0,
+          retry_after_ms: Math.max(1000, entry.resetAt - now),
+        }]);
+      }
+      if (consume) {
+        entry.count += 1;
+        rateLimitRows.set(key, entry);
+      }
+      return send(200, [{
+        allowed: true,
+        current_count: entry.count,
+        remaining: Math.max(0, maxAttempts - entry.count),
+        retry_after_ms: 0,
+      }]);
     }
 
     if (reqUrl.pathname.startsWith('/rest/v1/')) {
@@ -2163,10 +2409,26 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
       supabasePublishableKey: mock.publishableKey,
     });
 
+    const userA = mock.seedUser({ email: 'room-host-a@example.com', password: 'strong-password-1' });
+    const compA = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: userA.accessToken, refreshToken: userA.refreshToken, expiresIn: 3600 }),
+    });
+    const sbCookieA = extractCookiePair(compA.headers.getSetCookie(), 'cr_sb_auth');
+
+    const userB = mock.seedUser({ email: 'room-host-b@example.com', password: 'strong-password-1' });
+    const compB = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: userB.accessToken, refreshToken: userB.refreshToken, expiresIn: 3600 }),
+    });
+    const sbCookieB = extractCookiePair(compB.headers.getSetCookie(), 'cr_sb_auth');
+
     // Create Room A & Room B
     const createA = await fetch(`${base}/api/rooms`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookieA },
       body: JSON.stringify({ hostName: 'Director' }),
     });
     assert.equal(createA.status, 201);
@@ -2179,7 +2441,7 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
 
     const createB = await fetch(`${base}/api/rooms`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookieB },
       body: JSON.stringify({ hostName: 'OtherHost' }),
     });
     const hostCookieB = extractCookiePair(createB.headers.getSetCookie(), 'cr_room_host');
@@ -2365,17 +2627,50 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
     });
     assert.equal(unconfiguredSignup.status, 501);
 
-    // Watch Rooms work cleanly on fs backend when Supabase is not configured
-    const fsRoomCreate = await fetch(`${plain.base}/api/rooms`, {
+    // Watch Rooms block guests (401) and work cleanly on fs storage when Supabase Auth is configured
+    const unauthRoomCreate = await fetch(`${plain.base}/api/rooms`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hostName: 'GuestHost', filters: { pool: 'series' } }),
+    });
+    assert.equal(unauthRoomCreate.status, 401);
+
+    const fsMock = await startSupabaseMock();
+    const fsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-fs-rooms-'));
+    closers.push(async () => fs.rmSync(fsDir, { recursive: true, force: true }));
+    const fsStore = createStorageAdapter({
+      statePath: path.join(fsDir, 'state.json'),
+      recommendationsPath: path.join(fsDir, 'recommendations.json'),
+      sessionsDir: path.join(fsDir, 'sessions'),
+    });
+    const fsBacked = await startMockedServer({
+      storage: fsStore,
+      supabaseUrl: fsMock.url,
+      supabaseSecretKey: fsMock.secretKey,
+      supabasePublishableKey: fsMock.publishableKey,
+    });
+    const fsHostUser = fsMock.seedUser({ email: 'fs-host@example.com', password: 'strong-password-1' });
+    const fsComp = await fetch(`${fsBacked.base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accessToken: fsHostUser.accessToken,
+        refreshToken: fsHostUser.refreshToken,
+        expiresIn: 3600,
+      }),
+    });
+    const fsSbCookie = extractCookiePair(fsComp.headers.getSetCookie(), 'cr_sb_auth');
+
+    const fsRoomCreate = await fetch(`${fsBacked.base}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: fsSbCookie },
       body: JSON.stringify({ hostName: 'LocalHost', filters: { pool: 'series' } }),
     });
     assert.equal(fsRoomCreate.status, 201);
     const fsHostCookie = extractCookiePair(fsRoomCreate.headers.getSetCookie(), 'cr_room_host');
     const fsRoom = (await fsRoomCreate.json()).room;
 
-    const fsSpin = await fetch(`${plain.base}/api/rooms/${fsRoom.code}/spin`, {
+    const fsSpin = await fetch(`${fsBacked.base}/api/rooms/${fsRoom.code}/spin`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: fsHostCookie },
       body: JSON.stringify({ sliceIds: ['001', '200'] }),
@@ -2513,6 +2808,512 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
       const healthRes = await invoke({ method: 'GET', url: '/api/health', headers: {} });
       assert.equal(healthRes.status, 200);
       assert.equal(JSON.parse(healthRes.body).storageBackend, 'supabase');
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('enforces Origin/Sec-Fetch-Site CSRF guards, prototype sanitization, URL length caps, Vercel IP trust, signup redirect allowlist, and weak SESSION_SECRET rejection', async () => {
+    assert.throws(
+      () =>
+        createAppServer({
+          catalogPath: path.resolve('underrated_recommendations.txt'),
+          statePath: path.join(os.tmpdir(), 'unused-weak-secret.json'),
+          publicDir: path.resolve('public'),
+          authSecret: 'short-secret',
+        }),
+      (err) => err && err.statusCode === 500,
+    );
+
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+      allowedOrigins: ['https://allowed.cinema.example'],
+    });
+    const hostHeader = new URL(base).host;
+
+    // Cross-site Sec-Fetch-Site and mismatched/null Origin fail with 403
+    const crossFetchRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(crossFetchRes.status, 403);
+
+    const evilOriginRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(evilOriginRes.status, 403);
+
+    const nullOriginRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'null' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(nullOriginRes.status, 403);
+
+    // Matching origin and configured allowedOrigin succeed
+    const sameOriginRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: `http://${hostHeader}` },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(sameOriginRes.status, 200);
+
+    const allowlistOriginRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://allowed.cinema.example' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(allowlistOriginRes.status, 200);
+
+    // Oversized URL returns 414; oversized excludeIds returns 400
+    assert.equal(await rawGetStatus(base, `/api/where-to-watch?id=001&pad=${'a'.repeat(2100)}`), 414);
+
+    const hugeExcludeRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stateless: true, excludeIds: Array.from({ length: 1001 }, (_, i) => String(i)) }),
+    });
+    assert.equal(hugeExcludeRes.status, 400);
+
+    // Prototype pollution payload keys are stripped cleanly without mutating Object.prototype
+    const protoRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"stateless":true,"__proto__":{"polluted":true},"filters":{"constructor":{"prototype":{"polluted":true}}}}',
+    });
+    assert.equal(protoRes.status, 200);
+    assert.equal({}.polluted, undefined);
+
+    // Signup enforces >= 8 char password and rejects external redirectTo
+    const weakSignup = await fetch(`${base}/api/supabase-auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'u@example.com', password: '1234567' }),
+    });
+    assert.equal(weakSignup.status, 400);
+
+    const badRedirectSignup = await fetch(`${base}/api/supabase-auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'u@example.com',
+        password: 'strong-password-8',
+        redirectTo: 'https://phisher.example/steal',
+      }),
+    });
+    assert.equal(badRedirectSignup.status, 400);
+
+    // Vercel IP extraction prefers x-vercel-forwarded-for / x-real-ip over forged X-Forwarded-For
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    try {
+      const { getClientIp } = await import('../src/server.js');
+      assert.equal(
+        getClientIp({
+          headers: {
+            'x-forwarded-for': '9.9.9.9, 8.8.8.8',
+            'x-vercel-forwarded-for': '203.0.113.42, 198.51.100.1',
+            'x-real-ip': '203.0.113.42',
+          },
+          socket: { remoteAddress: '10.0.0.1' },
+        }),
+        '203.0.113.42',
+      );
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+    }
+  });
+
+  it('enforces tiered Supabase Email gates, blocks guest app_kv mutations, fails closed without ADMIN_PIN, rate-limits rooms/catalog/where-to-watch, and minimizes health/rec metadata', async () => {
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+      geminiMoodService: { isConfigured: () => true, recommendMoodWheel: async ({ candidates }) => ({ available: true, failed: false, reason: null, rationale: 'Ok', items: candidates.slice(0, 2) }) },
+      geminiAutofillService: { isConfigured: () => true, autofillTitle: async ({ title }) => ({ available: true, found: true, failed: false, reason: null, draft: { title, year: '2024', language: 'English', type: 'movie', tier: 'underrated', subcategory: 'Drama', synopsis: 'Desc.' } }) },
+      publicRateLimit: { catalogMax: 2, whereToWatchMax: 2, statelessSpinMax: 2, windowMs: 60_000 },
+      roomLookupRateLimit: { maxMisses: 2, maxReads: 10, windowMs: 60_000 },
+    });
+
+    // 1. Guests cannot mutate shared app_kv state, while stateless spins stay open
+    for (const [route, body] of [
+      ['/api/spin', { filters: { type: 'movie' } }],
+      ['/api/select', { id: '001' }],
+      ['/api/restore', { id: '001' }],
+      ['/api/archive-now', { id: '001' }],
+      ['/api/rate', { id: '001', rating: 5 }],
+    ]) {
+      const res = await fetch(`${base}${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 401, `Expected 401 for unauthenticated ${route}`);
+    }
+
+    // 2. Guests (401) and Legacy Session IDs (403) are blocked from AI, recommendations, and room creation
+    const regSess = await fetch(`${base}/api/sessions/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'legacy-watchlist-only', password: 'strong-password-1' }),
+    });
+    assert.equal(regSess.status, 201);
+    const sessCookie = extractCookiePair(regSess.headers.getSetCookie(), 'cr_session');
+
+    for (const [route, body] of [
+      ['/api/mood-wheel', { mood: 'rainy cyber noir' }],
+      ['/api/recommendations/autofill', { title: 'Cure' }],
+      ['/api/recommendations/check-duplicate', { title: 'Cure' }],
+      ['/api/recommendations', { title: 'Test Film', year: '2025', synopsis: 'Plot.' }],
+      ['/api/recommendations/vote', { pendingId: 'pend-1', voterName: 'Bot' }],
+      ['/api/recommendations/verify-pin', { pin: 'anything' }],
+      ['/api/recommendations/sync', {}],
+      ['/api/recommendations/remove', { id: '001' }],
+      ['/api/rooms', { hostName: 'Bot' }],
+    ]) {
+      const guestRes = await fetch(`${base}${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      assert.equal(guestRes.status, 401, `Expected 401 for guest on ${route}`);
+
+      const sessRes = await fetch(`${base}${route}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessCookie },
+        body: JSON.stringify(body),
+      });
+      assert.equal(sessRes.status, 403, `Expected 403 for legacy session on ${route}`);
+    }
+
+    // 3. Verified Supabase Email user can use gated features, while unset ADMIN_PIN fails closed (403)
+    const alice = mock.seedUser({ email: 'alice@example.com', password: 'strong-password-1' });
+    const completeAlice = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: alice.accessToken, refreshToken: alice.refreshToken, expiresIn: 3600 }),
+    });
+    const aliceCookie = extractCookiePair(completeAlice.headers.getSetCookie(), 'cr_sb_auth');
+
+    const failClosedVerify = await fetch(`${base}/api/recommendations/verify-pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ pin: '' }),
+    });
+    assert.equal(failClosedVerify.status, 403);
+
+    const failClosedSync = await fetch(`${base}/api/recommendations/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: '{}',
+    });
+    assert.equal(failClosedSync.status, 403);
+
+    // 4. Vote dedupe ignores caller-supplied voterName and dedupes by verified user ID
+    const createRec = await fetch(`${base}/api/recommendations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ title: 'Unique Title', year: '2025', synopsis: 'Synopsis.', recommendedBy: 'Alice' }),
+    });
+    assert.equal(createRec.status, 201);
+    const createdPayload = await createRec.json();
+    assert.equal(createdPayload.accepted.voters, undefined);
+    assert.equal(createdPayload.accepted.voterIds, undefined);
+    const pendingId = createdPayload.accepted.pendingId;
+
+    const aliceDupVote = await fetch(`${base}/api/recommendations/vote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ pendingId, voterName: 'SpoofedFriendName' }),
+    });
+    assert.equal(aliceDupVote.status, 200);
+    assert.equal((await aliceDupVote.json()).alreadyVoted, true);
+
+    // 5. Public metadata minimization: /healthz hides storageBackend; /api/recommendations hides retired/voters/operational flags for guests
+    const hz = await (await fetch(`${base}/healthz`)).json();
+    assert.equal(hz.ok, true);
+    assert.equal('storageBackend' in hz, false);
+    assert.equal('catalogCount' in hz, false);
+
+    const guestRecs = await (await fetch(`${base}/api/recommendations`)).json();
+    assert.equal('retired' in guestRecs, false);
+    assert.equal('geminiConfigured' in guestRecs, false);
+    assert.equal('adminPinRequired' in guestRecs, false);
+    assert.equal(guestRecs.pending[0].voters, undefined);
+
+    const authedRecs = await (await fetch(`${base}/api/recommendations`, { headers: { Cookie: aliceCookie } })).json();
+    assert.equal(authedRecs.geminiConfigured, true);
+    assert.equal(authedRecs.adminPinRequired, true);
+
+    // 6. Rate limits on room code guessing (404 misses), /api/catalog, /api/where-to-watch, and stateless /api/spin
+    for (let i = 0; i < 2; i += 1) {
+      assert.equal((await fetch(`${base}/api/rooms/BAD00${i}`)).status, 404);
+    }
+    assert.equal((await fetch(`${base}/api/rooms/BAD009`)).status, 429);
+
+    for (let i = 0; i < 2; i += 1) {
+      assert.equal((await fetch(`${base}/api/catalog`)).status, 200);
+    }
+    assert.equal((await fetch(`${base}/api/catalog`)).status, 429);
+
+    for (let i = 0; i < 2; i += 1) {
+      assert.equal((await fetch(`${base}/api/where-to-watch?id=001`)).status, 200);
+    }
+    assert.equal((await fetch(`${base}/api/where-to-watch?id=001`)).status, 429);
+
+    for (let i = 0; i < 2; i += 1) {
+      assert.equal(
+        (await fetch(`${base}/api/spin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ stateless: true }),
+        })).status,
+        200,
+      );
+    }
+    assert.equal(
+      (await fetch(`${base}/api/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stateless: true }),
+      })).status,
+      429,
+    );
+  });
+
+  it('serves hardened security headers (CSP object-src none, Permissions-Policy, COOP/CORP, HSTS on HTTPS), robots.txt, and mirrored vercel.json headers', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-hdrs-'));
+    closers.push(async () => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const srv = createAppServer({
+      catalogPath: path.resolve('underrated_recommendations.txt'),
+      statePath: path.join(tmpDir, 'state.json'),
+      recommendationsPath: path.join(tmpDir, 'recommendations.json'),
+      sessionsDir: path.join(tmpDir, 'sessions'),
+      publicDir: path.resolve('public'),
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    closers.push(async () => {
+      srv.closeAllConnections?.();
+      await new Promise((resolve) => srv.close(resolve));
+    });
+    const hdrBase = `http://127.0.0.1:${srv.address().port}`;
+
+    // Real HTML + /robots.txt + /api/config headers
+    const htmlRes = await fetch(`${hdrBase}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.headers.get('content-security-policy') || '', /object-src 'none'/);
+    assert.equal(
+      htmlRes.headers.get('permissions-policy'),
+      'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
+    );
+    assert.equal(htmlRes.headers.get('cross-origin-opener-policy'), 'same-origin');
+    assert.equal(htmlRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(htmlRes.headers.get('x-permitted-cross-domain-policies'), 'none');
+    assert.equal(htmlRes.headers.get('strict-transport-security'), null);
+
+    // HSTS emitted when behind trusted HTTPS proxy
+    const prevTrustProxy = process.env.TRUST_PROXY;
+    process.env.TRUST_PROXY = 'true';
+    try {
+      const httpsRes = await fetch(`${hdrBase}/`, {
+        headers: { 'x-forwarded-proto': 'https' },
+      });
+      assert.equal(
+        httpsRes.headers.get('strict-transport-security'),
+        'max-age=63072000; includeSubDomains',
+      );
+    } finally {
+      if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
+      else process.env.TRUST_PROXY = prevTrustProxy;
+    }
+
+    const apiRes = await fetch(`${hdrBase}/api/config`);
+    assert.equal(apiRes.headers.get('x-robots-tag'), 'noindex, nofollow');
+    assert.equal(apiRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+
+    const robotsRes = await fetch(`${hdrBase}/robots.txt`);
+    assert.equal(robotsRes.status, 200);
+    assert.match(robotsRes.headers.get('content-type') || '', /text\/plain/);
+    const robotsTxt = await robotsRes.text();
+    assert.match(robotsTxt, /Disallow:\s*\/api\//);
+    assert.match(robotsTxt, /Disallow:\s*\/healthz/);
+
+    // vercel.json mirrors static headers and API noindex
+    const vercelConfig = JSON.parse(fs.readFileSync(path.resolve('vercel.json'), 'utf8'));
+    assert.ok(Array.isArray(vercelConfig.headers));
+    const rootRule = vercelConfig.headers.find((r) => r.source === '/(.*)');
+    assert.ok(rootRule, 'expected /(.*) header rule in vercel.json');
+    const hdrMap = Object.fromEntries(rootRule.headers.map((h) => [h.key.toLowerCase(), h.value]));
+    assert.match(hdrMap['content-security-policy'] || '', /https:\/\/\*\.supabase\.co wss:\/\/\*\.supabase\.co/);
+    assert.match(hdrMap['content-security-policy'] || '', /object-src 'none'/);
+    assert.equal(hdrMap['x-frame-options'], 'DENY');
+    assert.equal(hdrMap['strict-transport-security'], 'max-age=63072000; includeSubDomains');
+    assert.equal(hdrMap['cross-origin-opener-policy'], 'same-origin');
+    assert.equal(hdrMap['cross-origin-resource-policy'], 'same-origin');
+    const apiRule = vercelConfig.headers.find((r) => r.source === '/api/(.*)');
+    assert.ok(apiRule);
+    assert.ok(apiRule.headers.some((h) => h.key.toLowerCase() === 'x-robots-tag' && h.value === 'noindex, nofollow'));
+  });
+
+  it('closes duplicateStatus PII leak, Watch Room oracle/rate-limits, mood excludeIds cap, pre-parsed body cap, /api/health prod minimization, and DELETE CSRF', async () => {
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+      geminiAutofillService: {
+        isConfigured: () => true,
+        autofillTitle: async () => ({
+          available: true,
+          found: true,
+          failed: false,
+          reason: null,
+          draft: { title: 'Duplicate Leak Check', year: '2025', language: 'English', type: 'movie', tier: 'underrated', synopsis: 'Desc.' },
+        }),
+      },
+      publicRateLimit: { catalogMax: 20, whereToWatchMax: 20, statelessSpinMax: 20, recommendationsMax: 2, windowMs: 60_000 },
+      roomLookupRateLimit: { maxMisses: 2, maxReads: 10, windowMs: 60_000 },
+    });
+
+    const alice = mock.seedUser({ email: 'audit-alice@example.com', password: 'strong-password-1' });
+    const comp = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: alice.accessToken, refreshToken: alice.refreshToken, expiresIn: 3600 }),
+    });
+    const sbCookie = extractCookiePair(comp.headers.getSetCookie(), 'cr_sb_auth');
+
+    // 1. Seed a recommendation, then verify check-duplicate & autofill strip voters/voterIds/submittedByUserId
+    const postRec = await fetch(`${base}/api/recommendations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
+      body: JSON.stringify({
+        title: 'Duplicate Leak Check',
+        year: '2025',
+        synopsis: 'Testing duplicate match sanitization.',
+        recommendedBy: 'Alice',
+      }),
+    });
+    assert.equal(postRec.status, 201);
+
+    const dupRes = await fetch(`${base}/api/recommendations/check-duplicate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
+      body: JSON.stringify({ title: 'Duplicate Leak Check', year: '2025' }),
+    });
+    assert.equal(dupRes.status, 200);
+    const dupBody = await dupRes.json();
+    assert.equal(dupBody.duplicateStatus.kind, 'pending');
+    assert.equal(dupBody.duplicateStatus.match.voters, undefined);
+    assert.equal(dupBody.duplicateStatus.match.voterIds, undefined);
+    assert.equal(dupBody.duplicateStatus.match.submittedByUserId, undefined);
+
+    const afDupRes = await fetch(`${base}/api/recommendations/autofill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
+      body: JSON.stringify({ title: 'Duplicate Leak Check' }),
+    });
+    assert.equal(afDupRes.status, 200);
+    const afDupBody = await afDupRes.json();
+    assert.equal(afDupBody.duplicateStatus.match.voters, undefined);
+    assert.equal(afDupBody.duplicateStatus.match.voterIds, undefined);
+    assert.equal(afDupBody.duplicateStatus.match.submittedByUserId, undefined);
+
+    // 2. GET /api/recommendations enforces IP rate limit
+    assert.equal((await fetch(`${base}/api/recommendations`)).status, 200);
+    assert.equal((await fetch(`${base}/api/recommendations`)).status, 200);
+    assert.equal((await fetch(`${base}/api/recommendations`)).status, 429);
+
+    // 3. POST /api/mood-wheel rejects >1000 excludeIds with 400
+    const tooManyIds = Array.from({ length: 1001 }, (_, i) => `id-${i}`);
+    const moodCapRes = await fetch(`${base}/api/mood-wheel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sbCookie },
+      body: JSON.stringify({ mood: 'sci-fi mystery', excludeIds: tooManyIds }),
+    });
+    assert.equal(moodCapRes.status, 400);
+
+    // 4. Missing cr_room_host cookie returns 403 even on nonexistent code (closing 404/403 oracle) and rate-limits misses -> 429;
+    // DELETE also blocks cross-origin CSRF
+    const csrfDel = await fetch(`${base}/api/rooms/NONEX1`, {
+      method: 'DELETE',
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(csrfDel.status, 403);
+
+    const emptyOriginPost = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: '' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(emptyOriginPost.status, 403);
+
+    assert.equal((await fetch(`${base}/api/rooms/NOPE01`, { method: 'DELETE' })).status, 403);
+    assert.equal(
+      (await fetch(`${base}/api/rooms/NOPE02/spin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })).status,
+      403,
+    );
+    assert.equal((await fetch(`${base}/api/rooms/NOPE03`, { method: 'DELETE' })).status, 429);
+
+    // 5. GET /api/health omits storageBackend in NODE_ENV=production
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const prodHealth = await (await fetch(`${base}/api/health`)).json();
+      assert.equal(prodHealth.ok, true);
+      assert.equal('storageBackend' in prodHealth, false);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // 6. Pre-parsed string req.body exceeding 64KB returns 413 in runtime handler
+    const prevEnv = {
+      SUPABASE_URL: process.env.SUPABASE_URL,
+      SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY,
+      SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY,
+    };
+    process.env.SUPABASE_URL = mock.url;
+    process.env.SUPABASE_SECRET_KEY = mock.secretKey;
+    process.env.SUPABASE_PUBLISHABLE_KEY = mock.publishableKey;
+    try {
+      const { createRuntimeHandler } = await import('../src/server.js');
+      const rtHandler = createRuntimeHandler();
+      const bigStringBody = JSON.stringify({ stateless: true, pad: 'a'.repeat(70 * 1024) });
+      const bigRes = await new Promise((resolve) => {
+        let status = 200;
+        const res = {
+          headersSent: false,
+          writeHead(code) { status = code; res.headersSent = true; },
+          end(body = '') { resolve({ status, body: String(body) }); },
+        };
+        rtHandler(
+          {
+            method: 'POST',
+            url: '/api/spin',
+            headers: { 'content-type': 'application/json' },
+            readableEnded: true,
+            body: bigStringBody,
+          },
+          res,
+        );
+      });
+      assert.equal(bigRes.status, 413);
     } finally {
       for (const [k, v] of Object.entries(prevEnv)) {
         if (v === undefined) delete process.env[k];

@@ -15,8 +15,10 @@ const AUTH_TAG_BYTES = 16;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const EMAIL_RE = /^[^\s@]+@([^\s@.]+\.)+[^\s@.]{2,}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const MAX_EMAIL_LENGTH = 254;
 const MIN_PASSWORD_LENGTH = 6;
+const MIN_SIGNUP_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 128;
 
 function createHttpError(statusCode, message) {
@@ -73,20 +75,93 @@ function validateEmail(rawEmail) {
   return normalized;
 }
 
-function validatePassword(rawPassword) {
+function validatePassword(rawPassword, minLength = MIN_PASSWORD_LENGTH) {
   if (typeof rawPassword !== 'string') {
     throw createHttpError(400, 'Password must be a string.');
   }
   if (rawPassword.trim().length === 0) {
     throw createHttpError(400, 'Password cannot be empty or whitespace only.');
   }
-  if (rawPassword.length < MIN_PASSWORD_LENGTH || rawPassword.length > MAX_PASSWORD_LENGTH) {
+  if (rawPassword.length < minLength || rawPassword.length > MAX_PASSWORD_LENGTH) {
     throw createHttpError(
       400,
-      `Password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters.`,
+      `Password must be between ${minLength} and ${MAX_PASSWORD_LENGTH} characters.`,
     );
   }
   return rawPassword;
+}
+
+function validateRedirectTo(rawRedirect, req, allowedOrigins = [], deriveRequestOrigin = null) {
+  if (rawRedirect === undefined || rawRedirect === null) {
+    return '';
+  }
+  if (typeof rawRedirect !== 'string' || CONTROL_CHAR_RE.test(rawRedirect)) {
+    throw createHttpError(400, 'Invalid redirect URL.');
+  }
+  const clean = rawRedirect.trim();
+  if (!clean) {
+    return '';
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw createHttpError(400, 'Invalid redirect URL.');
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw createHttpError(400, 'Invalid redirect URL protocol.');
+  }
+  if (parsed.username || parsed.password) {
+    throw createHttpError(400, 'Invalid redirect URL.');
+  }
+
+  const allowedSet = new Set();
+  for (const origin of Array.isArray(allowedOrigins) ? allowedOrigins : []) {
+    if (typeof origin === 'string' && origin.trim()) {
+      try {
+        allowedSet.add(new URL(origin.trim()).origin);
+      } catch {
+        // Ignore malformed configured origin
+      }
+    }
+  }
+  if (allowedSet.size === 0 && req) {
+    let reqOrigin = '';
+    if (typeof deriveRequestOrigin === 'function') {
+      reqOrigin = deriveRequestOrigin(req);
+    } else if (req?.headers?.host) {
+      const host = String(req.headers.host).trim();
+      const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https'
+        ? 'https'
+        : 'http';
+      if (host) {
+        try {
+          reqOrigin = new URL(`${proto}://${host}`).origin;
+        } catch {
+          reqOrigin = '';
+        }
+      }
+    }
+    if (!reqOrigin) {
+      throw createHttpError(400, 'Redirect URL origin could not be verified.');
+    }
+    allowedSet.add(reqOrigin);
+  }
+
+  if (allowedSet.size > 0 && !allowedSet.has(parsed.origin)) {
+    throw createHttpError(400, 'Redirect URL origin is not allowed.');
+  }
+  if (
+    allowedSet.size === 0 &&
+    parsed.protocol === 'http:' &&
+    !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+  ) {
+    throw createHttpError(400, 'Redirect URL must use https.');
+  }
+
+  return parsed.toString();
 }
 
 function normalizeUserId(rawUserId) {
@@ -305,6 +380,8 @@ export function createSupabaseAuthManager({
   supabaseClient,
   storage,
   isSecureRequest = () => false,
+  allowedRedirectOrigins = [],
+  deriveRequestOrigin = null,
   nowFn = () => Date.now(),
 } = {}) {
   let keyPromise = null;
@@ -373,10 +450,15 @@ export function createSupabaseAuthManager({
 
   async function signUp({ email, password, redirectTo = '', req } = {}, reqArg) {
     const validEmail = validateEmail(email);
-    const validPassword = validatePassword(password);
+    const validPassword = validatePassword(password, MIN_SIGNUP_PASSWORD_LENGTH);
     const client = requireSupabaseClient();
     const resolvedReq = reqArg ?? req ?? null;
-    const emailRedirectTo = typeof redirectTo === 'string' ? redirectTo.trim() : '';
+    const emailRedirectTo = validateRedirectTo(
+      redirectTo,
+      resolvedReq,
+      allowedRedirectOrigins,
+      deriveRequestOrigin,
+    );
 
     const response = await client.authSignup({
       email: validEmail,

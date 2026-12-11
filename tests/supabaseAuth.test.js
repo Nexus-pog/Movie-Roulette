@@ -535,9 +535,35 @@ describe('supabaseAuth manager & encrypted cr_sb_auth cookies', () => {
       );
     }
 
+    // Signup enforces >= 8 chars while signIn still supports legacy 6-7 char accounts
+    for (const shortSignupPw of ['123456', '1234567']) {
+      await assert.rejects(
+        () => auth.signUp({ email: 'valid@example.com', password: shortSignupPw }),
+        (err) => err && err.statusCode === 400,
+      );
+    }
+
+    // Signup rejects external, credentialed, or non-http(s) redirectTo URLs
+    for (const badRedirect of [
+      'javascript:alert(1)',
+      'https://user:pass@app.example.com/',
+      'https://evil.example/steal',
+    ]) {
+      await assert.rejects(
+        () =>
+          auth.signUp({
+            email: 'valid@example.com',
+            password: 'password123',
+            redirectTo: badRedirect,
+            req: { headers: { host: 'app.example.com', 'x-forwarded-proto': 'https' } },
+          }),
+        (err) => err && err.statusCode === 400,
+      );
+    }
+
     assert.equal(calls.length, 0);
 
-    // Exactly 6 chars (including meaningful outer whitespace around non-whitespace) passes
+    // Exactly 6 chars (including meaningful outer whitespace around non-whitespace) passes on signIn
     const valid6 = await auth.signIn({ email: 'valid@example.com', password: ' abc1 ' });
     assert.equal(valid6.user.email, 'valid@example.com');
     assert.equal(calls.length, 1);
@@ -933,5 +959,47 @@ describe('supabaseAuth manager & encrypted cr_sb_auth cookies', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('locks redirectTo to configured ALLOWED_ORIGINS even with forged X-Forwarded-Host and fails closed on hostless requests', async () => {
+    const { client } = createMockSupabaseClient();
+    const { storage } = createMockStorage();
+    const strictAuth = createSupabaseAuthManager({
+      supabaseClient: client,
+      storage,
+      allowedRedirectOrigins: ['https://app.example.com'],
+      deriveRequestOrigin: (req) => {
+        const h = req?.headers?.['x-forwarded-host'] || req?.headers?.host;
+        return h ? `https://${h}` : '';
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        strictAuth.signUp({
+          email: 'user@example.com',
+          password: 'password123',
+          redirectTo: 'https://attacker.example/steal',
+          req: { headers: { 'x-forwarded-host': 'attacker.example', host: 'attacker.example' } },
+        }),
+      (err) => err && err.statusCode === 400,
+    );
+
+    // Without allowedRedirectOrigins, a hostless HTTP/1.0 request cannot authorize an external https:// redirectTo
+    const unconfiguredAuth = createSupabaseAuthManager({
+      supabaseClient: client,
+      storage,
+      deriveRequestOrigin: () => '',
+    });
+    await assert.rejects(
+      () =>
+        unconfiguredAuth.signUp({
+          email: 'user@example.com',
+          password: 'password123',
+          redirectTo: 'https://attacker.example/steal',
+          req: { headers: {} },
+        }),
+      (err) => err && err.statusCode === 400,
+    );
   });
 });

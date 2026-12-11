@@ -446,6 +446,36 @@ describe('createSupabaseClient', () => {
       },
     );
   });
+
+  it('calls PostgREST RPC endpoints via restRpc with secretKey and scrubs errors', async () => {
+    const secretKey = 'sb_secret_rpc_key';
+    const { calls, fetchImpl } = createMockFetch(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify([{ allowed: true, current_count: 1, remaining: 4, retry_after_ms: 0 }]),
+    }));
+
+    const client = createSupabaseClient({
+      url: 'https://proj.supabase.co',
+      secretKey,
+      fetchImpl,
+    });
+
+    const out = await client.restRpc('consume_rate_limit', {
+      p_bucket_key: 'cinema-roulette:rl:test',
+      p_max_attempts: 5,
+      p_window_ms: 60000,
+      p_consume: true,
+      p_reset: false,
+    });
+    assert.equal(Array.isArray(out), true);
+    assert.equal(out[0].allowed, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].url, 'https://proj.supabase.co/rest/v1/rpc/consume_rate_limit');
+    assert.equal(calls[0].headers.apikey, secretKey);
+    assert.equal(calls[0].headers.Authorization, undefined);
+  });
 });
 
 function createMockPostgrestFetch({
@@ -1100,6 +1130,93 @@ describe('storage adapter (supabase backend)', () => {
           state,
           region: 'JP',
         })),
+      (err) => err && err.statusCode === 503,
+    );
+  });
+
+  it('supports atomic consumeRateLimit via Supabase RPC and falls back cleanly only when RPC is missing (PGRST202)', async () => {
+    const rpcCalls = [];
+    const buckets = new Map();
+    let mode = 'rpc';
+
+    const storage = createStorageAdapter({
+      supabaseUrl: 'https://proj.supabase.co',
+      supabaseSecretKey: 'sb_secret_rl',
+      supabaseKeyPrefix: 'cr-rl:',
+      fetchImpl: async (rawUrl, init = {}) => {
+        const parsed = new URL(String(rawUrl));
+        const body = init.body ? JSON.parse(init.body) : {};
+        if (parsed.pathname === '/rest/v1/rpc/consume_rate_limit') {
+          rpcCalls.push(body);
+          if (mode === 'missing') {
+            return {
+              ok: false,
+              status: 404,
+              text: async () => JSON.stringify({ code: 'PGRST202', message: 'Could not find function consume_rate_limit' }),
+            };
+          }
+          if (mode === '500') {
+            return {
+              ok: false,
+              status: 500,
+              text: async () => JSON.stringify({ message: 'db down' }),
+            };
+          }
+          const key = body.p_bucket_key;
+          if (body.p_reset) {
+            buckets.delete(key);
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify([{ allowed: true, current_count: 0, remaining: body.p_max_attempts, retry_after_ms: 0 }]),
+            };
+          }
+          const cur = buckets.get(key) || 0;
+          if (cur >= body.p_max_attempts) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify([{ allowed: false, current_count: cur, remaining: 0, retry_after_ms: 12000 }]),
+            };
+          }
+          const next = body.p_consume ? cur + 1 : cur;
+          buckets.set(key, next);
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify([{ allowed: true, current_count: next, remaining: body.p_max_attempts - next, retry_after_ms: 0 }]),
+          };
+        }
+        return { ok: false, status: 404, text: async () => '{}' };
+      },
+    });
+
+    const a1 = await storage.consumeRateLimit({ bucketKey: 'auth:ip:1', maxAttempts: 2, windowMs: 60_000 });
+    assert.deepEqual(a1, { allowed: true, count: 1, remaining: 1, retryAfterMs: 0 });
+    assert.equal(rpcCalls[0].p_bucket_key, 'cr-rl:rl:auth:ip:1');
+
+    const a2 = await storage.consumeRateLimit({ bucketKey: 'auth:ip:1', maxAttempts: 2, windowMs: 60_000 });
+    assert.deepEqual(a2, { allowed: true, count: 2, remaining: 0, retryAfterMs: 0 });
+
+    const a3 = await storage.consumeRateLimit({ bucketKey: 'auth:ip:1', maxAttempts: 2, windowMs: 60_000 });
+    assert.deepEqual(a3, { allowed: false, count: 2, remaining: 0, retryAfterMs: 12000 });
+
+    await storage.consumeRateLimit({ bucketKey: 'auth:ip:1', maxAttempts: 2, windowMs: 60_000, reset: true });
+    const a4 = await storage.consumeRateLimit({ bucketKey: 'auth:ip:1', maxAttempts: 2, windowMs: 60_000, consume: false });
+    assert.equal(a4.allowed, true);
+    assert.equal(a4.count, 0);
+
+    // Missing RPC (PGRST202 before migration applied) falls back to bounded in-memory limiter
+    mode = 'missing';
+    const fb1 = await storage.consumeRateLimit({ bucketKey: 'fb:1', maxAttempts: 1, windowMs: 60_000 });
+    assert.equal(fb1.allowed, true);
+    const fb2 = await storage.consumeRateLimit({ bucketKey: 'fb:1', maxAttempts: 1, windowMs: 60_000 });
+    assert.equal(fb2.allowed, false);
+
+    // Real 5xx failure still propagates (never silently ignores DB outage)
+    mode = '500';
+    await assert.rejects(
+      () => storage.consumeRateLimit({ bucketKey: 'err:1', maxAttempts: 5, windowMs: 60_000 }),
       (err) => err && err.statusCode === 503,
     );
   });
