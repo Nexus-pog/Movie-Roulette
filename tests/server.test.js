@@ -1,5 +1,6 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1758,6 +1759,7 @@ function createMockSupabaseHttpServer({
   const usersByEmail = new Map();
   const usersByAccessToken = new Map();
   const usersByRefreshToken = new Map();
+  const pkceCodes = new Map();
   let userSeq = 1;
   let tokenSeq = 1;
   let autoConfirm = false;
@@ -1860,6 +1862,25 @@ function createMockSupabaseHttpServer({
           refresh_token: refreshToken,
           expires_in: 3600,
           user,
+        });
+      }
+      if (grantType === 'pkce') {
+        const entry = pkceCodes.get(String(body.auth_code || ''));
+        if (!entry) return send(400, { msg: 'Invalid auth code' });
+        const expectedChallenge = crypto
+          .createHash('sha256')
+          .update(String(body.code_verifier || ''))
+          .digest('base64url');
+        if (expectedChallenge !== entry.codeChallenge) {
+          return send(400, { msg: 'code challenge does not match previously saved code verifier' });
+        }
+        pkceCodes.delete(String(body.auth_code || ''));
+        const { accessToken, refreshToken } = issueTokensForUser(entry.user);
+        return send(200, {
+          access_token: accessToken,
+          refresh_token: refreshToken,
+          expires_in: 3600,
+          user: entry.user,
         });
       }
       return send(400, { msg: 'Unsupported grant_type' });
@@ -2028,6 +2049,18 @@ function createMockSupabaseHttpServer({
       usersByEmail.set(email.toLowerCase(), { user, password });
       const { accessToken, refreshToken } = issueTokensForUser(user);
       return { user, accessToken, refreshToken };
+    },
+    issuePkceCode({ email, codeChallenge }) {
+      const lower = email.toLowerCase();
+      let entry = usersByEmail.get(lower);
+      if (!entry) {
+        const user = { id: `00000000-0000-4000-8000-${String(userSeq++).padStart(12, '0')}`, email: lower };
+        entry = { user, password: '' };
+        usersByEmail.set(lower, entry);
+      }
+      const code = `google-pkce-code-${tokenSeq++}`;
+      pkceCodes.set(code, { user: entry.user, codeChallenge });
+      return { code, user: entry.user };
     },
   };
 }
@@ -2506,6 +2539,70 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
       await fetch(`${base}/api/sessions/me`, { headers: { Cookie: updatedCookie } })
     ).json();
     assert.equal(meAfterImmediate.supabaseUser.email, 'alice-instant@example.com');
+  });
+
+  it('supports GET /api/supabase-auth/oauth/google and POST /api/supabase-auth/oauth/callback PKCE handshake', async () => {
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+      authMaxAttempts: 5,
+    });
+
+    const badStart = await fetch(
+      `${base}/api/supabase-auth/oauth/google?redirectTo=${encodeURIComponent('https://evil.example/')}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(badStart.status, 400);
+
+    const startRes = await fetch(
+      `${base}/api/supabase-auth/oauth/google?redirectTo=${encodeURIComponent(`${base}/`)}`,
+      { redirect: 'manual' },
+    );
+    assert.equal(startRes.status, 302);
+    const loc = new URL(startRes.headers.get('location'));
+    assert.equal(loc.origin, mock.url);
+    assert.equal(loc.pathname, '/auth/v1/authorize');
+    assert.equal(loc.searchParams.get('provider'), 'google');
+    assert.equal(loc.searchParams.get('code_challenge_method'), 's256');
+    const codeChallenge = loc.searchParams.get('code_challenge');
+    assert.ok(codeChallenge);
+    const pkceCookie = extractCookiePair(startRes.headers.getSetCookie(), 'cr_sb_pkce');
+    assert.ok(pkceCookie);
+
+    const sessReg = await fetch(`${base}/api/sessions/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'google-switch-test', password: 'strong-password-1' }),
+    });
+    const sessCookie = extractCookiePair(sessReg.headers.getSetCookie(), 'cr_session');
+
+    const issued = mock.issuePkceCode({ email: 'cinema.lover@gmail.com', codeChallenge });
+    const cbRes = await fetch(`${base}/api/supabase-auth/oauth/callback`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: `${pkceCookie}; ${sessCookie}`,
+      },
+      body: JSON.stringify({ code: issued.code }),
+    });
+    assert.equal(cbRes.status, 200);
+    const cbData = await cbRes.json();
+    assert.equal(cbData.authenticated, true);
+    assert.equal(cbData.authMode, 'supabase');
+    assert.equal(cbData.supabaseUser.email, 'cinema.lover@gmail.com');
+
+    const cbCookies = cbRes.headers.getSetCookie();
+    const sbCookie = extractCookiePair(cbCookies, 'cr_sb_auth');
+    assert.ok(sbCookie);
+    assert.match(findSetCookie(cbCookies, 'cr_sb_pkce'), /Max-Age=0/);
+    assert.match(findSetCookie(cbCookies, 'cr_session'), /Max-Age=0/);
+
+    const me = await (await fetch(`${base}/api/sessions/me`, { headers: { Cookie: sbCookie } })).json();
+    assert.equal(me.authenticated, true);
+    assert.equal(me.authMode, 'supabase');
+    assert.equal(me.supabaseUser.email, 'cinema.lover@gmail.com');
   });
 
   it('supports Watch Room HTTP lifecycle, Host-only 403 enforcement, Broadcasts, and room close 404', async () => {

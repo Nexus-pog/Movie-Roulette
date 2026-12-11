@@ -389,6 +389,79 @@ describe('createSupabaseClient', () => {
     );
   });
 
+  it('exchanges OAuth PKCE codes via authExchangePkce (POST /auth/v1/token?grant_type=pkce) cleanly', async () => {
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      const parsed = new URL(url);
+      calls.push({
+        url,
+        method: init?.method || 'GET',
+        headers: init?.headers || {},
+        bodyJson: init?.body ? JSON.parse(init.body) : null,
+      });
+      if (parsed.pathname === '/auth/v1/token' && parsed.searchParams.get('grant_type') === 'pkce') {
+        if (calls.length === 2) {
+          return {
+            ok: false,
+            status: 500,
+            text: async () => JSON.stringify({ msg: 'oops sb_publishable_client_key pkce-ver-1 pkce-code-1' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              access_token: 'pkce-acc-1',
+              refresh_token: 'pkce-ref-1',
+              expires_in: 3600,
+              user: { id: 'u-google-1', email: 'viewer@gmail.com' },
+            }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => JSON.stringify({ msg: 'not found' }) };
+    };
+
+    const client = createSupabaseClient({
+      url: 'https://proj.supabase.co',
+      secretKey: 'sb_secret_never_used',
+      publishableKey: 'sb_publishable_client_key',
+      fetchImpl,
+    });
+
+    const data = await client.authExchangePkce({ authCode: 'pkce-code-1', codeVerifier: 'pkce-ver-1' });
+    assert.equal(data.user.email, 'viewer@gmail.com');
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].url, 'https://proj.supabase.co/auth/v1/token?grant_type=pkce');
+    assert.equal(calls[0].headers.apikey, 'sb_publishable_client_key');
+    assert.equal(calls[0].headers.Authorization, undefined);
+    assert.deepEqual(calls[0].bodyJson, { auth_code: 'pkce-code-1', code_verifier: 'pkce-ver-1' });
+
+    await assert.rejects(
+      () => client.authExchangePkce({ authCode: '', codeVerifier: 'pkce-ver-1' }),
+      (err) => err && err.statusCode === 400,
+    );
+    await assert.rejects(
+      () => client.authExchangePkce({ authCode: 'pkce-code-1', codeVerifier: '' }),
+      (err) => err && err.statusCode === 400,
+    );
+    await assert.rejects(
+      () => client.authExchangePkce({ authCode: 'pkce-code-1', codeVerifier: 'pkce-ver-1' }),
+      (err) =>
+        err &&
+        err.statusCode === 503 &&
+        !err.message.includes('sb_publishable_client_key') &&
+        !err.message.includes('pkce-ver-1') &&
+        !err.message.includes('pkce-code-1'),
+    );
+
+    const secretOnly = createSupabaseClient({ url: 'https://proj.supabase.co', secretKey: 'sb_secret_only', fetchImpl });
+    await assert.rejects(
+      () => secretOnly.authExchangePkce({ authCode: 'c', codeVerifier: 'v' }),
+      (err) => err && err.statusCode === 500,
+    );
+  });
+
   it('maps Auth 4xx responses to matching statusCode and clean Auth message', async () => {
     let mode = '400';
     const { fetchImpl } = createMockFetch(async () => {

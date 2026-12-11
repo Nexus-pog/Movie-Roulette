@@ -54,6 +54,17 @@ function createMockSupabaseClient(overrides = {}) {
       if (overrides.authUpdateUser) return overrides.authUpdateUser(args);
       return { id: 'u-1', email: 'alice@example.com', new_email: args.email };
     },
+    async authExchangePkce(args) {
+      calls.push({ method: 'authExchangePkce', args });
+      if (overrides.authExchangePkce) return overrides.authExchangePkce(args);
+      return {
+        access_token: 'oauth-acc-1',
+        refresh_token: 'oauth-ref-1',
+        expires_in: 3600,
+        user: { id: 'u-google-1', email: 'cinema@gmail.com' },
+      };
+    },
+    url: overrides.url || 'https://proj.supabase.co',
   };
   return { client, calls };
 }
@@ -1116,5 +1127,70 @@ describe('supabaseAuth manager & encrypted cr_sb_auth cookies', () => {
     });
     assert.equal(resolvedAfterUpdate.authenticated, true);
     assert.equal(resolvedAfterUpdate.user.email, 'updated@example.com');
+  });
+
+  it('starts and completes Google OAuth PKCE flow with encrypted HttpOnly cr_sb_pkce cookie', async () => {
+    let nowMs = 1_700_000_000_000;
+    const { client, calls } = createMockSupabaseClient({ url: 'https://proj.supabase.co' });
+    const { storage } = createMockStorage();
+    const auth = createSupabaseAuthManager({
+      supabaseClient: client,
+      storage,
+      allowedRedirectOrigins: ['https://app.example.com'],
+      nowFn: () => nowMs,
+    });
+
+    await assert.rejects(
+      () => auth.startGoogleOAuth({ redirectTo: 'https://evil.example/steal', req: { headers: {} } }),
+      (err) => err && err.statusCode === 400,
+    );
+
+    const started = await auth.startGoogleOAuth({
+      redirectTo: 'https://app.example.com/',
+      req: { headers: {} },
+    });
+    const authorizeUrl = new URL(started.authorizeUrl);
+    assert.equal(authorizeUrl.origin, 'https://proj.supabase.co');
+    assert.equal(authorizeUrl.pathname, '/auth/v1/authorize');
+    assert.equal(authorizeUrl.searchParams.get('provider'), 'google');
+    assert.equal(authorizeUrl.searchParams.get('redirect_to'), 'https://app.example.com/');
+    assert.equal(authorizeUrl.searchParams.get('code_challenge_method'), 's256');
+    assert.equal(authorizeUrl.searchParams.get('prompt'), 'select_account');
+    const codeChallenge = authorizeUrl.searchParams.get('code_challenge');
+    assert.ok(codeChallenge && codeChallenge.length >= 43);
+    assert.match(started.pkceCookieHeader, /^cr_sb_pkce=.*; HttpOnly; SameSite=Lax; Path=\/; Max-Age=600/);
+
+    const pkceCookiePair = extractCookiePair(started.pkceCookieHeader);
+
+    await assert.rejects(
+      () => auth.completeOAuthCode({ code: 'auth-code-1', req: { headers: {} } }),
+      (err) => err && err.statusCode === 400,
+    );
+    await assert.rejects(
+      () => auth.completeOAuthCode({ code: 'auth-code-1', req: { headers: { cookie: 'cr_sb_pkce=bad.tampered.cookie' } } }),
+      (err) => err && err.statusCode === 400 && /Max-Age=0/.test(err.clearPkceCookieHeader || ''),
+    );
+
+    const completed = await auth.completeOAuthCode({
+      code: 'auth-code-1',
+      req: { headers: { cookie: pkceCookiePair } },
+    });
+    assert.equal(completed.user.email, 'cinema@gmail.com');
+    assert.match(completed.cookieHeader, /^cr_sb_auth=/);
+    assert.match(completed.clearPkceCookieHeader, /^cr_sb_pkce=; .*Max-Age=0/);
+    const exchangeCall = calls.find((c) => c.method === 'authExchangePkce');
+    assert.ok(exchangeCall);
+    assert.equal(exchangeCall.args.authCode, 'auth-code-1');
+    const recomputedChallenge = crypto
+      .createHash('sha256')
+      .update(exchangeCall.args.codeVerifier)
+      .digest('base64url');
+    assert.equal(recomputedChallenge, codeChallenge);
+
+    nowMs += 601_000;
+    await assert.rejects(
+      () => auth.completeOAuthCode({ code: 'auth-code-2', req: { headers: { cookie: pkceCookiePair } } }),
+      (err) => err && err.statusCode === 400 && /Max-Age=0/.test(err.clearPkceCookieHeader || ''),
+    );
   });
 });

@@ -2337,6 +2337,93 @@ export function createAppHandler({
         }
       }
 
+      if (req.method === 'GET' && pathname === '/api/supabase-auth/oauth/google') {
+        if (!supabaseAuthManager) {
+          return sendJson(res, 501, { error: 'Supabase authentication is not configured.' });
+        }
+        const now = Date.now();
+        const clientIp = getClientIp(req);
+        const oauthGate = await rateLimiter.consume({
+          bucketKey: `sb-oauth-start:${clientIp}`,
+          maxAttempts: authMaxAttempts * 2,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!oauthGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many Google sign-in attempts. Please wait a few minutes.',
+            oauthGate.retryAfterMs,
+          );
+        }
+        const redirectTo = reqUrl.searchParams.get('redirectTo') || '';
+        const { authorizeUrl, pkceCookieHeader } = await supabaseAuthManager.startGoogleOAuth({
+          redirectTo,
+          req,
+        });
+        const hsts = isSecureRequest(req) ? { 'Strict-Transport-Security': HSTS_HEADER } : {};
+        res.writeHead(302, {
+          Location: authorizeUrl,
+          'Cache-Control': 'no-store',
+          ...SECURITY_HEADERS,
+          ...hsts,
+          'Content-Security-Policy': cspHeader,
+          ...buildSetCookieHeaderMap(pkceCookieHeader),
+        });
+        return res.end();
+      }
+
+      if (req.method === 'POST' && pathname === '/api/supabase-auth/oauth/callback') {
+        requireJsonContentType(req);
+        if (!supabaseAuthManager) {
+          return sendJson(res, 501, { error: 'Supabase authentication is not configured.' });
+        }
+        const now = Date.now();
+        const clientIp = getClientIp(req);
+        const cbGate = await rateLimiter.consume({
+          bucketKey: `sb-oauth-cb:${clientIp}`,
+          maxAttempts: authMaxAttempts * 2,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!cbGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many authentication attempts. Please wait a few minutes.',
+            cbGate.retryAfterMs,
+          );
+        }
+        const body = await readJsonBody(req);
+        let result;
+        try {
+          result = await supabaseAuthManager.completeOAuthCode({
+            code: body.code ?? '',
+            req,
+          });
+        } catch (err) {
+          if (err?.clearPkceCookieHeader) {
+            pendingSetCookies.push(err.clearPkceCookieHeader);
+          }
+          throw err;
+        }
+        return sendJson(
+          res,
+          200,
+          {
+            authenticated: true,
+            authMode: 'supabase',
+            user: result.user,
+            supabaseUser: result.user,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(
+            result.cookieHeader,
+            result.clearPkceCookieHeader,
+            sessionManager.buildLogoutCookieHeader(isSecureRequest(req)),
+          ),
+        );
+      }
+
       if (req.method === 'POST' && pathname === '/api/supabase-auth/update-email') {
         requireJsonContentType(req);
         if (!supabaseAuthManager) {

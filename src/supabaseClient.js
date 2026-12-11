@@ -431,6 +431,26 @@ export function createSupabaseClient({
     return data && typeof data === 'object' ? data : {};
   }
 
+  async function authExchangePkce({ authCode, codeVerifier } = {}) {
+    const cleanCode = typeof authCode === 'string' ? authCode.trim() : '';
+    const cleanVerifier = typeof codeVerifier === 'string' ? codeVerifier.trim() : '';
+    if (!cleanCode || !cleanVerifier) {
+      throw supabaseError('Missing OAuth authorization code or verifier.', 400);
+    }
+    const apiKey = resolveAuthApiKey();
+    const endpoint = `${cleanUrl}/auth/v1/token?grant_type=pkce`;
+    const data = await executeRequest(endpoint, {
+      method: 'POST',
+      headers: buildApiHeaders({ apiKey, acceptJson: true, contentTypeJson: true }),
+      body: {
+        auth_code: cleanCode,
+        code_verifier: cleanVerifier,
+      },
+      extraSecrets: [cleanCode, cleanVerifier],
+    });
+    return data && typeof data === 'object' ? data : {};
+  }
+
   async function broadcast({ topic, event, payload } = {}) {
     if (!cleanSecretKey) {
       throw supabaseError('Supabase secret key is required for broadcast.', 500);
@@ -462,6 +482,7 @@ export function createSupabaseClient({
     authGetUser,
     authSignOut,
     authUpdateUser,
+    authExchangePkce,
     broadcast,
   };
 }

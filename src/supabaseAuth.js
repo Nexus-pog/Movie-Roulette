@@ -3,7 +3,9 @@ import { parseStateObject, reconcileExpired } from './state.js';
 import { normalizeRegion } from './watchProviders.js';
 
 export const COOKIE_NAME = 'cr_sb_auth';
+export const PKCE_COOKIE_NAME = 'cr_sb_pkce';
 export const COOKIE_MAX_AGE_SECONDS = 2_592_000;
+export const PKCE_COOKIE_MAX_AGE_SECONDS = 600;
 export const MAX_COOKIE_VALUE_BYTES = 3800;
 
 const REFRESH_WINDOW_MS = 60_000;
@@ -275,16 +277,10 @@ function deriveCookieKey(clusterSecret) {
     .digest();
 }
 
-function sealAuthPayload(key, payload) {
+function sealEncryptedJson(key, value) {
   const iv = crypto.randomBytes(IV_BYTES);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const plaintext = JSON.stringify({
-    a: payload.accessToken,
-    r: payload.refreshToken,
-    e: payload.expiresAtMs,
-    u: payload.user.id,
-    m: payload.user.email,
-  });
+  const plaintext = JSON.stringify(value);
   const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   const sealed = `${iv.toString('base64url')}.${tag.toString('base64url')}.${ciphertext.toString('base64url')}`;
@@ -294,7 +290,7 @@ function sealAuthPayload(key, payload) {
   return sealed;
 }
 
-function unsealAuthPayload(key, rawToken) {
+function unsealEncryptedJson(key, rawToken) {
   if (typeof rawToken !== 'string' || rawToken.length === 0) {
     return null;
   }
@@ -326,20 +322,32 @@ function unsealAuthPayload(key, rawToken) {
     return null;
   }
 
-  let parsed;
   try {
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAuthTag(tag);
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-    parsed = JSON.parse(plaintext);
+    const parsed = JSON.parse(plaintext);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
 
+function sealAuthPayload(key, payload) {
+  return sealEncryptedJson(key, {
+    a: payload.accessToken,
+    r: payload.refreshToken,
+    e: payload.expiresAtMs,
+    u: payload.user.id,
+    m: payload.user.email,
+  });
+}
+
+function unsealAuthPayload(key, rawToken) {
+  const parsed = unsealEncryptedJson(key, rawToken);
   if (
     !parsed ||
-    typeof parsed !== 'object' ||
-    Array.isArray(parsed) ||
+    parsed.k === 'pkce' ||
     typeof parsed.a !== 'string' ||
     parsed.a.length === 0 ||
     typeof parsed.r !== 'string' ||
@@ -357,6 +365,31 @@ function unsealAuthPayload(key, rawToken) {
     refreshToken: parsed.r,
     expiresAtMs: parsed.e,
     user: { id: parsed.u, email: parsed.m },
+  };
+}
+
+function sealPkcePayload(key, payload) {
+  return sealEncryptedJson(key, {
+    k: 'pkce',
+    v: payload.codeVerifier,
+    e: payload.expiresAtMs,
+  });
+}
+
+function unsealPkcePayload(key, rawToken) {
+  const parsed = unsealEncryptedJson(key, rawToken);
+  if (
+    !parsed ||
+    parsed.k !== 'pkce' ||
+    typeof parsed.v !== 'string' ||
+    parsed.v.length < 32 ||
+    !Number.isFinite(parsed.e)
+  ) {
+    return null;
+  }
+  return {
+    codeVerifier: parsed.v,
+    expiresAtMs: parsed.e,
   };
 }
 
@@ -430,10 +463,20 @@ export function createSupabaseAuthManager({
     return `${COOKIE_NAME}=; ${buildCookieAttributes(0, checkSecure(req))}`;
   }
 
+  function buildClearPkceCookieHeader(req) {
+    return `${PKCE_COOKIE_NAME}=; ${buildCookieAttributes(0, checkSecure(req))}`;
+  }
+
   async function issueCookieHeader(sessionPayload, req) {
     const key = await getCookieKey();
     const sealed = sealAuthPayload(key, sessionPayload);
     return `${COOKIE_NAME}=${sealed}; ${buildCookieAttributes(COOKIE_MAX_AGE_SECONDS, checkSecure(req))}`;
+  }
+
+  async function issuePkceCookieHeader(pkcePayload, req) {
+    const key = await getCookieKey();
+    const sealed = sealPkcePayload(key, pkcePayload);
+    return `${PKCE_COOKIE_NAME}=${sealed}; ${buildCookieAttributes(PKCE_COOKIE_MAX_AGE_SECONDS, checkSecure(req))}`;
   }
 
   async function resolveUserIdentity(client, session, fallbackEmail = '') {
@@ -828,6 +871,115 @@ export function createSupabaseAuthManager({
     return { clearedCookieHeader };
   }
 
+  async function startGoogleOAuth({ redirectTo = '', req } = {}, reqArg) {
+    const client = requireSupabaseClient();
+    const baseUrl = typeof client.url === 'string' ? client.url.trim() : '';
+    if (!baseUrl) {
+      throw createHttpError(500, 'Supabase URL is not configured.');
+    }
+    const resolvedReq = reqArg ?? req ?? { headers: {} };
+    const cleanRedirect = validateRedirectTo(
+      redirectTo,
+      resolvedReq,
+      allowedRedirectOrigins,
+      deriveRequestOrigin,
+    );
+    const fallbackOrigin =
+      typeof deriveRequestOrigin === 'function' ? deriveRequestOrigin(resolvedReq) : '';
+    const finalRedirect = cleanRedirect || (fallbackOrigin ? `${fallbackOrigin}/` : '');
+    if (!finalRedirect) {
+      throw createHttpError(400, 'Unable to determine a safe OAuth redirect URL.');
+    }
+
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+    const pkceCookieHeader = await issuePkceCookieHeader(
+      {
+        codeVerifier,
+        expiresAtMs: nowFn() + PKCE_COOKIE_MAX_AGE_SECONDS * 1000,
+      },
+      resolvedReq,
+    );
+
+    const authorizeUrl = new URL(`${baseUrl}/auth/v1/authorize`);
+    authorizeUrl.searchParams.set('provider', 'google');
+    authorizeUrl.searchParams.set('redirect_to', finalRedirect);
+    authorizeUrl.searchParams.set('code_challenge', codeChallenge);
+    authorizeUrl.searchParams.set('code_challenge_method', 's256');
+    authorizeUrl.searchParams.set('prompt', 'select_account');
+
+    return {
+      authorizeUrl: authorizeUrl.toString(),
+      pkceCookieHeader,
+    };
+  }
+
+  async function completeOAuthCode({ code = '', req } = {}, reqArg) {
+    const cleanCode = typeof code === 'string' ? code.trim() : '';
+    if (!cleanCode) {
+      throw createHttpError(400, 'Missing OAuth authorization code.');
+    }
+    const resolvedReq = reqArg ?? req ?? { headers: {} };
+    const clearPkceCookieHeader = buildClearPkceCookieHeader(resolvedReq);
+    const cookies = parseCookies(resolvedReq);
+    const rawPkce = cookies[PKCE_COOKIE_NAME];
+    if (typeof rawPkce !== 'string' || rawPkce.length === 0) {
+      const err = createHttpError(400, 'Google sign-in session expired or missing. Please try again.');
+      err.clearPkceCookieHeader = clearPkceCookieHeader;
+      throw err;
+    }
+
+    const key = await getCookieKey();
+    const unsealedPkce = unsealPkcePayload(key, rawPkce);
+    if (!unsealedPkce || unsealedPkce.expiresAtMs <= nowFn()) {
+      const err = createHttpError(400, 'Google sign-in session expired. Please try again.');
+      err.clearPkceCookieHeader = clearPkceCookieHeader;
+      throw err;
+    }
+
+    const client = requireSupabaseClient();
+    let payload;
+    try {
+      payload = await client.authExchangePkce({
+        authCode: cleanCode,
+        codeVerifier: unsealedPkce.codeVerifier,
+      });
+    } catch (err) {
+      if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+        const authErr = createHttpError(401, err.message || 'Invalid or expired Google sign-in code.');
+        authErr.clearPkceCookieHeader = clearPkceCookieHeader;
+        throw authErr;
+      }
+      const svcErr = normalizeUpstreamServiceError(err, 'Unable to complete Google sign-in.');
+      svcErr.clearPkceCookieHeader = clearPkceCookieHeader;
+      throw svcErr;
+    }
+
+    const session = extractAuthSession(payload, nowFn());
+    if (!session.accessToken) {
+      const err = createHttpError(503, 'Supabase OAuth exchange did not return an access token.');
+      err.clearPkceCookieHeader = clearPkceCookieHeader;
+      throw err;
+    }
+
+    const user = await resolveUserIdentity(client, session);
+    const cookieHeader = await issueCookieHeader(
+      {
+        accessToken: session.accessToken,
+        refreshToken: session.refreshToken,
+        expiresAtMs: session.expiresAtMs,
+        user,
+      },
+      resolvedReq,
+    );
+
+    return {
+      user,
+      cookieHeader,
+      clearPkceCookieHeader,
+    };
+  }
+
   async function loadUserState(userId) {
     const cleanUserId = normalizeUserId(userId);
     const store = requireStorage();
@@ -917,8 +1069,11 @@ export function createSupabaseAuthManager({
     completeFromTokens,
     resolveAuthFromRequest,
     updateEmail,
+    startGoogleOAuth,
+    completeOAuthCode,
     signOut,
     buildClearCookieHeader,
+    buildClearPkceCookieHeader,
     loadUserState,
     mutateUserState,
   };

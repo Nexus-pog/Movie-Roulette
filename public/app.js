@@ -141,6 +141,8 @@
     authMethodTabs: document.getElementById('auth-method-tabs'),
     authMethodEmail: document.getElementById('auth-method-email'),
     authMethodSession: document.getElementById('auth-method-session'),
+    authOauthPanel: document.getElementById('auth-oauth-panel'),
+    authGoogleBtn: document.getElementById('auth-google-btn'),
     authTabLogin: document.getElementById('auth-tab-login'),
     authTabRegister: document.getElementById('auth-tab-register'),
     authConfirmBanner: document.getElementById('auth-confirm-banner'),
@@ -2665,6 +2667,49 @@
     }
   }
 
+  function buildCleanOAuthSearch(rawSearch) {
+    const params = new URLSearchParams(rawSearch || '');
+    for (const key of ['code', 'state', 'error', 'error_code', 'error_description']) {
+      params.delete(key);
+    }
+    return params.toString();
+  }
+
+  function updateGoogleOAuthButtonState() {
+    if (!els.authGoogleBtn) return;
+    els.authGoogleBtn.disabled =
+      !apiAvailable || authInFlight || !publicConfig.supabaseConfigured || authMethod !== 'email';
+  }
+
+  function startGoogleOAuthLogin() {
+    if (authInFlight) return;
+    if (!apiAvailable || !publicConfig.supabaseConfigured) {
+      showToast('Offline Preview · Start the local server (npm start) for Google Sign In.');
+      return;
+    }
+
+    authInFlight = true;
+    updateGoogleOAuthButtonState();
+
+    try {
+      const nextSearch = buildCleanOAuthSearch(global.location?.search || '');
+      const originPrefix = global.location?.origin && global.location.origin !== 'null'
+        ? global.location.origin
+        : '';
+      const redirectTarget = `${originPrefix}${global.location?.pathname || '/'}${nextSearch ? `?${nextSearch}` : ''}`;
+      const oauthUrl = `/api/supabase-auth/oauth/google?redirectTo=${encodeURIComponent(redirectTarget)}`;
+      if (global.location && typeof global.location.assign === 'function') {
+        global.location.assign(oauthUrl);
+      } else if (global.location) {
+        global.location.href = oauthUrl;
+      }
+    } catch {
+      authInFlight = false;
+      updateGoogleOAuthButtonState();
+      showToast('Could not start Google sign-in. Please try again.');
+    }
+  }
+
   function setAuthMethod(nextMethod) {
     const canUseEmail = Boolean(publicConfig.supabaseConfigured);
     authMethod = nextMethod === 'email' && canUseEmail ? 'email' : 'session';
@@ -2673,6 +2718,10 @@
     if (els.authMethodTabs) {
       els.authMethodTabs.hidden = !canUseEmail;
     }
+    if (els.authOauthPanel) {
+      els.authOauthPanel.hidden = !(canUseEmail && isEmail);
+    }
+    updateGoogleOAuthButtonState();
     els.authMethodEmail?.classList.toggle('is-active', isEmail);
     els.authMethodEmail?.setAttribute('aria-pressed', String(isEmail));
     els.authMethodSession?.classList.toggle('is-active', !isEmail);
@@ -2737,6 +2786,7 @@
 
     if (els.sessionAuthView) els.sessionAuthView.hidden = showActive;
     if (els.sessionActiveView) els.sessionActiveView.hidden = !showActive;
+    updateGoogleOAuthButtonState();
 
     if (els.sessionModalTitle) {
       if (showActive) {
@@ -4856,6 +4906,9 @@
 
     els.authMethodEmail?.addEventListener('click', () => setAuthMethod('email'));
     els.authMethodSession?.addEventListener('click', () => setAuthMethod('session'));
+    els.authGoogleBtn?.addEventListener('click', () => {
+      startGoogleOAuthLogin();
+    });
     els.authTabLogin?.addEventListener('click', () => setAuthMode('login'));
     els.authTabRegister?.addEventListener('click', () => setAuthMode('register'));
 
@@ -6123,6 +6176,43 @@
     }
   }
 
+  async function handleAuthCallbackParams() {
+    const rawSearch = String(global.location?.search || '');
+    if (!rawSearch) return null;
+
+    const params = new URLSearchParams(rawSearch);
+    const code = String(params.get('code') || '').trim();
+    const errorMessage = String(params.get('error_description') || params.get('error') || '').trim();
+    if (!code && !errorMessage) return null;
+
+    const nextSearch = buildCleanOAuthSearch(rawSearch);
+    const cleanUrl = `${global.location?.pathname || '/'}${nextSearch ? `?${nextSearch}` : ''}${global.location?.hash || ''}`;
+    if (global.history && typeof global.history.replaceState === 'function') {
+      global.history.replaceState(null, '', cleanUrl);
+    }
+
+    if (errorMessage) {
+      return { completed: false, error: errorMessage };
+    }
+
+    try {
+      const data = await apiJson('/api/supabase-auth/oauth/callback', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      });
+      pendingEmailChange = null;
+      applySessionResponse(data);
+      guestExcludedIds.clear();
+      await refreshCatalogAndRecommendations({ preserveSlices: true }).catch(() => {});
+      return { completed: true, data };
+    } catch (err) {
+      return {
+        completed: false,
+        error: err?.message || 'Could not complete Google sign-in. Please try again.',
+      };
+    }
+  }
+
   async function init() {
     purgeLegacySessionsStorage();
     prefs = loadPrefs();
@@ -6170,6 +6260,7 @@
       apiAvailable = true;
 
       const hashOutcome = await handleAuthRedirectHash();
+      const callbackOutcome = await handleAuthCallbackParams();
       const meRes = await fetch('/api/sessions/me', { credentials: 'same-origin' }).catch(() => null);
 
       if (meRes && meRes.ok) {
@@ -6177,10 +6268,10 @@
         syncServerClock(meData?.serverNow);
         if (meData?.authenticated && (meData?.session || meData?.supabaseUser)) {
           applySessionResponse(meData);
-        } else if (!hashOutcome?.completed) {
+        } else if (!hashOutcome?.completed && !callbackOutcome?.completed) {
           applySessionResponse({ authenticated: false });
         }
-      } else if (!hashOutcome?.completed) {
+      } else if (!hashOutcome?.completed && !callbackOutcome?.completed) {
         applySessionResponse({ authenticated: false });
       }
 
@@ -6195,7 +6286,11 @@
       setInterval(updateLiveCountdowns, 1000);
       motion.playIntro();
 
-      if (hashOutcome?.completed) {
+      if (callbackOutcome?.completed) {
+        showToast('Signed in with Google!');
+      } else if (callbackOutcome?.error) {
+        showToast(callbackOutcome.error);
+      } else if (hashOutcome?.completed) {
         showToast(
           hashOutcome.type === 'email_change'
             ? 'Email change confirmed — signed in with your updated email!'

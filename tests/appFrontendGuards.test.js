@@ -429,6 +429,8 @@ function bootApp({
     'auth-method-tabs',
     'auth-method-email',
     'auth-method-session',
+    'auth-oauth-panel',
+    'auth-google-btn',
     'auth-tab-login',
     'auth-tab-register',
     'session-auth-form',
@@ -636,6 +638,9 @@ function bootApp({
       search: initialLocationSearch,
       hash: initialLocationHash,
       href: `http://127.0.0.1:3000/${initialLocationSearch}${initialLocationHash}`,
+      assign: (nextUrl) => {
+        sandbox.location.href = String(nextUrl || '');
+      },
     },
     history: {
       replaceState: (_state, _title, nextUrl) => {
@@ -2564,5 +2569,68 @@ describe('public/app.js frontend guards', () => {
     await new Promise((r) => setTimeout(r, 25));
     await privApp.byId.get('session-btn').dispatch('click');
     assert.equal(privApp.byId.get('session-email-update-form').hidden, true);
+  });
+
+  it('shows Continue with Google button in Email mode, initiates PKCE redirect, and completes ?code= callbacks', async () => {
+    const router = createSupabaseApiRouter({
+      initialAuthState: { authenticated: false, email: 'gmail.user@gmail.com', region: 'US', activeQueue: [], archived: [] },
+      onCustomRoute: async ({ url, body, auth }) => {
+        if (url === '/api/supabase-auth/oauth/callback') {
+          auth.authenticated = true;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              authenticated: true,
+              authMode: 'supabase',
+              user: { id: 'u-google', email: auth.email },
+              supabaseUser: { id: 'u-google', email: auth.email },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        return null;
+      },
+    });
+
+    // 1. Clicking Continue with Google navigates to /api/supabase-auth/oauth/google?redirectTo=...
+    // and switching to Private Session ID hides the Google button cleanly.
+    const app = bootApp({ onFetch: router.handler });
+    await new Promise((r) => setTimeout(r, 25));
+
+    await app.byId.get('session-btn').dispatch('click');
+    assert.equal(app.byId.get('auth-oauth-panel').hidden, false);
+
+    await app.byId.get('auth-method-session').dispatch('click');
+    assert.equal(app.byId.get('auth-oauth-panel').hidden, true);
+
+    await app.byId.get('auth-method-email').dispatch('click');
+    assert.equal(app.byId.get('auth-oauth-panel').hidden, false);
+
+    await app.byId.get('auth-google-btn').dispatch('click');
+    assert.equal(
+      app.sandbox.location.href,
+      '/api/supabase-auth/oauth/google?redirectTo=http%3A%2F%2F127.0.0.1%3A3000%2F',
+    );
+
+    // 2. Callback with ?code=...&suggest=1 exchanges PKCE code, strips ?code= while preserving ?suggest=1, and signs in
+    const cbApp = bootApp({
+      initialLocationSearch: '?code=google-pkce-code-99&suggest=1',
+      onFetch: router.handler,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(router.fetchCalls.some((c) => c.url === '/api/supabase-auth/oauth/callback' && c.body?.code === 'google-pkce-code-99'));
+    assert.equal(cbApp.sandbox.location.search, '?suggest=1');
+    assert.equal(cbApp.sandbox.CR.app.getSessionState().supabaseUser.email, 'gmail.user@gmail.com');
+    assert.match(cbApp.byId.get('toast-banner').textContent, /Signed in with Google/i);
+
+    // 3. Query error (?error=access_denied&error_description=...) scrubs query params and shows toast cleanly
+    const errApp = bootApp({
+      initialLocationSearch: '?error=access_denied&error_description=Google+sign-in+was+cancelled',
+      onFetch: router.handler,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(errApp.sandbox.location.search, '');
+    assert.match(errApp.byId.get('toast-banner').textContent, /Google sign-in was cancelled/);
   });
 });
