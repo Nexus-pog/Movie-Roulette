@@ -2337,6 +2337,65 @@ export function createAppHandler({
         }
       }
 
+      if (req.method === 'POST' && pathname === '/api/supabase-auth/update-email') {
+        requireJsonContentType(req);
+        if (!supabaseAuthManager) {
+          return sendJson(res, 501, { error: 'Supabase authentication is not configured.' });
+        }
+        const now = Date.now();
+        const clientIp = getClientIp(req);
+        const updateGate = await rateLimiter.consume({
+          bucketKey: `sb-update-email:${clientIp}`,
+          maxAttempts: authMaxAttempts * 2,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!updateGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many email update attempts. Please wait a few minutes.',
+            updateGate.retryAfterMs,
+          );
+        }
+        const body = await readJsonBody(req);
+        let result;
+        try {
+          result = await supabaseAuthManager.updateEmail({
+            email: body.email,
+            redirectTo: body.redirectTo,
+            req,
+          });
+        } catch (err) {
+          if (err?.clearedCookieHeader) {
+            pendingSetCookies.push(err.clearedCookieHeader);
+          }
+          throw err;
+        }
+        if (result.cookieHeader) {
+          pendingSetCookies.push(result.cookieHeader);
+        }
+        const loadedUser = await supabaseAuthManager.loadUserState(result.user.id);
+        return sendJson(
+          res,
+          200,
+          {
+            status: result.status,
+            authenticated: true,
+            authMode: 'supabase',
+            email: result.email,
+            pendingEmail: result.pendingEmail || '',
+            pendingEmailConfirmation: result.status === 'confirmation_required',
+            user: result.user,
+            supabaseUser: result.user,
+            region: loadedUser.region,
+            session: buildSupabaseSessionView(result.user, loadedUser),
+            message: result.message,
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(pendingSetCookies),
+        );
+      }
+
       if (req.method === 'POST' && pathname === '/api/supabase-auth/logout') {
         requireJsonContentType(req);
         await readJsonBody(req);

@@ -580,43 +580,14 @@ export function createSupabaseAuthManager({
     return { user, cookieHeader };
   }
 
-  async function resolveAuthFromRequest(req) {
-    const cookies = parseCookies(req);
-    const rawCookie = cookies[COOKIE_NAME];
-    if (typeof rawCookie !== 'string' || rawCookie.length === 0) {
-      return {
-        authenticated: false,
-        user: null,
-        refreshCookieHeader: null,
-        clearedCookieHeader: null,
-      };
-    }
-
-    const key = await getCookieKey();
-    const unsealed = unsealAuthPayload(key, rawCookie);
-    if (!unsealed) {
-      return {
-        authenticated: false,
-        user: null,
-        refreshCookieHeader: null,
-        clearedCookieHeader: buildClearCookieHeader(req),
-      };
-    }
-
-    const nowMs = nowFn();
-    if (nowMs < unsealed.expiresAtMs - REFRESH_WINDOW_MS) {
-      return {
-        authenticated: true,
-        user: unsealed.user,
-        refreshCookieHeader: null,
-        clearedCookieHeader: null,
-      };
-    }
-
+  async function refreshUnsealedSession(req, unsealed, nowMs) {
     if (!unsealed.refreshToken) {
       return {
         authenticated: false,
         user: null,
+        accessToken: '',
+        refreshToken: '',
+        expiresAtMs: 0,
         refreshCookieHeader: null,
         clearedCookieHeader: buildClearCookieHeader(req),
       };
@@ -633,6 +604,9 @@ export function createSupabaseAuthManager({
         return {
           authenticated: false,
           user: null,
+          accessToken: '',
+          refreshToken: '',
+          expiresAtMs: 0,
           refreshCookieHeader: null,
           clearedCookieHeader: buildClearCookieHeader(req),
         };
@@ -646,10 +620,11 @@ export function createSupabaseAuthManager({
     }
 
     const nextUser = refreshedSession.user || unsealed.user;
+    const nextRefreshToken = refreshedSession.refreshToken || unsealed.refreshToken;
     const refreshCookieHeader = await issueCookieHeader(
       {
         accessToken: refreshedSession.accessToken,
-        refreshToken: refreshedSession.refreshToken || unsealed.refreshToken,
+        refreshToken: nextRefreshToken,
         expiresAtMs: refreshedSession.expiresAtMs,
         user: nextUser,
       },
@@ -659,8 +634,179 @@ export function createSupabaseAuthManager({
     return {
       authenticated: true,
       user: nextUser,
+      accessToken: refreshedSession.accessToken,
+      refreshToken: nextRefreshToken,
+      expiresAtMs: refreshedSession.expiresAtMs,
       refreshCookieHeader,
       clearedCookieHeader: null,
+    };
+  }
+
+  async function resolveAuthSession(req) {
+    const cookies = parseCookies(req);
+    const rawCookie = cookies[COOKIE_NAME];
+    if (typeof rawCookie !== 'string' || rawCookie.length === 0) {
+      return {
+        authenticated: false,
+        user: null,
+        accessToken: '',
+        refreshToken: '',
+        expiresAtMs: 0,
+        refreshCookieHeader: null,
+        clearedCookieHeader: null,
+        unsealed: null,
+      };
+    }
+
+    const key = await getCookieKey();
+    const unsealed = unsealAuthPayload(key, rawCookie);
+    if (!unsealed) {
+      return {
+        authenticated: false,
+        user: null,
+        accessToken: '',
+        refreshToken: '',
+        expiresAtMs: 0,
+        refreshCookieHeader: null,
+        clearedCookieHeader: buildClearCookieHeader(req),
+        unsealed: null,
+      };
+    }
+
+    const nowMs = nowFn();
+    if (nowMs < unsealed.expiresAtMs - REFRESH_WINDOW_MS) {
+      return {
+        authenticated: true,
+        user: unsealed.user,
+        accessToken: unsealed.accessToken,
+        refreshToken: unsealed.refreshToken,
+        expiresAtMs: unsealed.expiresAtMs,
+        refreshCookieHeader: null,
+        clearedCookieHeader: null,
+        unsealed,
+      };
+    }
+
+    const refreshed = await refreshUnsealedSession(req, unsealed, nowMs);
+    return { ...refreshed, unsealed: refreshed.authenticated ? unsealed : null };
+  }
+
+  async function resolveAuthFromRequest(req) {
+    const session = await resolveAuthSession(req);
+    return {
+      authenticated: session.authenticated,
+      user: session.user,
+      refreshCookieHeader: session.refreshCookieHeader,
+      clearedCookieHeader: session.clearedCookieHeader,
+    };
+  }
+
+  async function updateEmail({ email, redirectTo = '', req } = {}, reqArg) {
+    const validEmail = validateEmail(email);
+    const resolvedReq = reqArg ?? req ?? { headers: {} };
+    const emailRedirectTo = validateRedirectTo(
+      redirectTo,
+      resolvedReq,
+      allowedRedirectOrigins,
+      deriveRequestOrigin,
+    );
+    const client = requireSupabaseClient();
+
+    let active = await resolveAuthSession(resolvedReq);
+    if (!active.authenticated || !active.accessToken) {
+      const err = createHttpError(401, 'Sign in with your email account to update your email.');
+      if (active.clearedCookieHeader) err.clearedCookieHeader = active.clearedCookieHeader;
+      throw err;
+    }
+
+    if (validEmail === String(active.user?.email || '').toLowerCase()) {
+      throw createHttpError(400, 'New email must be different from your current email.');
+    }
+
+    const didInitialRefresh = Boolean(active.refreshCookieHeader);
+    let updatedPayload;
+    try {
+      updatedPayload = await client.authUpdateUser({
+        accessToken: active.accessToken,
+        email: validEmail,
+        emailRedirectTo,
+      });
+    } catch (err) {
+      if (err && err.statusCode === 401 && !didInitialRefresh && active.refreshToken) {
+        const refreshed = await refreshUnsealedSession(
+          resolvedReq,
+          {
+            accessToken: active.accessToken,
+            refreshToken: active.refreshToken,
+            expiresAtMs: active.expiresAtMs,
+            user: active.user,
+          },
+          nowFn(),
+        );
+        if (!refreshed.authenticated) {
+          const authErr = createHttpError(401, 'Session expired. Please sign in again.');
+          if (refreshed.clearedCookieHeader) authErr.clearedCookieHeader = refreshed.clearedCookieHeader;
+          throw authErr;
+        }
+        active = refreshed;
+        try {
+          updatedPayload = await client.authUpdateUser({
+            accessToken: active.accessToken,
+            email: validEmail,
+            emailRedirectTo,
+          });
+        } catch (retryErr) {
+          if (retryErr && Number.isInteger(retryErr.statusCode) && retryErr.statusCode >= 400 && retryErr.statusCode < 500) {
+            throw createHttpError(retryErr.statusCode, retryErr.message || 'Unable to update email.');
+          }
+          throw normalizeUpstreamServiceError(retryErr, 'Unable to update email.');
+        }
+      } else if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+        throw createHttpError(err.statusCode, err.message || 'Unable to update email.');
+      } else {
+        throw normalizeUpstreamServiceError(err, 'Unable to update email.');
+      }
+    }
+
+    const userObj =
+      updatedPayload?.user && typeof updatedPayload.user === 'object' ? updatedPayload.user : updatedPayload;
+    const pendingEmail =
+      typeof userObj?.new_email === 'string' ? userObj.new_email.trim().toLowerCase() : '';
+    const confirmedEmail =
+      typeof userObj?.email === 'string' ? userObj.email.trim().toLowerCase() : '';
+
+    if (pendingEmail || (confirmedEmail && confirmedEmail !== validEmail)) {
+      return {
+        status: 'confirmation_required',
+        email: active.user.email,
+        pendingEmail: pendingEmail || validEmail,
+        user: active.user,
+        cookieHeader: active.refreshCookieHeader || null,
+        message: `Confirmation sent to ${pendingEmail || validEmail}. Check your email inbox(es) to finish updating.`,
+      };
+    }
+
+    const nextUser = {
+      id: active.user.id,
+      email: confirmedEmail || validEmail,
+    };
+    const nextCookieHeader = await issueCookieHeader(
+      {
+        accessToken: active.accessToken,
+        refreshToken: active.refreshToken,
+        expiresAtMs: active.expiresAtMs,
+        user: nextUser,
+      },
+      resolvedReq,
+    );
+
+    return {
+      status: 'updated',
+      email: nextUser.email,
+      pendingEmail: '',
+      user: nextUser,
+      cookieHeader: nextCookieHeader,
+      message: `Account email updated to ${nextUser.email}.`,
     };
   }
 
@@ -770,6 +916,7 @@ export function createSupabaseAuthManager({
     signIn,
     completeFromTokens,
     resolveAuthFromRequest,
+    updateEmail,
     signOut,
     buildClearCookieHeader,
     loadUserState,

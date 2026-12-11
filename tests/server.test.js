@@ -1873,6 +1873,26 @@ function createMockSupabaseHttpServer({
       return send(200, user);
     }
 
+    if (reqUrl.pathname === '/auth/v1/user' && req.method === 'PUT') {
+      if (apiKey !== publishableKey) return send(401, { msg: 'Invalid API key' });
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+      const user = usersByAccessToken.get(token);
+      if (!user) return send(401, { msg: 'Invalid JWT' });
+      const nextEmail = String(body.email || '').trim().toLowerCase();
+      if (!nextEmail) return send(400, { msg: 'Valid email is required.' });
+      if (!autoConfirm) {
+        return send(200, { id: user.id, email: user.email, new_email: nextEmail });
+      }
+      const prevEntry = usersByEmail.get(user.email.toLowerCase());
+      if (prevEntry) {
+        usersByEmail.delete(user.email.toLowerCase());
+        prevEntry.user = { ...prevEntry.user, email: nextEmail };
+        usersByEmail.set(nextEmail, prevEntry);
+      }
+      user.email = nextEmail;
+      return send(200, { id: user.id, email: nextEmail });
+    }
+
     if (reqUrl.pathname === '/auth/v1/logout' && req.method === 'POST') {
       if (apiKey !== publishableKey) return send(401, { msg: 'Invalid API key' });
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
@@ -2399,6 +2419,93 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
     assert.equal(replaySessMe.authenticated, false);
     assert.equal(replaySessMe.authMode, 'guest');
     assert.equal(replaySessMe.session, null);
+  });
+
+  it('supports POST /api/supabase-auth/update-email for confirmation-pending, immediate update, errors, and email_change completion', async () => {
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+      authMaxAttempts: 5,
+    });
+
+    // Requires authenticated Supabase account
+    const guestUpdate = await fetch(`${base}/api/supabase-auth/update-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'new@example.com' }),
+    });
+    assert.equal(guestUpdate.status, 401);
+
+    // Seed user & sign in
+    const alice = mock.seedUser({ email: 'alice@example.com', password: 'password123' });
+    const loginRes = await fetch(`${base}/api/supabase-auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@example.com', password: 'password123' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const aliceCookie = extractCookiePair(loginRes.headers.getSetCookie(), 'cr_sb_auth');
+    assert.ok(aliceCookie);
+
+    // Same email fails cleanly with 400
+    const sameRes = await fetch(`${base}/api/supabase-auth/update-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ email: 'alice@example.com' }),
+    });
+    assert.equal(sameRes.status, 400);
+
+    // 1. Confirmation-required flow (autoConfirm = false in mock)
+    mock.setAutoConfirm(false);
+    const pendingRes = await fetch(`${base}/api/supabase-auth/update-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ email: 'alice-pending@example.com', redirectTo: `${base}/` }),
+    });
+    assert.equal(pendingRes.status, 200);
+    const pendingData = await pendingRes.json();
+    assert.equal(pendingData.status, 'confirmation_required');
+    assert.equal(pendingData.email, 'alice@example.com');
+    assert.equal(pendingData.pendingEmail, 'alice-pending@example.com');
+
+    // Simulating email_change redirect #access_token=... -> /api/supabase-auth/complete adopts new email from GoTrue
+    const confirmedTokens = mock.seedUser({ email: 'alice-confirmed2@example.com', password: 'password123' });
+    confirmedTokens.user.id = alice.user.id;
+    const completeRes = await fetch(`${base}/api/supabase-auth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accessToken: confirmedTokens.accessToken,
+        refreshToken: confirmedTokens.refreshToken,
+        expiresIn: 3600,
+      }),
+    });
+    assert.equal(completeRes.status, 200);
+    const completedCookie = extractCookiePair(completeRes.headers.getSetCookie(), 'cr_sb_auth');
+    const meAfterConfirm = await (await fetch(`${base}/api/sessions/me`, { headers: { Cookie: completedCookie } })).json();
+    assert.equal(meAfterConfirm.supabaseUser.email, 'alice-confirmed2@example.com');
+
+    // 2. Immediate email update flow (autoConfirm = true) updates cr_sb_auth cookie immediately
+    mock.setAutoConfirm(true);
+    const immediateRes = await fetch(`${base}/api/supabase-auth/update-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ email: 'alice-instant@example.com', redirectTo: `${base}/` }),
+    });
+    assert.equal(immediateRes.status, 200);
+    const immediateData = await immediateRes.json();
+    assert.equal(immediateData.status, 'updated');
+    assert.equal(immediateData.email, 'alice-instant@example.com');
+    assert.equal(immediateData.supabaseUser.email, 'alice-instant@example.com');
+    const updatedCookie = extractCookiePair(immediateRes.headers.getSetCookie(), 'cr_sb_auth');
+    assert.ok(updatedCookie);
+
+    const meAfterImmediate = await (
+      await fetch(`${base}/api/sessions/me`, { headers: { Cookie: updatedCookie } })
+    ).json();
+    assert.equal(meAfterImmediate.supabaseUser.email, 'alice-instant@example.com');
   });
 
   it('supports Watch Room HTTP lifecycle, Host-only 403 enforcement, Broadcasts, and room close 404', async () => {

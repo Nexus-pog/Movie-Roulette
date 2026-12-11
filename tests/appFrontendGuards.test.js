@@ -454,6 +454,10 @@ function bootApp({
     'active-session-watched-count',
     'active-session-avg-rating',
     'session-watch-region',
+    'session-email-update-form',
+    'session-update-email',
+    'session-update-email-btn',
+    'session-update-email-hint',
     'session-logout-btn',
     'session-switch-btn',
     'session-feedback',
@@ -2409,5 +2413,156 @@ describe('public/app.js frontend guards', () => {
 
     assert.equal(guestHarness.getLastStageView().view, 'filmstrip');
     assert.equal(guestHarness.getSpinCalls(), spinsAfterSettle);
+  });
+
+  it('supports active-account Email Update (confirmation-pending & immediate) and #message= / type=email_change hashes', async () => {
+    // 1. Confirmation-pending update + immediate update from #session-email-update-form
+    let updateMode = 'confirmation_required';
+    const router = createSupabaseApiRouter({
+      initialAuthState: {
+        authenticated: true,
+        email: 'before@example.com',
+        region: 'US',
+        activeQueue: [],
+        archived: [],
+      },
+      onCustomRoute: async ({ url, body, auth }) => {
+        if (url === '/api/supabase-auth/update-email') {
+          const nextEmail = String(body?.email || '').trim().toLowerCase();
+          if (updateMode === 'confirmation_required') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                status: 'confirmation_required',
+                authenticated: true,
+                authMode: 'supabase',
+                email: auth.email,
+                pendingEmail: nextEmail,
+                pendingEmailConfirmation: true,
+                user: { id: 'user-1', email: auth.email },
+                supabaseUser: { id: 'user-1', email: auth.email },
+                region: auth.region,
+                session: {
+                  id: auth.email,
+                  email: auth.email,
+                  authProvider: 'supabase',
+                  region: auth.region,
+                  activeQueue: auth.activeQueue,
+                  archived: auth.archived,
+                },
+                message: `Confirmation sent to ${nextEmail}. Check your email inbox(es) to finish updating.`,
+                serverNow: Date.now(),
+              }),
+            };
+          }
+          auth.email = nextEmail;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              status: 'updated',
+              authenticated: true,
+              authMode: 'supabase',
+              email: nextEmail,
+              pendingEmail: '',
+              pendingEmailConfirmation: false,
+              user: { id: 'user-1', email: nextEmail },
+              supabaseUser: { id: 'user-1', email: nextEmail },
+              region: auth.region,
+              session: {
+                id: nextEmail,
+                email: nextEmail,
+                authProvider: 'supabase',
+                region: auth.region,
+                activeQueue: auth.activeQueue,
+                archived: auth.archived,
+              },
+              message: `Account email updated to ${nextEmail}.`,
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        return null;
+      },
+    });
+
+    const app = bootApp({ onFetch: router.handler });
+    await new Promise((r) => setTimeout(r, 25));
+
+    await app.byId.get('session-btn').dispatch('click');
+    assert.equal(app.byId.get('session-email-update-form').hidden, false);
+
+    app.byId.get('session-update-email').value = 'pending-next@example.com';
+    await app.byId.get('session-email-update-form').dispatch('submit');
+    assert.ok(router.fetchCalls.some((c) => c.url === '/api/supabase-auth/update-email'));
+    assert.equal(app.byId.get('active-session-id-label').textContent, 'before@example.com');
+    assert.match(app.byId.get('session-feedback').textContent, /pending-next@example\.com/);
+    assert.equal(app.byId.get('session-update-email-hint').hidden, false);
+
+    updateMode = 'updated';
+    app.byId.get('session-update-email').value = 'final-new@example.com';
+    await app.byId.get('session-email-update-form').dispatch('submit');
+    assert.equal(app.byId.get('active-session-id-label').textContent, 'final-new@example.com');
+    assert.equal(app.byId.get('session-update-email-hint').hidden, true);
+    assert.equal(app.byId.get('session-update-email').value, '');
+
+    // 2. #message= first-step confirmation hash scrubs hash and displays toast without logging out
+    const msgRouter = createSupabaseApiRouter({
+      initialAuthState: { authenticated: true, email: 'before@example.com', region: 'US', activeQueue: [], archived: [] },
+    });
+    const msgHarness = bootApp({
+      initialLocationHash: '#message=Confirmation+link+accepted.+Please+proceed+to+confirm+link+sent+to+the+other+email',
+      onFetch: msgRouter.handler,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(msgHarness.sandbox.location.hash, '');
+    assert.match(msgHarness.byId.get('toast-banner').textContent, /Confirmation link accepted/);
+    assert.equal(msgHarness.byId.get('toast-banner').hidden, false);
+
+    // 3. #access_token=...&type=email_change completes email update & notifies cleanly
+    const completeRouter = createSupabaseApiRouter({
+      initialAuthState: { authenticated: false, email: 'confirmed-change@example.com', region: 'US', activeQueue: [], archived: [] },
+    });
+    const completeHarness = bootApp({
+      initialLocationHash: '#access_token=ec-tok&refresh_token=ec-ref&expires_in=3600&type=email_change',
+      onFetch: completeRouter.handler,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(completeHarness.sandbox.location.hash, '');
+    assert.equal(completeHarness.sandbox.CR.app.getSessionState().supabaseUser.email, 'confirmed-change@example.com');
+    assert.match(completeHarness.byId.get('toast-banner').textContent, /Email change confirmed/i);
+
+    // 4. Private Session ID accounts keep #session-email-update-form hidden
+    const privApp = bootApp({
+      onFetch: async (url) => {
+        if (url === '/api/config') {
+          return { ok: true, status: 200, json: async () => ({ supabaseConfigured: true, supabaseUrl: 'https://proj.supabase.co', realtimeWsUrl: 'wss://proj.supabase.co/realtime/v1/websocket', supabasePublishableKey: 'sb_pub' }) };
+        }
+        if (url === '/api/catalog') {
+          return { ok: true, status: 200, json: async () => ({ items: [], recommendedItems: [], parts: [], subcategories: [], recommendationsMeta: { quota: 5 } }) };
+        }
+        if (url === '/api/recommendations') {
+          return { ok: true, status: 200, json: async () => ({ pending: [], active: [], suppressedCatalogIds: [], retired: [], quota: 5, serverNow: Date.now() }) };
+        }
+        if (url === '/api/sessions/me') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              authenticated: true,
+              authMode: 'session',
+              supabaseUser: null,
+              session: { id: 'noir-01', activeQueue: [], archived: [] },
+              serverNow: Date.now(),
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    await privApp.byId.get('session-btn').dispatch('click');
+    assert.equal(privApp.byId.get('session-email-update-form').hidden, true);
   });
 });

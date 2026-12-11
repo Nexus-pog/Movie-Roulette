@@ -576,6 +576,17 @@
           </div>
         </div>
 
+        <form id="session-email-update-form" class="session-email-update-form" hidden novalidate>
+          <div class="auth-field">
+            <label class="auth-label" for="session-update-email">Update Account Email</label>
+            <div class="auth-id-row">
+              <input type="email" id="session-update-email" class="dialog-input" autocomplete="email" maxlength="254" placeholder="Enter new email address" required>
+              <button type="submit" class="btn-outline" id="session-update-email-btn">Update Email</button>
+            </div>
+            <p class="auth-hint" id="session-update-email-hint" hidden></p>
+          </div>
+        </form>
+
         <div class="session-active-actions">
           <button type="button" class="btn-vermilion" id="session-logout-btn">Sign Out &amp; Lock View</button>
           <button type="button" class="btn-outline" id="session-switch-btn">Switch / Create Another Session</button>

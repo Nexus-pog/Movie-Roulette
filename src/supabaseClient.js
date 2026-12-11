@@ -405,6 +405,32 @@ export function createSupabaseClient({
     });
   }
 
+  async function authUpdateUser({ accessToken, email, emailRedirectTo = '' } = {}) {
+    const cleanAccess = typeof accessToken === 'string' ? accessToken.trim() : '';
+    if (!cleanAccess) {
+      throw supabaseError('Missing access token.', 401);
+    }
+    const apiKey = resolveAuthApiKey();
+    const endpoint = new URL(`${cleanUrl}/auth/v1/user`);
+    const cleanRedirect = typeof emailRedirectTo === 'string' ? emailRedirectTo.trim() : '';
+    if (cleanRedirect) {
+      endpoint.searchParams.set('redirect_to', cleanRedirect);
+    }
+    const cleanEmail = typeof email === 'string' ? email.trim() : '';
+    const data = await executeRequest(endpoint.toString(), {
+      method: 'PUT',
+      headers: buildApiHeaders({
+        apiKey,
+        bearerToken: cleanAccess,
+        acceptJson: true,
+        contentTypeJson: true,
+      }),
+      body: { email: cleanEmail },
+      extraSecrets: [cleanAccess],
+    });
+    return data && typeof data === 'object' ? data : {};
+  }
+
   async function broadcast({ topic, event, payload } = {}) {
     if (!cleanSecretKey) {
       throw supabaseError('Supabase secret key is required for broadcast.', 500);
@@ -435,6 +461,7 @@ export function createSupabaseClient({
     authRefreshToken,
     authGetUser,
     authSignOut,
+    authUpdateUser,
     broadcast,
   };
 }

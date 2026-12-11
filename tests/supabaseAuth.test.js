@@ -49,6 +49,11 @@ function createMockSupabaseClient(overrides = {}) {
       if (overrides.authSignOut) return overrides.authSignOut(args);
       return undefined;
     },
+    async authUpdateUser(args) {
+      calls.push({ method: 'authUpdateUser', args });
+      if (overrides.authUpdateUser) return overrides.authUpdateUser(args);
+      return { id: 'u-1', email: 'alice@example.com', new_email: args.email };
+    },
   };
   return { client, calls };
 }
@@ -1001,5 +1006,115 @@ describe('supabaseAuth manager & encrypted cr_sb_auth cookies', () => {
         }),
       (err) => err && err.statusCode === 400,
     );
+  });
+
+  it('supports updateEmail confirmation_required, immediate email update, refresh retry, and guards', async () => {
+    let nowMs = 1_700_000_000_000;
+    const updateCalls = [];
+    let refreshCalls = 0;
+    let upstreamMode = 'pending';
+    const { client, calls } = createMockSupabaseClient({
+      authSignInPassword: async ({ email }) => ({
+        access_token: 'access-tok-1',
+        refresh_token: 'refresh-tok-1',
+        expires_in: 3600,
+        user: { id: 'user-1', email },
+      }),
+      authUpdateUser: async (payload) => {
+        updateCalls.push(payload);
+        if (upstreamMode === 'unauthorized_once') {
+          upstreamMode = 'immediate';
+          const err = new Error('JWT expired');
+          err.statusCode = 401;
+          throw err;
+        }
+        if (upstreamMode === 'pending') {
+          return {
+            id: 'user-1',
+            email: 'old@example.com',
+            new_email: payload.email,
+          };
+        }
+        return {
+          id: 'user-1',
+          email: payload.email,
+        };
+      },
+      authRefreshToken: async () => {
+        refreshCalls += 1;
+        return {
+          access_token: 'fresh-access-after-401',
+          refresh_token: 'fresh-refresh-after-401',
+          expires_in: 3600,
+          user: { id: 'user-1', email: 'old@example.com' },
+        };
+      },
+    });
+    const { storage } = createMockStorage();
+    const auth = createSupabaseAuthManager({
+      supabaseClient: client,
+      storage,
+      allowedRedirectOrigins: ['https://app.example.com'],
+      nowFn: () => nowMs,
+    });
+
+    // Unauthenticated rejected cleanly with 401
+    await assert.rejects(
+      () => auth.updateEmail({ req: { headers: {} }, email: 'new@example.com' }),
+      (err) => err && err.statusCode === 401,
+    );
+
+    const signed = await auth.signIn({ email: 'old@example.com', password: 'password123' });
+    const reqWithCookie = { headers: { cookie: extractCookiePair(signed.cookieHeader) } };
+
+    // Invalid email / unchanged email / disallowed redirect rejected with 400
+    await assert.rejects(
+      () => auth.updateEmail({ req: reqWithCookie, email: 'not-an-email' }),
+      (err) => err && err.statusCode === 400,
+    );
+    await assert.rejects(
+      () => auth.updateEmail({ req: reqWithCookie, email: 'OLD@example.com' }),
+      (err) => err && err.statusCode === 400,
+    );
+    await assert.rejects(
+      () =>
+        auth.updateEmail({
+          req: reqWithCookie,
+          email: 'new@example.com',
+          redirectTo: 'https://evil.example/phish',
+        }),
+      (err) => err && err.statusCode === 400,
+    );
+
+    // 1. Confirmation-required response keeps current user email until confirmed
+    const pendingRes = await auth.updateEmail({
+      req: reqWithCookie,
+      email: 'Next@Example.com',
+      redirectTo: 'https://app.example.com/',
+    });
+    assert.equal(pendingRes.status, 'confirmation_required');
+    assert.equal(pendingRes.email, 'old@example.com');
+    assert.equal(pendingRes.pendingEmail, 'next@example.com');
+    assert.equal(updateCalls[0].emailRedirectTo, 'https://app.example.com/');
+
+    // 2. Upstream 401 refreshes once and retries immediate update -> returns re-sealed cr_sb_auth cookie with new email
+    upstreamMode = 'unauthorized_once';
+    const updatedRes = await auth.updateEmail({
+      req: reqWithCookie,
+      email: 'updated@example.com',
+      redirectTo: 'https://app.example.com/',
+    });
+    assert.equal(refreshCalls, 1);
+    assert.equal(updatedRes.status, 'updated');
+    assert.equal(updatedRes.email, 'updated@example.com');
+    assert.equal(updatedRes.user.email, 'updated@example.com');
+    assert.match(updatedRes.cookieHeader, /^cr_sb_auth=/);
+    assert.ok(calls.some((c) => c.method === 'authUpdateUser' && c.args?.accessToken === 'fresh-access-after-401'));
+
+    const resolvedAfterUpdate = await auth.resolveAuthFromRequest({
+      headers: { cookie: extractCookiePair(updatedRes.cookieHeader) },
+    });
+    assert.equal(resolvedAfterUpdate.authenticated, true);
+    assert.equal(resolvedAfterUpdate.user.email, 'updated@example.com');
   });
 });

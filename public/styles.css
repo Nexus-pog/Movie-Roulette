@@ -2770,6 +2770,15 @@ html.keyboard-nav :focus-visible {
   gap: 6px;
 }
 
+.session-email-update-form {
+  padding-top: 12px;
+  border-top: 1px solid var(--separator);
+}
+
+.session-email-update-form[hidden] {
+  display: none;
+}
+
 .session-active-actions {
   display: flex;
   flex-wrap: wrap;

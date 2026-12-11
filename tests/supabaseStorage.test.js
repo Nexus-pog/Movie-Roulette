@@ -307,6 +307,88 @@ describe('createSupabaseClient', () => {
     assert.equal(calls[6].headers.Authorization, 'Bearer user-jwt-1');
   });
 
+  it('updates user email via authUpdateUser (PUT /auth/v1/user) with redirect_to, Bearer auth, and secret scrubbing', async () => {
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      const parsed = new URL(url);
+      calls.push({
+        url,
+        pathname: parsed.pathname,
+        searchParams: parsed.searchParams,
+        method: init?.method || 'GET',
+        headers: init?.headers || {},
+        bodyJson: init?.body ? JSON.parse(init.body) : null,
+      });
+      if (parsed.pathname === '/auth/v1/user' && init?.method === 'PUT') {
+        if (calls.length === 3) {
+          return {
+            ok: false,
+            status: 500,
+            text: async () => JSON.stringify({ msg: 'upstream leaked sb_publishable_client_key and user-jwt-1' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ id: 'u1', email: 'old@example.com', new_email: 'new@example.com' }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => JSON.stringify({ msg: 'not found' }) };
+    };
+
+    const client = createSupabaseClient({
+      url: 'https://proj.supabase.co',
+      secretKey: 'sb_secret_never_used_here',
+      publishableKey: 'sb_publishable_client_key',
+      fetchImpl,
+    });
+
+    const resWithRedirect = await client.authUpdateUser({
+      accessToken: 'user-jwt-1',
+      email: 'new@example.com',
+      emailRedirectTo: 'https://app.example.com/',
+    });
+    assert.equal(resWithRedirect.new_email, 'new@example.com');
+    assert.equal(calls[0].method, 'PUT');
+    assert.equal(
+      calls[0].url,
+      'https://proj.supabase.co/auth/v1/user?redirect_to=https%3A%2F%2Fapp.example.com%2F',
+    );
+    assert.equal(calls[0].headers.apikey, 'sb_publishable_client_key');
+    assert.equal(calls[0].headers.Authorization, 'Bearer user-jwt-1');
+    assert.deepEqual(calls[0].bodyJson, { email: 'new@example.com' });
+
+    await client.authUpdateUser({
+      accessToken: 'user-jwt-1',
+      email: 'other@example.com',
+    });
+    assert.equal(calls[1].url, 'https://proj.supabase.co/auth/v1/user');
+
+    await assert.rejects(
+      () => client.authUpdateUser({ accessToken: '', email: 'new@example.com' }),
+      (err) => err && err.statusCode === 401,
+    );
+
+    await assert.rejects(
+      () => client.authUpdateUser({ accessToken: 'user-jwt-1', email: 'fail@example.com' }),
+      (err) =>
+        err &&
+        err.statusCode === 503 &&
+        !err.message.includes('sb_publishable_client_key') &&
+        !err.message.includes('user-jwt-1'),
+    );
+
+    const secretOnlyClient = createSupabaseClient({
+      url: 'https://proj.supabase.co',
+      secretKey: 'sb_secret_only',
+      fetchImpl,
+    });
+    await assert.rejects(
+      () => secretOnlyClient.authUpdateUser({ accessToken: 'user-jwt-1', email: 'new@example.com' }),
+      (err) => err && err.statusCode === 500,
+    );
+  });
+
   it('maps Auth 4xx responses to matching statusCode and clean Auth message', async () => {
     let mode = '400';
     const { fetchImpl } = createMockFetch(async () => {

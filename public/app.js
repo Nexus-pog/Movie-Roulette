@@ -166,6 +166,10 @@
     activeSessionWatchedCount: document.getElementById('active-session-watched-count'),
     activeSessionAvgRating: document.getElementById('active-session-avg-rating'),
     sessionWatchRegion: document.getElementById('session-watch-region'),
+    sessionUpdateEmailForm: document.getElementById('session-email-update-form'),
+    sessionUpdateEmailInput: document.getElementById('session-update-email'),
+    sessionUpdateEmailBtn: document.getElementById('session-update-email-btn'),
+    sessionUpdateEmailHint: document.getElementById('session-update-email-hint'),
     sessionLogoutBtn: document.getElementById('session-logout-btn'),
     sessionSwitchBtn: document.getElementById('session-switch-btn'),
     sessionFeedback: document.getElementById('session-feedback'),
@@ -347,6 +351,7 @@
   let authMethod = 'session';
   let authMode = 'login';
   let pendingEmailConfirmation = null;
+  let pendingEmailChange = null;
   let showAuthViewWhileSignedIn = false;
   let authInFlight = false;
   let activeRoom = null;
@@ -1081,6 +1086,7 @@
     adminPinToken = '';
     pendingSaveId = null;
     pendingEmailConfirmation = null;
+    pendingEmailChange = null;
     currentWinnerId = null;
     guestExcludedIds.clear();
     showAuthViewWhileSignedIn = false;
@@ -2763,7 +2769,25 @@
       if (els.sessionWatchRegion) {
         els.sessionWatchRegion.value = getWatchRegion();
       }
+      if (els.sessionUpdateEmailForm) {
+        els.sessionUpdateEmailForm.hidden = !isSupabaseAccount;
+      }
+      if (els.sessionUpdateEmailBtn) {
+        els.sessionUpdateEmailBtn.disabled = !apiAvailable || authInFlight || !isSupabaseAccount;
+      }
+      if (els.sessionUpdateEmailHint) {
+        const showHint = Boolean(isSupabaseAccount && pendingEmailChange?.email);
+        els.sessionUpdateEmailHint.hidden = !showHint;
+        els.sessionUpdateEmailHint.textContent = showHint
+          ? pendingEmailChange.message ||
+            `Pending confirmation for ${pendingEmailChange.email}. Check your email inbox(es).`
+          : '';
+      }
       return;
+    }
+
+    if (els.sessionUpdateEmailForm) {
+      els.sessionUpdateEmailForm.hidden = true;
     }
 
     setAuthMethod(authMethod);
@@ -3042,6 +3066,79 @@
     } finally {
       authInFlight = false;
       if (els.authSubmitBtn) els.authSubmitBtn.disabled = !apiAvailable;
+    }
+  }
+
+  async function handleUpdateEmailSubmit(e) {
+    e.preventDefault();
+    if (!apiAvailable || authInFlight || !isEmailAuthenticated()) return;
+    const nextEmail = (els.sessionUpdateEmailInput?.value || '').trim().toLowerCase();
+    if (!nextEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+      if (els.sessionFeedback) els.sessionFeedback.textContent = 'Enter a valid new email address.';
+      els.sessionUpdateEmailInput?.focus();
+      return;
+    }
+
+    const currentEmail = String(
+      sessionState.supabaseUser?.email || sessionState.session?.email || '',
+    )
+      .trim()
+      .toLowerCase();
+    if (currentEmail && nextEmail === currentEmail) {
+      if (els.sessionFeedback) {
+        els.sessionFeedback.textContent = 'New email must be different from your current email.';
+      }
+      els.sessionUpdateEmailInput?.focus();
+      return;
+    }
+
+    const redirectTo = global.location?.origin
+      ? `${global.location.origin}${global.location.pathname || '/'}`
+      : '';
+
+    authInFlight = true;
+    if (els.sessionUpdateEmailBtn) els.sessionUpdateEmailBtn.disabled = true;
+    if (els.sessionFeedback) els.sessionFeedback.textContent = '';
+
+    try {
+      const data = await apiJson('/api/supabase-auth/update-email', {
+        method: 'POST',
+        body: JSON.stringify({ email: nextEmail, redirectTo }),
+      });
+
+      if (data?.status === 'confirmation_required' || data?.pendingEmailConfirmation) {
+        const msg =
+          data?.message ||
+          `Confirmation sent to ${data?.pendingEmail || nextEmail}. Check your email inbox(es) to finish updating.`;
+        pendingEmailChange = {
+          email: data?.pendingEmail || nextEmail,
+          message: msg,
+        };
+        if (els.sessionUpdateEmailInput) els.sessionUpdateEmailInput.value = '';
+        renderSessionModalView();
+        if (els.sessionFeedback) els.sessionFeedback.textContent = msg;
+        showToast(msg);
+        return;
+      }
+
+      pendingEmailChange = null;
+      applySessionResponse(data);
+      if (els.sessionUpdateEmailInput) els.sessionUpdateEmailInput.value = '';
+      renderSessionButton();
+      renderSessionModalView();
+      const updatedMsg = data?.message || `Account email updated to ${data?.email || nextEmail}.`;
+      if (els.sessionFeedback) els.sessionFeedback.textContent = updatedMsg;
+      showToast(updatedMsg);
+    } catch (err) {
+      if (err?.handledAuth) return;
+      if (els.sessionFeedback) {
+        els.sessionFeedback.textContent = err?.message || 'Unable to update email.';
+      }
+    } finally {
+      authInFlight = false;
+      if (els.sessionUpdateEmailBtn) {
+        els.sessionUpdateEmailBtn.disabled = !apiAvailable || !isEmailAuthenticated();
+      }
     }
   }
 
@@ -4774,6 +4871,7 @@
     });
 
     els.sessionAuthForm?.addEventListener('submit', handleAuthSubmit);
+    els.sessionUpdateEmailForm?.addEventListener('submit', handleUpdateEmailSubmit);
     els.sessionLogoutBtn?.addEventListener('click', handleLogout);
 
     els.sessionSwitchBtn?.addEventListener('click', () => {
@@ -5964,6 +6062,15 @@
           'Email confirmation link is invalid or expired.',
       };
     }
+    if (params.has('message')) {
+      const msg = String(params.get('message') || '').trim();
+      if (msg) {
+        return {
+          kind: 'message',
+          message: msg,
+        };
+      }
+    }
     return null;
   }
 
@@ -5984,6 +6091,9 @@
     if (parsed.kind === 'error') {
       return { completed: false, error: parsed.message };
     }
+    if (parsed.kind === 'message') {
+      return { completed: false, infoMessage: parsed.message };
+    }
     if (!parsed.accessToken) {
       return { completed: false, error: 'Missing access token in confirmation redirect.' };
     }
@@ -6000,10 +6110,11 @@
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      pendingEmailChange = null;
       applySessionResponse(data);
       guestExcludedIds.clear();
       await refreshCatalogAndRecommendations({ preserveSlices: true }).catch(() => {});
-      return { completed: true, data };
+      return { completed: true, type: parsed.type || '', data };
     } catch (err) {
       return {
         completed: false,
@@ -6085,7 +6196,13 @@
       motion.playIntro();
 
       if (hashOutcome?.completed) {
-        showToast('Email confirmed — signed in!');
+        showToast(
+          hashOutcome.type === 'email_change'
+            ? 'Email change confirmed — signed in with your updated email!'
+            : 'Email confirmed — signed in!',
+        );
+      } else if (hashOutcome?.infoMessage) {
+        showToast(hashOutcome.infoMessage);
       } else if (hashOutcome?.error) {
         showToast(hashOutcome.error);
       }
