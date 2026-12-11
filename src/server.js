@@ -58,6 +58,11 @@ const MIME_TYPES = {
 };
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_URL_LENGTH = 2048;
+const MAX_ID_ARRAY_LEN = 1000;
+const MAX_JSON_DEPTH = 24;
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const VALID_DECADES = new Set(['all', 'pre90s', '90s', '00s', '10s', '20s']);
 const VALID_LANGUAGES = new Set(['all', 'english', 'subtitled']);
 
@@ -197,21 +202,140 @@ function shouldTrustProxy() {
 function isSecureRequest(req) {
   if (req.socket?.encrypted) return true;
   if (!shouldTrustProxy()) return false;
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const proto = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
   return proto === 'https';
 }
 
-function getClientIp(req) {
+function isVercelRuntime() {
+  return Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+}
+
+/**
+ * Resolve the best available client IP address, trusting Vercel edge headers ahead of
+ * caller-supplied X-Forwarded-For values when running on Vercel.
+ * @param {object} req
+ * @returns {string}
+ */
+export function getClientIp(req) {
+  const headers = req?.headers || {};
+  if (isVercelRuntime()) {
+    const vercelXff = headers['x-vercel-forwarded-for'];
+    if (typeof vercelXff === 'string' && vercelXff.trim().length > 0) {
+      const first = vercelXff.split(',').map((s) => s.trim()).find(Boolean);
+      if (first) return first;
+    }
+    const realIp = headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim().length > 0) {
+      return realIp.trim();
+    }
+  }
   if (shouldTrustProxy()) {
-    const xff = req.headers['x-forwarded-for'];
+    const xff = headers['x-forwarded-for'];
     if (typeof xff === 'string' && xff.trim().length > 0) {
       const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
       if (parts.length > 0) {
         return parts[parts.length - 1];
       }
     }
+    const realIp = headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim().length > 0) {
+      return realIp.trim();
+    }
   }
-  return req.socket?.remoteAddress || '127.0.0.1';
+  return req?.socket?.remoteAddress || '127.0.0.1';
+}
+
+function deriveRequestOrigin(req) {
+  const headers = req?.headers || {};
+  const rawHost = shouldTrustProxy() && typeof headers['x-forwarded-host'] === 'string' && headers['x-forwarded-host'].trim()
+    ? headers['x-forwarded-host'].split(',')[0].trim()
+    : typeof headers.host === 'string'
+      ? headers.host.trim()
+      : '';
+  if (!rawHost) return '';
+  const proto = isSecureRequest(req) ? 'https' : 'http';
+  try {
+    return new URL(`${proto}://${rawHost}`).origin;
+  } catch {
+    return '';
+  }
+}
+
+function buildAllowedOriginsSet(rawOrigins) {
+  const set = new Set();
+  const list = Array.isArray(rawOrigins)
+    ? rawOrigins
+    : typeof rawOrigins === 'string'
+      ? rawOrigins.split(',')
+      : [];
+  for (const item of list) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    try {
+      set.add(new URL(item.trim()).origin);
+    } catch {
+      // Ignore invalid origin entries
+    }
+  }
+  return set;
+}
+
+function verifySameOrigin(req, allowedOriginsSet) {
+  if (!MUTATING_METHODS.has(req?.method)) return;
+  const headers = req?.headers || {};
+  const secFetchSite = typeof headers['sec-fetch-site'] === 'string'
+    ? headers['sec-fetch-site'].trim().toLowerCase()
+    : '';
+  if (secFetchSite === 'cross-site') {
+    const err = new Error('Cross-site request blocked.');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const rawOrigin = headers.origin;
+  if (typeof rawOrigin === 'string' && rawOrigin.trim().length > 0) {
+    const trimmed = rawOrigin.trim();
+    if (trimmed.toLowerCase() === 'null') {
+      const err = new Error('Invalid request origin.');
+      err.statusCode = 403;
+      throw err;
+    }
+    let parsedOrigin = '';
+    try {
+      parsedOrigin = new URL(trimmed).origin;
+    } catch {
+      const err = new Error('Invalid request origin.');
+      err.statusCode = 403;
+      throw err;
+    }
+    const expectedOrigin = deriveRequestOrigin(req);
+    const matchesRequest = Boolean(expectedOrigin && parsedOrigin === expectedOrigin);
+    const matchesAllowlist = allowedOriginsSet.has(parsedOrigin);
+    if (!matchesRequest && !matchesAllowlist) {
+      const err = new Error('Cross-origin request blocked.');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+}
+
+function sanitizeJsonValue(value, depth = 0) {
+  if (depth > MAX_JSON_DEPTH) {
+    const err = new Error('JSON payload nesting depth exceeded.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonValue(item, depth + 1));
+  }
+  const clean = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (FORBIDDEN_JSON_KEYS.has(key)) continue;
+    clean[key] = sanitizeJsonValue(val, depth + 1);
+  }
+  return clean;
 }
 
 function requireJsonContentType(req) {
@@ -225,7 +349,7 @@ function requireJsonContentType(req) {
 
 async function readJsonBody(req) {
   if (req.body !== undefined && req.readableEnded) {
-    if (isPlainObject(req.body)) return req.body;
+    if (isPlainObject(req.body)) return sanitizeJsonValue(req.body);
     if (typeof req.body === 'string') {
       const trimmed = req.body.trim();
       if (!trimmed) return {};
@@ -242,7 +366,7 @@ async function readJsonBody(req) {
         err.statusCode = 400;
         throw err;
       }
-      return parsed;
+      return sanitizeJsonValue(parsed);
     }
     const err = new Error('JSON body must be an object');
     err.statusCode = 400;
@@ -275,7 +399,7 @@ async function readJsonBody(req) {
     err.statusCode = 400;
     throw err;
   }
-  return parsed;
+  return sanitizeJsonValue(parsed);
 }
 
 function createAuthRateLimiter({
@@ -557,12 +681,20 @@ export function createAppHandler({
   supabaseKeyPrefix,
   supabaseClient,
   storage,
+  allowedOrigins,
   loginRateLimit,
   autofillRateLimit,
   watchProviderService,
   geminiAutofillService,
   geminiMoodService,
 }) {
+  const cleanExplicitSecret = typeof authSecret === 'string' ? authSecret.trim() : '';
+  if (cleanExplicitSecret && cleanExplicitSecret.length < 32) {
+    const err = new Error('SESSION_SECRET must be at least 32 characters.');
+    err.statusCode = 500;
+    throw err;
+  }
+  const allowedOriginsSet = buildAllowedOriginsSet(allowedOrigins);
   const catalog = parseRecommendations(catalogPath);
   const resolvedPublicDir = path.resolve(publicDir);
   const resolvedRecommendationsPath =
@@ -642,6 +774,8 @@ export function createAppHandler({
         supabaseClient: resolvedSupabaseClient,
         storage: store,
         isSecureRequest,
+        allowedRedirectOrigins: Array.from(allowedOriginsSet),
+        deriveRequestOrigin,
       })
     : null;
   const authRateLimiter = createAuthRateLimiter(loginRateLimit);
@@ -929,16 +1063,22 @@ export function createAppHandler({
     );
   }
 
-  function validateExcludeIds(excludeIds) {
+  function validateIdArray(rawIds, fieldName) {
     if (
-      excludeIds !== undefined &&
-      (!Array.isArray(excludeIds) || excludeIds.some((id) => typeof id !== 'string'))
+      rawIds !== undefined &&
+      (!Array.isArray(rawIds) ||
+        rawIds.length > MAX_ID_ARRAY_LEN ||
+        rawIds.some((id) => typeof id !== 'string'))
     ) {
-      const err = new Error('Invalid excludeIds array.');
+      const err = new Error(`Invalid ${fieldName} array.`);
       err.statusCode = 400;
       throw err;
     }
-    return Array.isArray(excludeIds) ? excludeIds : [];
+    return Array.isArray(rawIds) ? rawIds : [];
+  }
+
+  function validateExcludeIds(excludeIds) {
+    return validateIdArray(excludeIds, 'excludeIds');
   }
 
   async function executeAccountSpin({ account, now, effectiveCatalog, filters, callerExcluded }) {
@@ -964,7 +1104,11 @@ export function createAppHandler({
   return async (req, res) => {
     const pendingSetCookies = [];
     try {
-      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const rawReqUrl = String(req.url || '/');
+      if (rawReqUrl.length > MAX_URL_LENGTH) {
+        return sendJson(res, 414, { error: 'Request URL too long.' });
+      }
+      const reqUrl = new URL(rawReqUrl, 'http://127.0.0.1');
       let pathname;
       try {
         pathname = decodeURIComponent(reqUrl.pathname);
@@ -975,6 +1119,8 @@ export function createAppHandler({
         res.writeHead(404);
         return res.end('Not Found');
       }
+
+      verifySameOrigin(req, allowedOriginsSet);
 
       if (req.method === 'GET' && (pathname === '/healthz' || pathname === '/api/health')) {
         return sendJson(res, 200, {
@@ -1951,11 +2097,8 @@ export function createAppHandler({
             return sendJson(res, 400, { error: 'Invalid filters object.' });
           }
           const callerExcluded = validateExcludeIds(body.excludeIds);
-          if (
-            body.sliceIds !== undefined &&
-            (!Array.isArray(body.sliceIds) || body.sliceIds.some((id) => typeof id !== 'string'))
-          ) {
-            return sendJson(res, 400, { error: 'Invalid sliceIds array.' });
+          if (body.sliceIds !== undefined) {
+            validateIdArray(body.sliceIds, 'sliceIds');
           }
           const sliceIds = Array.isArray(body.sliceIds) ? body.sliceIds : null;
           const now = Date.now();
@@ -2009,6 +2152,9 @@ export function createAppHandler({
             return sendJson(res, 400, { error: 'Invalid filters object.' });
           }
           const callerExcluded = validateExcludeIds(body.excludeIds);
+          if (body.contestantIds !== undefined && body.contestantIds !== null) {
+            validateIdArray(body.contestantIds, 'contestantIds');
+          }
           const now = Date.now();
           let poolTitles = [];
           if (body.action === 'start') {
@@ -2121,10 +2267,21 @@ export function createAppHandler({
       if (status >= 500) {
         console.error(`[server] ${req.method} ${req.url} failed:`, err);
       }
+      const extraHeaders = { ...buildSetCookieHeaderMap(pendingSetCookies) };
+      if (status === 429 && Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0) {
+        extraHeaders['Retry-After'] = String(Math.max(1, Math.ceil(err.retryAfterMs / 1000)));
+      }
       const message = status >= 500 ? 'Internal Server Error' : err.message || 'Request failed.';
-      return sendJson(res, status, { error: message }, buildSetCookieHeaderMap(pendingSetCookies));
+      return sendJson(res, status, { error: message }, extraHeaders);
     }
   };
+}
+
+function applyServerTimeouts(server) {
+  server.requestTimeout = 15_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 5_000;
+  return server;
 }
 
 /**
@@ -2132,7 +2289,7 @@ export function createAppHandler({
  * @param {object} options
  */
 export function createAppServer(options) {
-  return http.createServer(createAppHandler(options));
+  return applyServerTimeouts(http.createServer(createAppHandler(options)));
 }
 
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2227,6 +2384,7 @@ export function createRuntimeHandler() {
     supabaseSecretKey: process.env.SUPABASE_SECRET_KEY || '',
     supabasePublishableKey: process.env.SUPABASE_PUBLISHABLE_KEY || '',
     supabaseKeyPrefix: process.env.SUPABASE_KEY_PREFIX || undefined,
+    allowedOrigins: process.env.ALLOWED_ORIGINS || '',
     autofillRateLimit,
   });
 }
@@ -2302,7 +2460,7 @@ if (isDirectExecution()) {
   loadLocalEnvFile(resolveBundledPath('.env'));
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
-  const server = http.createServer(createRuntimeHandler());
+  const server = applyServerTimeouts(http.createServer(createRuntimeHandler()));
 
   server.listen(port, host, () => {
     console.log(`Spin The Wheel server running at http://${host}:${port}`);

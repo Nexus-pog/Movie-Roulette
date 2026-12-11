@@ -366,4 +366,73 @@ describe('private session store, scrypt auth & signed cookies', () => {
       (err) => err.statusCode === 429,
     );
   });
+
+  it('persists session login/registration rate limits via shared storage.consumeRateLimit across manager instances', async () => {
+    const sharedBuckets = new Map();
+    const sessions = new Map();
+    const sharedStorage = {
+      async loadOrCreateAuthSecret() {
+        return 'shared-session-secret-0123456789abcdef0123456789abcdef';
+      },
+      async loadSessionRecord(id) {
+        return sessions.get(id) || null;
+      },
+      async createSessionRecordIfAbsent(id, rec) {
+        if (sessions.has(id)) return false;
+        sessions.set(id, rec);
+        return true;
+      },
+      async updateSessionRecord(id, fn) {
+        const cur = sessions.get(id) || null;
+        const out = await fn(cur);
+        if (out?.changed) sessions.set(id, out.next);
+        return out?.value ?? cur;
+      },
+      async consumeRateLimit({ bucketKey, maxAttempts, consume = true, reset = false }) {
+        if (reset) {
+          sharedBuckets.delete(bucketKey);
+          return { allowed: true, count: 0, remaining: maxAttempts, retryAfterMs: 0 };
+        }
+        const cur = sharedBuckets.get(bucketKey) || 0;
+        if (cur >= maxAttempts) {
+          return { allowed: false, count: cur, remaining: 0, retryAfterMs: 60_000 };
+        }
+        const next = consume ? cur + 1 : cur;
+        sharedBuckets.set(bucketKey, next);
+        return { allowed: true, count: next, remaining: maxAttempts - next, retryAfterMs: 0 };
+      },
+    };
+
+    const instanceA = createSessionManager({
+      storage: sharedStorage,
+      loginRateLimit: { maxAttempts: 2, maxRegistrations: 2, windowMs: 60_000 },
+    });
+    const instanceB = createSessionManager({
+      storage: sharedStorage,
+      loginRateLimit: { maxAttempts: 2, maxRegistrations: 2, windowMs: 60_000 },
+    });
+
+    await instanceA.registerSession('club-shared-1', 'valid-pass-1', 1000, false, '203.0.113.9');
+    await instanceB.registerSession('club-shared-2', 'valid-pass-2', 1010, false, '203.0.113.9');
+
+    // 3rd registration from same IP on Instance A hits shared 429 limit
+    await assert.rejects(
+      () => instanceA.registerSession('club-shared-3', 'valid-pass-3', 1020, false, '203.0.113.9'),
+      (err) => err.statusCode === 429,
+    );
+
+    // Failed logins on Instance A accumulate against Instance B
+    await assert.rejects(
+      () => instanceA.loginSession('club-shared-1', 'bad-pass-1', '203.0.113.9', 1030),
+      (err) => err.statusCode === 401,
+    );
+    await assert.rejects(
+      () => instanceB.loginSession('club-shared-1', 'bad-pass-2', '203.0.113.9', 1040),
+      (err) => err.statusCode === 401,
+    );
+    await assert.rejects(
+      () => instanceA.loginSession('club-shared-1', 'valid-pass-1', '203.0.113.9', 1050),
+      (err) => err.statusCode === 429,
+    );
+  });
 });

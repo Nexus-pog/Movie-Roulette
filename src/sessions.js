@@ -3,6 +3,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { reconcileExpired } from './state.js';
 import { createStorageAdapter } from './storage.js';
+import { createDistributedRateLimiter } from './rateLimiter.js';
 
 const scryptAsync = promisify(crypto.scrypt);
 
@@ -15,9 +16,12 @@ const SCRYPT_KEYLEN = 64;
 const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1 };
 const INVALID_CREDENTIALS_MESSAGE = 'Invalid session ID or password.';
 
-function createHttpError(statusCode, message) {
+function createHttpError(statusCode, message, retryAfterMs = 0) {
   const err = new Error(message);
   err.statusCode = statusCode;
+  if (retryAfterMs > 0) {
+    err.retryAfterMs = retryAfterMs;
+  }
   return err;
 }
 
@@ -129,8 +133,12 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
   }
 
   const store = storage || createStorageAdapter({ sessionsDir });
+  const rateLimiter = createDistributedRateLimiter({ storage: store });
   const explicitSecret =
-    typeof authSecret === 'string' && authSecret.trim().length > 0 ? authSecret : null;
+    typeof authSecret === 'string' && authSecret.trim().length > 0 ? authSecret.trim() : null;
+  if (explicitSecret && explicitSecret.length < 32) {
+    throw createHttpError(500, 'SESSION_SECRET must be at least 32 characters.');
+  }
   let secretPromise = explicitSecret ? Promise.resolve(explicitSecret) : null;
 
   function getSigningSecret() {
@@ -144,17 +152,16 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
   }
 
   const maxAttempts = loginRateLimit?.maxAttempts ?? 10;
-  const maxRegisterAttempts = loginRateLimit?.maxRegistrations ?? 15;
+  const maxRegisterAttempts = loginRateLimit?.maxRegistrations ?? 5;
   const windowMs = loginRateLimit?.windowMs ?? 5 * 60 * 1000;
+  const registerWindowMs = loginRateLimit?.windowMs ?? 15 * 60 * 1000;
 
   // Precompute dummy credentials once so missing-ID login attempts execute a real scrypt check.
   const dummySalt = crypto.randomBytes(16).toString('hex');
   const dummyHashPromise = hashPassword('__spin_the_wheel_dummy_password__', dummySalt);
 
-  // Per-session async mutex queue & per-client sliding-window trackers.
+  // Per-session async mutex queue.
   const sessionLocks = new Map();
-  const failedAttempts = new Map();
-  const registerAttempts = new Map();
 
   function serializeSessionMutation(sessionId, fn) {
     const prev = sessionLocks.get(sessionId) || Promise.resolve();
@@ -177,29 +184,6 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
 
   function normalizeClientKey(clientKey) {
     return typeof clientKey === 'string' && clientKey.trim().length > 0 ? clientKey.trim() : '127.0.0.1';
-  }
-
-  function pruneAttemptsIn(store, key, nowMs) {
-    const timestamps = store.get(key);
-    if (!timestamps) return [];
-    const active = timestamps.filter((ts) => (nowMs - ts) < windowMs);
-    if (active.length === 0) {
-      store.delete(key);
-    } else {
-      store.set(key, active);
-    }
-    return active;
-  }
-
-  function recordAttemptIn(store, key, nowMs) {
-    if (store.size > 1000) {
-      for (const existingKey of store.keys()) {
-        pruneAttemptsIn(store, existingKey, nowMs);
-      }
-    }
-    const active = pruneAttemptsIn(store, key, nowMs);
-    active.push(nowMs);
-    store.set(key, active);
   }
 
   async function signSessionToken(record, nowMs) {
@@ -288,10 +272,19 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
   }
 
   async function registerSession(rawId, rawPassword, nowMs = Date.now(), isSecure = false, clientKey = '127.0.0.1') {
-    const ipKey = `reg:${normalizeClientKey(clientKey)}`;
-    const recentRegs = pruneAttemptsIn(registerAttempts, ipKey, nowMs);
-    if (recentRegs.length >= maxRegisterAttempts) {
-      throw createHttpError(429, 'Too many session registrations. Please wait a few minutes.');
+    const ipKey = `sess:reg:${normalizeClientKey(clientKey)}`;
+    const regGate = await rateLimiter.check({
+      bucketKey: ipKey,
+      maxAttempts: maxRegisterAttempts,
+      windowMs: registerWindowMs,
+      nowMs,
+    });
+    if (!regGate.allowed) {
+      throw createHttpError(
+        429,
+        'Too many session registrations. Please wait a few minutes.',
+        regGate.retryAfterMs,
+      );
     }
 
     const idCheck = validateSessionId(rawId);
@@ -303,12 +296,19 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
       throw createHttpError(400, pwCheck.error);
     }
 
-    recordAttemptIn(registerAttempts, ipKey, nowMs);
+    await rateLimiter.consume({
+      bucketKey: ipKey,
+      maxAttempts: maxRegisterAttempts,
+      windowMs: registerWindowMs,
+      nowMs,
+    });
 
     const id = idCheck.id;
 
     return serializeSessionMutation(id, async () => {
       if (await store.loadSessionRecord(id)) {
+        const dummyHash = await dummyHashPromise;
+        await verifyPassword(pwCheck.password, dummySalt, dummyHash);
         throw createHttpError(409, 'Session ID is unavailable.');
       }
 
@@ -338,10 +338,15 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
 
   async function loginSession(rawId, rawPassword, clientKey = '127.0.0.1', nowMs = Date.now(), isSecure = false) {
     const ip = normalizeClientKey(clientKey);
-    const ipBucketKey = `ip:${ip}`;
-    const recentIpFailures = pruneAttemptsIn(failedAttempts, ipBucketKey, nowMs);
-    if (recentIpFailures.length >= maxAttempts * 3) {
-      throw createHttpError(429, 'Too many login attempts. Please wait a few minutes.');
+    const ipBucketKey = `sess:ip:${ip}`;
+    const ipGate = await rateLimiter.check({
+      bucketKey: ipBucketKey,
+      maxAttempts: maxAttempts * 3,
+      windowMs,
+      nowMs,
+    });
+    if (!ipGate.allowed) {
+      throw createHttpError(429, 'Too many login attempts. Please wait a few minutes.', ipGate.retryAfterMs);
     }
 
     const idCheck = validateSessionId(rawId);
@@ -356,10 +361,15 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
     }
 
     const id = idCheck.id;
-    const pairBucketKey = `pair:${ip}::${id}`;
-    const recentPairFailures = pruneAttemptsIn(failedAttempts, pairBucketKey, nowMs);
-    if (recentPairFailures.length >= maxAttempts) {
-      throw createHttpError(429, 'Too many login attempts. Please wait a few minutes.');
+    const pairBucketKey = `sess:pair:${ip}::${id}`;
+    const pairGate = await rateLimiter.check({
+      bucketKey: pairBucketKey,
+      maxAttempts,
+      windowMs,
+      nowMs,
+    });
+    if (!pairGate.allowed) {
+      throw createHttpError(429, 'Too many login attempts. Please wait a few minutes.', pairGate.retryAfterMs);
     }
 
     const record = await store.loadSessionRecord(id);
@@ -367,19 +377,19 @@ export function createSessionManager({ sessionsDir, authSecret, loginRateLimit, 
     if (!record) {
       const dummyHash = await dummyHashPromise;
       await verifyPassword(rawPassword, dummySalt, dummyHash);
-      recordAttemptIn(failedAttempts, pairBucketKey, nowMs);
-      recordAttemptIn(failedAttempts, ipBucketKey, nowMs);
+      await rateLimiter.consume({ bucketKey: pairBucketKey, maxAttempts, windowMs, nowMs });
+      await rateLimiter.consume({ bucketKey: ipBucketKey, maxAttempts: maxAttempts * 3, windowMs, nowMs });
       throw createHttpError(401, INVALID_CREDENTIALS_MESSAGE);
     }
 
     const matches = await verifyPassword(rawPassword, record.passwordSalt, record.passwordHash);
     if (!matches) {
-      recordAttemptIn(failedAttempts, pairBucketKey, nowMs);
-      recordAttemptIn(failedAttempts, ipBucketKey, nowMs);
+      await rateLimiter.consume({ bucketKey: pairBucketKey, maxAttempts, windowMs, nowMs });
+      await rateLimiter.consume({ bucketKey: ipBucketKey, maxAttempts: maxAttempts * 3, windowMs, nowMs });
       throw createHttpError(401, INVALID_CREDENTIALS_MESSAGE);
     }
 
-    failedAttempts.delete(pairBucketKey);
+    await rateLimiter.reset({ bucketKey: pairBucketKey });
 
     const activeRecord = await serializeSessionMutation(id, async () => {
       const reconciledRecord = await reconcileSessionIfNeeded(id, nowMs);

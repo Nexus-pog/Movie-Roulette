@@ -1545,6 +1545,7 @@ function createMockSupabaseHttpServer({
   const sessionRows = new Map();
   const watchlistRows = new Map();
   const roomRows = new Map();
+  const rateLimitRows = new Map();
   const broadcasts = [];
   const signOutCalls = [];
   const usersByEmail = new Map();
@@ -1683,6 +1684,44 @@ function createMockSupabaseHttpServer({
       }
       res.writeHead(202);
       return res.end();
+    }
+
+    if (reqUrl.pathname === '/rest/v1/rpc/consume_rate_limit' && req.method === 'POST') {
+      if (apiKey !== secretKey || authHeader) {
+        return send(401, { message: 'Server RPC calls require apikey secretKey without Bearer' });
+      }
+      const key = String(body.p_bucket_key || 'default');
+      const maxAttempts = Math.max(1, Number(body.p_max_attempts || 10));
+      const windowMs = Math.max(1000, Number(body.p_window_ms || 60000));
+      const consume = body.p_consume !== false;
+      const reset = body.p_reset === true;
+      const now = Date.now();
+      if (reset) {
+        rateLimitRows.delete(key);
+        return send(200, [{ allowed: true, current_count: 0, remaining: maxAttempts, retry_after_ms: 0 }]);
+      }
+      let entry = rateLimitRows.get(key);
+      if (!entry || entry.resetAt <= now) {
+        entry = { count: 0, resetAt: now + windowMs };
+      }
+      if (entry.count >= maxAttempts) {
+        return send(200, [{
+          allowed: false,
+          current_count: entry.count,
+          remaining: 0,
+          retry_after_ms: Math.max(1000, entry.resetAt - now),
+        }]);
+      }
+      if (consume) {
+        entry.count += 1;
+        rateLimitRows.set(key, entry);
+      }
+      return send(200, [{
+        allowed: true,
+        current_count: entry.count,
+        remaining: Math.max(0, maxAttempts - entry.count),
+        retry_after_ms: 0,
+      }]);
     }
 
     if (reqUrl.pathname.startsWith('/rest/v1/')) {
@@ -2518,6 +2557,124 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
+    }
+  });
+
+  it('enforces Origin/Sec-Fetch-Site CSRF guards, prototype sanitization, URL length caps, Vercel IP trust, signup redirect allowlist, and weak SESSION_SECRET rejection', async () => {
+    assert.throws(
+      () =>
+        createAppServer({
+          catalogPath: path.resolve('underrated_recommendations.txt'),
+          statePath: path.join(os.tmpdir(), 'unused-weak-secret.json'),
+          publicDir: path.resolve('public'),
+          authSecret: 'short-secret',
+        }),
+      (err) => err && err.statusCode === 500,
+    );
+
+    const mock = await startSupabaseMock();
+    const { base } = await startMockedServer({
+      supabaseUrl: mock.url,
+      supabaseSecretKey: mock.secretKey,
+      supabasePublishableKey: mock.publishableKey,
+      allowedOrigins: ['https://allowed.cinema.example'],
+    });
+    const hostHeader = new URL(base).host;
+
+    // Cross-site Sec-Fetch-Site and mismatched/null Origin fail with 403
+    const crossFetchRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(crossFetchRes.status, 403);
+
+    const evilOriginRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(evilOriginRes.status, 403);
+
+    const nullOriginRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'null' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(nullOriginRes.status, 403);
+
+    // Matching origin and configured allowedOrigin succeed
+    const sameOriginRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: `http://${hostHeader}` },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(sameOriginRes.status, 200);
+
+    const allowlistOriginRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://allowed.cinema.example' },
+      body: JSON.stringify({ stateless: true }),
+    });
+    assert.equal(allowlistOriginRes.status, 200);
+
+    // Oversized URL returns 414; oversized excludeIds returns 400
+    assert.equal(await rawGetStatus(base, `/api/where-to-watch?id=001&pad=${'a'.repeat(2100)}`), 414);
+
+    const hugeExcludeRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stateless: true, excludeIds: Array.from({ length: 1001 }, (_, i) => String(i)) }),
+    });
+    assert.equal(hugeExcludeRes.status, 400);
+
+    // Prototype pollution payload keys are stripped cleanly without mutating Object.prototype
+    const protoRes = await fetch(`${base}/api/spin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"stateless":true,"__proto__":{"polluted":true},"filters":{"constructor":{"prototype":{"polluted":true}}}}',
+    });
+    assert.equal(protoRes.status, 200);
+    assert.equal({}.polluted, undefined);
+
+    // Signup enforces >= 8 char password and rejects external redirectTo
+    const weakSignup = await fetch(`${base}/api/supabase-auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'u@example.com', password: '1234567' }),
+    });
+    assert.equal(weakSignup.status, 400);
+
+    const badRedirectSignup = await fetch(`${base}/api/supabase-auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'u@example.com',
+        password: 'strong-password-8',
+        redirectTo: 'https://phisher.example/steal',
+      }),
+    });
+    assert.equal(badRedirectSignup.status, 400);
+
+    // Vercel IP extraction prefers x-vercel-forwarded-for / x-real-ip over forged X-Forwarded-For
+    const prevVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    try {
+      const { getClientIp } = await import('../src/server.js');
+      assert.equal(
+        getClientIp({
+          headers: {
+            'x-forwarded-for': '9.9.9.9, 8.8.8.8',
+            'x-vercel-forwarded-for': '203.0.113.42, 198.51.100.1',
+            'x-real-ip': '203.0.113.42',
+          },
+          socket: { remoteAddress: '10.0.0.1' },
+        }),
+        '203.0.113.42',
+      );
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
     }
   });
 });
