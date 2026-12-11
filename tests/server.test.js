@@ -3091,4 +3091,78 @@ describe('Supabase Config, CSP, Auth & Watch Rooms HTTP Integration', () => {
       429,
     );
   });
+
+  it('serves hardened security headers (CSP object-src none, Permissions-Policy, COOP/CORP, HSTS on HTTPS), robots.txt, and mirrored vercel.json headers', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stw-hdrs-'));
+    closers.push(async () => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const srv = createAppServer({
+      catalogPath: path.resolve('underrated_recommendations.txt'),
+      statePath: path.join(tmpDir, 'state.json'),
+      recommendationsPath: path.join(tmpDir, 'recommendations.json'),
+      sessionsDir: path.join(tmpDir, 'sessions'),
+      publicDir: path.resolve('public'),
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    closers.push(async () => {
+      srv.closeAllConnections?.();
+      await new Promise((resolve) => srv.close(resolve));
+    });
+    const hdrBase = `http://127.0.0.1:${srv.address().port}`;
+
+    // Real HTML + /robots.txt + /api/config headers
+    const htmlRes = await fetch(`${hdrBase}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.headers.get('content-security-policy') || '', /object-src 'none'/);
+    assert.equal(
+      htmlRes.headers.get('permissions-policy'),
+      'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
+    );
+    assert.equal(htmlRes.headers.get('cross-origin-opener-policy'), 'same-origin');
+    assert.equal(htmlRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(htmlRes.headers.get('x-permitted-cross-domain-policies'), 'none');
+    assert.equal(htmlRes.headers.get('strict-transport-security'), null);
+
+    // HSTS emitted when behind trusted HTTPS proxy
+    const prevTrustProxy = process.env.TRUST_PROXY;
+    process.env.TRUST_PROXY = 'true';
+    try {
+      const httpsRes = await fetch(`${hdrBase}/`, {
+        headers: { 'x-forwarded-proto': 'https' },
+      });
+      assert.equal(
+        httpsRes.headers.get('strict-transport-security'),
+        'max-age=63072000; includeSubDomains',
+      );
+    } finally {
+      if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
+      else process.env.TRUST_PROXY = prevTrustProxy;
+    }
+
+    const apiRes = await fetch(`${hdrBase}/api/config`);
+    assert.equal(apiRes.headers.get('x-robots-tag'), 'noindex, nofollow');
+    assert.equal(apiRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+
+    const robotsRes = await fetch(`${hdrBase}/robots.txt`);
+    assert.equal(robotsRes.status, 200);
+    assert.match(robotsRes.headers.get('content-type') || '', /text\/plain/);
+    const robotsTxt = await robotsRes.text();
+    assert.match(robotsTxt, /Disallow:\s*\/api\//);
+    assert.match(robotsTxt, /Disallow:\s*\/healthz/);
+
+    // vercel.json mirrors static headers and API noindex
+    const vercelConfig = JSON.parse(fs.readFileSync(path.resolve('vercel.json'), 'utf8'));
+    assert.ok(Array.isArray(vercelConfig.headers));
+    const rootRule = vercelConfig.headers.find((r) => r.source === '/(.*)');
+    assert.ok(rootRule, 'expected /(.*) header rule in vercel.json');
+    const hdrMap = Object.fromEntries(rootRule.headers.map((h) => [h.key.toLowerCase(), h.value]));
+    assert.match(hdrMap['content-security-policy'] || '', /https:\/\/\*\.supabase\.co wss:\/\/\*\.supabase\.co/);
+    assert.match(hdrMap['content-security-policy'] || '', /object-src 'none'/);
+    assert.equal(hdrMap['x-frame-options'], 'DENY');
+    assert.equal(hdrMap['strict-transport-security'], 'max-age=63072000; includeSubDomains');
+    assert.equal(hdrMap['cross-origin-opener-policy'], 'same-origin');
+    assert.equal(hdrMap['cross-origin-resource-policy'], 'same-origin');
+    const apiRule = vercelConfig.headers.find((r) => r.source === '/api/(.*)');
+    assert.ok(apiRule);
+    assert.ok(apiRule.headers.some((h) => h.key.toLowerCase() === 'x-robots-tag' && h.value === 'noindex, nofollow'));
+  });
 });

@@ -52,6 +52,7 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
   '.ttf': 'font/ttf',
@@ -138,10 +139,17 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy':
+    'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'X-Permitted-Cross-Domain-Policies': 'none',
 };
 
+const HSTS_HEADER = 'max-age=63072000; includeSubDomains';
+
 const STATIC_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://image.tmdb.org; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://image.tmdb.org; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
 /**
  * Build the response Content-Security-Policy header, dynamically appending the configured
@@ -181,10 +189,14 @@ function buildSetCookieHeaderMap(...cookieHeaders) {
 
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
+  const secureReq = res?.req;
+  const hsts = secureReq && isSecureRequest(secureReq) ? { 'Strict-Transport-Security': HSTS_HEADER } : {};
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Robots-Tag': 'noindex, nofollow',
     ...SECURITY_HEADERS,
+    ...hsts,
     ...extraHeaders,
   });
   res.end(body);
@@ -2607,10 +2619,12 @@ export function createAppHandler({
 
         if (fs.statSync(realFilePath).isFile()) {
           const ext = path.extname(realFilePath).toLowerCase();
+          const hsts = isSecureRequest(req) ? { 'Strict-Transport-Security': HSTS_HEADER } : {};
           res.writeHead(200, {
             'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
             'Cache-Control': 'no-store',
             ...SECURITY_HEADERS,
+            ...hsts,
             'Content-Security-Policy': cspHeader,
           });
           const stream = fs.createReadStream(realFilePath);
