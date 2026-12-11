@@ -30,13 +30,13 @@ import {
   voteRecommendation,
   buildEffectiveCatalog,
   buildRecommendationsMeta,
+  sanitizeRecommendationForClient,
+  sanitizeRecommendationsStateForClient,
   VALID_TYPES,
 } from './recommendations.js';
-import {
-  createAutofillRateLimiter,
-  createGeminiAutofillService,
-} from './geminiAutofill.js';
+import { createGeminiAutofillService } from './geminiAutofill.js';
 import { createGeminiMoodService } from './geminiMood.js';
+import { createDistributedRateLimiter } from './rateLimiter.js';
 import { createSupabaseClient } from './supabaseClient.js';
 import {
   COOKIE_NAME as SB_COOKIE_NAME,
@@ -402,95 +402,6 @@ async function readJsonBody(req) {
   return sanitizeJsonValue(parsed);
 }
 
-function createAuthRateLimiter({
-  maxAttempts = 10,
-  maxRegistrations = 15,
-  windowMs = 5 * 60 * 1000,
-} = {}) {
-  const buckets = new Map();
-  const MAX_KEYS = 2000;
-
-  function prune(key, nowMs) {
-    const cutoff = nowMs - windowMs;
-    const recent = (buckets.get(key) || []).filter((ts) => ts > cutoff);
-    if (recent.length > 0) {
-      buckets.delete(key);
-      buckets.set(key, recent);
-    } else {
-      buckets.delete(key);
-    }
-    while (buckets.size > MAX_KEYS) {
-      const oldestKey = buckets.keys().next().value;
-      buckets.delete(oldestKey);
-    }
-    return recent;
-  }
-
-  function checkLimit(key, limit, nowMs) {
-    const recent = prune(key, nowMs);
-    if (recent.length >= limit) {
-      const retryAfterMs = Math.max(1000, windowMs - (nowMs - recent[0]));
-      return { blocked: true, retryAfterMs };
-    }
-    return { blocked: false, retryAfterMs: 0 };
-  }
-
-  function record(key, nowMs) {
-    const recent = prune(key, nowMs);
-    recent.push(nowMs);
-    buckets.delete(key);
-    buckets.set(key, recent);
-  }
-
-  function normalizeIp(ip) {
-    return typeof ip === 'string' && ip.trim() ? ip.trim() : '127.0.0.1';
-  }
-
-  return {
-    checkSignup(ip, nowMs = Date.now()) {
-      return checkLimit(`sb-signup:${normalizeIp(ip)}`, maxRegistrations, nowMs);
-    },
-    recordSignup(ip, nowMs = Date.now()) {
-      record(`sb-signup:${normalizeIp(ip)}`, nowMs);
-    },
-    checkLogin(ip, email, nowMs = Date.now()) {
-      const cleanIp = normalizeIp(ip);
-      const ipGate = checkLimit(`sb-login-ip:${cleanIp}`, maxAttempts * 3, nowMs);
-      if (ipGate.blocked) return ipGate;
-      if (email) {
-        return checkLimit(`sb-login-pair:${cleanIp}::${email}`, maxAttempts, nowMs);
-      }
-      return { blocked: false, retryAfterMs: 0 };
-    },
-    recordLoginFailure(ip, email, nowMs = Date.now()) {
-      const cleanIp = normalizeIp(ip);
-      record(`sb-login-ip:${cleanIp}`, nowMs);
-      if (email) {
-        record(`sb-login-pair:${cleanIp}::${email}`, nowMs);
-      }
-    },
-    clearLoginFailures(ip, email) {
-      if (email) {
-        buckets.delete(`sb-login-pair:${normalizeIp(ip)}::${email}`);
-      }
-    },
-    checkComplete(ip, nowMs = Date.now()) {
-      const cleanIp = normalizeIp(ip);
-      const failGate = checkLimit(`sb-complete-fail:${cleanIp}`, maxAttempts, nowMs);
-      if (failGate.blocked) return failGate;
-      return checkLimit(`sb-complete-total:${cleanIp}`, maxAttempts * 3, nowMs);
-    },
-    recordCompleteFailure(ip, nowMs = Date.now()) {
-      const cleanIp = normalizeIp(ip);
-      record(`sb-complete-fail:${cleanIp}`, nowMs);
-      record(`sb-complete-total:${cleanIp}`, nowMs);
-    },
-    recordCompleteTotal(ip, nowMs = Date.now()) {
-      record(`sb-complete-total:${normalizeIp(ip)}`, nowMs);
-    },
-  };
-}
-
 function normalizeRoomFiltersInput(rawFilters) {
   if (!isPlainObject(rawFilters)) return rawFilters;
   const rawMode = typeof rawFilters.mode === 'string' ? rawFilters.mode.trim().toLowerCase() : '';
@@ -532,47 +443,6 @@ function mapRoomFiltersToCatalogFilters(roomFilters = {}) {
     mapped.search = roomFilters.search.trim();
   }
   return mapped;
-}
-
-function createAdminPinLimiter({ maxFailures = 10, windowMs = 10 * 60 * 1000 } = {}) {
-  const failuresByKey = new Map();
-  const MAX_KEYS = 2000;
-
-  function prune(key, nowMs) {
-    const cutoff = nowMs - windowMs;
-    const recent = (failuresByKey.get(key) || []).filter((ts) => ts > cutoff);
-    if (recent.length > 0) {
-      failuresByKey.delete(key);
-      failuresByKey.set(key, recent);
-    } else {
-      failuresByKey.delete(key);
-    }
-    while (failuresByKey.size > MAX_KEYS) {
-      const oldestKey = failuresByKey.keys().next().value;
-      failuresByKey.delete(oldestKey);
-    }
-    return recent;
-  }
-
-  function checkBlocked(clientKey, nowMs = Date.now()) {
-    const key = String(clientKey || 'unknown');
-    const recent = prune(key, nowMs);
-    if (recent.length >= maxFailures) {
-      const retryAfterMs = Math.max(1000, windowMs - (nowMs - recent[0]));
-      return { blocked: true, retryAfterMs };
-    }
-    return { blocked: false, retryAfterMs: 0 };
-  }
-
-  function recordFailure(clientKey, nowMs = Date.now()) {
-    const key = String(clientKey || 'unknown');
-    const recent = prune(key, nowMs);
-    recent.push(nowMs);
-    failuresByKey.delete(key);
-    failuresByKey.set(key, recent);
-  }
-
-  return { checkBlocked, recordFailure };
 }
 
 function isPinMatch(candidate, expected) {
@@ -654,6 +524,8 @@ function pickRandomEligibleTitle(effectiveCatalog, filters, excludedIds) {
  *   storage?: object,
  *   loginRateLimit?: { maxAttempts?: number, maxRegistrations?: number, windowMs?: number },
  *   autofillRateLimit?: { maxAttempts?: number, windowMs?: number },
+ *   publicRateLimit?: { catalogMax?: number, whereToWatchMax?: number, statelessSpinMax?: number, windowMs?: number },
+ *   roomLookupRateLimit?: { maxMisses?: number, maxReads?: number, windowMs?: number },
  *   watchProviderService?: { resolveWhereToWatch: (item: object, region?: string) => Promise<object> },
  *   geminiAutofillService?: { isConfigured: () => boolean, autofillTitle: (input: object) => Promise<object> },
  *   geminiMoodService?: { isConfigured: () => boolean, recommendMoodWheel: (input: object) => Promise<object> },
@@ -684,6 +556,8 @@ export function createAppHandler({
   allowedOrigins,
   loginRateLimit,
   autofillRateLimit,
+  publicRateLimit,
+  roomLookupRateLimit,
   watchProviderService,
   geminiAutofillService,
   geminiMoodService,
@@ -778,7 +652,85 @@ export function createAppHandler({
         deriveRequestOrigin,
       })
     : null;
-  const authRateLimiter = createAuthRateLimiter(loginRateLimit);
+  const rateLimiter = createDistributedRateLimiter({ storage: store });
+  const authMaxAttempts = Number(loginRateLimit?.maxAttempts) > 0 ? Math.floor(Number(loginRateLimit.maxAttempts)) : 10;
+  const authMaxRegistrations =
+    Number(loginRateLimit?.maxRegistrations) > 0
+      ? Math.floor(Number(loginRateLimit.maxRegistrations))
+      : 5;
+  const authWindowMs =
+    Number(loginRateLimit?.windowMs) >= 1000 ? Math.floor(Number(loginRateLimit.windowMs)) : 15 * 60 * 1000;
+  const aiMaxAttempts =
+    Number(autofillRateLimit?.maxAttempts) > 0 ? Math.floor(Number(autofillRateLimit.maxAttempts)) : 12;
+  const aiWindowMs =
+    Number(autofillRateLimit?.windowMs) >= 1000 ? Math.floor(Number(autofillRateLimit.windowMs)) : 10 * 60 * 1000;
+  const publicWindowMs =
+    Number(publicRateLimit?.windowMs) >= 1000 ? Math.floor(Number(publicRateLimit.windowMs)) : 5 * 60 * 1000;
+  const catalogMaxPerWindow =
+    Number(publicRateLimit?.catalogMax) > 0 ? Math.floor(Number(publicRateLimit.catalogMax)) : 30;
+  const whereMaxPerWindow =
+    Number(publicRateLimit?.whereToWatchMax) > 0
+      ? Math.floor(Number(publicRateLimit.whereToWatchMax))
+      : 60;
+  const statelessSpinMaxPerWindow =
+    Number(publicRateLimit?.statelessSpinMax) > 0
+      ? Math.floor(Number(publicRateLimit.statelessSpinMax))
+      : 120;
+  const roomLookupWindowMs =
+    Number(roomLookupRateLimit?.windowMs) >= 1000
+      ? Math.floor(Number(roomLookupRateLimit.windowMs))
+      : 10 * 60 * 1000;
+  const roomMaxMissesPerWindow =
+    Number(roomLookupRateLimit?.maxMisses) > 0 ? Math.floor(Number(roomLookupRateLimit.maxMisses)) : 15;
+  const roomMaxReadsPerWindow =
+    Number(roomLookupRateLimit?.maxReads) > 0 ? Math.floor(Number(roomLookupRateLimit.maxReads)) : 180;
+
+  function sendRateLimit429(res, message, retryAfterMs, extraHeaders = {}) {
+    sendJson(
+      res,
+      429,
+      { error: message },
+      {
+        ...extraHeaders,
+        'Retry-After': String(Math.max(1, Math.ceil((retryAfterMs || 1000) / 1000))),
+      },
+    );
+  }
+
+  async function enforceDualRateLimit({
+    checks,
+    now,
+    res,
+    message,
+    extraHeaders = {},
+  }) {
+    for (const check of checks) {
+      const pre = await rateLimiter.check({
+        bucketKey: check.bucketKey,
+        maxAttempts: check.maxAttempts,
+        windowMs: check.windowMs,
+        nowMs: now,
+      });
+      if (!pre.allowed) {
+        sendRateLimit429(res, message, pre.retryAfterMs, extraHeaders);
+        return false;
+      }
+    }
+    for (const check of checks) {
+      const resConsume = await rateLimiter.consume({
+        bucketKey: check.bucketKey,
+        maxAttempts: check.maxAttempts,
+        windowMs: check.windowMs,
+        nowMs: now,
+      });
+      if (!resConsume.allowed) {
+        sendRateLimit429(res, message, resConsume.retryAfterMs, extraHeaders);
+        return false;
+      }
+    }
+    return true;
+  }
+
   const roomManager = createRoomManager({
     storage: store,
     supabaseClient: resolvedSupabaseClient,
@@ -801,30 +753,71 @@ export function createAppHandler({
       apiKey: geminiApiKey || '',
       model: geminiModel || 'gemini-4-hydrogen',
     });
-  const autofillLimiter = createAutofillRateLimiter(autofillRateLimit);
   const cleanAdminPin = typeof adminPin === 'string' ? adminPin.trim() : '';
-  const adminPinLimiter = createAdminPinLimiter();
 
-  function requireAdminPin(req, res, body, now) {
-    if (!cleanAdminPin) return true;
+  async function requireAdminPin(req, res, body, now, userId = '', extraHeaders = {}) {
+    if (!cleanAdminPin) {
+      sendJson(res, 403, { error: 'Moderator PIN is not configured on this server.' }, extraHeaders);
+      return false;
+    }
     const clientIp = getClientIp(req);
-    const gate = adminPinLimiter.checkBlocked(clientIp, now);
-    if (gate.blocked) {
-      sendJson(
+    const pinWindowMs = 10 * 60 * 1000;
+    const ipGate = await rateLimiter.check({
+      bucketKey: `admin-pin:ip:${clientIp}`,
+      maxAttempts: 10,
+      windowMs: pinWindowMs,
+      nowMs: now,
+    });
+    if (!ipGate.allowed) {
+      sendRateLimit429(
         res,
-        429,
-        { error: 'Too many failed moderator PIN attempts. Please wait a few minutes.' },
-        { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+        'Too many failed moderator PIN attempts. Please wait a few minutes.',
+        ipGate.retryAfterMs,
+        extraHeaders,
       );
       return false;
+    }
+    if (userId) {
+      const userGate = await rateLimiter.check({
+        bucketKey: `admin-pin:user:${userId}`,
+        maxAttempts: 10,
+        windowMs: pinWindowMs,
+        nowMs: now,
+      });
+      if (!userGate.allowed) {
+        sendRateLimit429(
+          res,
+          'Too many failed moderator PIN attempts. Please wait a few minutes.',
+          userGate.retryAfterMs,
+          extraHeaders,
+        );
+        return false;
+      }
     }
     const headerPin =
       typeof req.headers?.['x-admin-pin'] === 'string' ? req.headers['x-admin-pin'] : '';
     const candidate = typeof body?.pin === 'string' ? body.pin : headerPin;
     if (!isPinMatch(candidate, cleanAdminPin)) {
-      adminPinLimiter.recordFailure(clientIp, now);
-      sendJson(res, 403, { error: 'Moderator PIN required or incorrect.' });
+      await rateLimiter.consume({
+        bucketKey: `admin-pin:ip:${clientIp}`,
+        maxAttempts: 10,
+        windowMs: pinWindowMs,
+        nowMs: now,
+      });
+      if (userId) {
+        await rateLimiter.consume({
+          bucketKey: `admin-pin:user:${userId}`,
+          maxAttempts: 10,
+          windowMs: pinWindowMs,
+          nowMs: now,
+        });
+      }
+      sendJson(res, 403, { error: 'Moderator PIN required or incorrect.' }, extraHeaders);
       return false;
+    }
+    await rateLimiter.reset({ bucketKey: `admin-pin:ip:${clientIp}`, nowMs: now });
+    if (userId) {
+      await rateLimiter.reset({ bucketKey: `admin-pin:user:${userId}`, nowMs: now });
     }
     return true;
   }
@@ -967,6 +960,30 @@ export function createAppHandler({
     };
   }
 
+  async function requireSupabaseAccount(req, res, now, pendingCookies = null) {
+    const account = await resolveRequestAccountContext(req, now, pendingCookies);
+    if (account.authMode === 'supabase') {
+      return account;
+    }
+    const headers = buildSetCookieHeaderMap(account.setCookies);
+    if (account.authMode === 'session') {
+      sendJson(
+        res,
+        403,
+        { error: 'Verify an email account to use this feature.' },
+        headers,
+      );
+      return null;
+    }
+    sendJson(
+      res,
+      401,
+      { error: 'Email sign-in required for this feature.' },
+      headers,
+    );
+    return null;
+  }
+
   async function mutateForAccount(account, now, mutatorFn) {
     if (account.authMode === 'supabase') {
       const updated = await supabaseAuthManager.mutateUserState(
@@ -1001,18 +1018,9 @@ export function createAppHandler({
         supabaseUser: null,
       };
     }
-    const updatedState = await updateLegacyStateCas(now, (currentState) => {
-      const next = mutatorFn(currentState);
-      return { changed: true, next, value: next };
-    });
-    return {
-      activeQueue: updatedState.activeQueue,
-      archived: updatedState.archived,
-      state: updatedState,
-      session: null,
-      authMode: 'guest',
-      supabaseUser: null,
-    };
+    const err = new Error('Authentication required to modify watchlist state.');
+    err.statusCode = 401;
+    throw err;
   }
 
   async function handleWatchlistItemMutation(req, res, { requireAuth, sessionShape, buildMutator }, pendingCookies) {
@@ -1122,11 +1130,19 @@ export function createAppHandler({
 
       verifySameOrigin(req, allowedOriginsSet);
 
-      if (req.method === 'GET' && (pathname === '/healthz' || pathname === '/api/health')) {
+      if (req.method === 'GET' && pathname === '/healthz') {
+        return sendJson(res, 200, {
+          ok: true,
+          serverNow: Date.now(),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/health') {
+        const isProd = process.env.NODE_ENV === 'production' || isVercelRuntime();
         return sendJson(res, 200, {
           ok: true,
           catalogCount: catalog.items.length,
-          storageBackend: store.backend,
+          ...(isProd ? {} : { storageBackend: store.backend }),
           serverNow: Date.now(),
         });
       }
@@ -1137,6 +1153,19 @@ export function createAppHandler({
 
       if (req.method === 'GET' && pathname === '/api/catalog') {
         const now = Date.now();
+        const catGate = await rateLimiter.consume({
+          bucketKey: `catalog:ip:${getClientIp(req)}`,
+          maxAttempts: catalogMaxPerWindow,
+          windowMs: publicWindowMs,
+          nowMs: now,
+        });
+        if (!catGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many catalog requests. Please wait a moment and try again.',
+            catGate.retryAfterMs,
+          );
+        }
         const { effectiveCatalog, meta } = await getFreshRecommendationsContext(now);
         return sendJson(res, 200, {
           items: effectiveCatalog.items,
@@ -1149,6 +1178,9 @@ export function createAppHandler({
 
       if (req.method === 'POST' && pathname === '/api/mood-wheel') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
         const body = await readJsonBody(req);
         const cleanMood =
           typeof body.mood === 'string'
@@ -1159,53 +1191,77 @@ export function createAppHandler({
                 .trim()
             : '';
         if (cleanMood.length < 3 || cleanMood.length > 240) {
-          return sendJson(res, 400, { error: 'Describe a mood in 3–240 characters.' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Describe a mood in 3–240 characters.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
         if (body.filters !== undefined && !isPlainObject(body.filters)) {
-          return sendJson(res, 400, { error: 'Invalid filters object.' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Invalid filters object.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
         if (
           body.excludeIds !== undefined &&
           (!Array.isArray(body.excludeIds) || body.excludeIds.some((id) => typeof id !== 'string'))
         ) {
-          return sendJson(res, 400, { error: 'Invalid excludeIds array.' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Invalid excludeIds array.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
         validateSpinFilters(body.filters);
 
-        const now = Date.now();
         if (!moodService.isConfigured()) {
-          return sendJson(res, 200, {
-            available: false,
-            failed: false,
-            reason: 'not_configured',
-            rationale: '',
-            items: [],
-            mood: cleanMood,
-            serverNow: now,
-          });
-        }
-
-        const limitCheck = autofillLimiter.checkAndRecord(getClientIp(req), now);
-        if (!limitCheck.allowed) {
           return sendJson(
             res,
-            429,
-            { error: 'Too many Gemini requests. Please wait a moment and try again.' },
-            { 'Retry-After': String(Math.ceil(limitCheck.retryAfterMs / 1000)) },
+            200,
+            {
+              available: false,
+              failed: false,
+              reason: 'not_configured',
+              rationale: '',
+              items: [],
+              mood: cleanMood,
+              serverNow: now,
+            },
+            buildSetCookieHeaderMap(account.setCookies),
           );
         }
 
+        const aiAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `ai:user:${account.supabaseUser.id}`,
+              maxAttempts: aiMaxAttempts,
+              windowMs: aiWindowMs,
+            },
+            {
+              bucketKey: `ai:ip:${getClientIp(req)}`,
+              maxAttempts: aiMaxAttempts * 2,
+              windowMs: aiWindowMs,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many Gemini requests. Please wait a moment and try again.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!aiAllowed) return;
+
         const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         const excluded = new Set(Array.isArray(body.excludeIds) ? body.excludeIds : []);
-        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
-        if (account.authMode === 'supabase') {
-          const { state } = await supabaseAuthManager.loadUserState(account.supabaseUser.id);
-          for (const e of state.activeQueue || []) excluded.add(e.id);
-          for (const e of state.archived || []) excluded.add(e.id);
-        } else if (account.authMode === 'session') {
-          for (const e of account.session.activeQueue || []) excluded.add(e.id);
-          for (const e of account.session.archived || []) excluded.add(e.id);
-        }
+        const { state } = await supabaseAuthManager.loadUserState(account.supabaseUser.id);
+        for (const e of state.activeQueue || []) excluded.add(e.id);
+        for (const e of state.archived || []) excluded.add(e.id);
+
         const eligible = getEligiblePool(effectiveCatalog, body.filters, excluded);
         if (eligible.length === 0) {
           return sendJson(
@@ -1235,19 +1291,33 @@ export function createAppHandler({
 
       if (req.method === 'GET' && pathname === '/api/recommendations') {
         const now = Date.now();
+        const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
         const { recState, meta } = await getFreshRecommendationsContext(now);
-        return sendJson(res, 200, {
-          ...recState,
-          quota: meta.quota,
-          nextSyncAt: meta.nextSyncAt,
-          geminiConfigured: autofillService.isConfigured(),
-          adminPinRequired: Boolean(cleanAdminPin),
-          serverNow: now,
-        });
+        const safeRecState = sanitizeRecommendationsStateForClient(recState);
+        return sendJson(
+          res,
+          200,
+          {
+            ...safeRecState,
+            quota: meta.quota,
+            nextSyncAt: meta.nextSyncAt,
+            ...(account.authMode === 'supabase'
+              ? {
+                  geminiConfigured: autofillService.isConfigured(),
+                  adminPinRequired: true,
+                }
+              : {}),
+            serverNow: now,
+          },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/autofill') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
         const body = await readJsonBody(req);
         const rawTitle =
           typeof body.title === 'string'
@@ -1257,7 +1327,12 @@ export function createAppHandler({
                 .trim()
             : '';
         if (!rawTitle || rawTitle.length > 120) {
-          return sendJson(res, 400, { error: 'Title is required (1–120 characters).' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Title is required (1–120 characters).' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
         const yearHint = typeof body.yearHint === 'string' ? body.yearHint.trim().slice(0, 24) : '';
         const typeHint =
@@ -1265,16 +1340,25 @@ export function createAppHandler({
             ? body.typeHint
             : 'movie';
 
-        const now = Date.now();
-        const limitCheck = autofillLimiter.checkAndRecord(getClientIp(req), now);
-        if (!limitCheck.allowed) {
-          return sendJson(
-            res,
-            429,
-            { error: 'Too many auto-fill requests. Please wait a moment and try again.' },
-            { 'Retry-After': String(Math.ceil(limitCheck.retryAfterMs / 1000)) },
-          );
-        }
+        const aiAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `ai:user:${account.supabaseUser.id}`,
+              maxAttempts: aiMaxAttempts,
+              windowMs: aiWindowMs,
+            },
+            {
+              bucketKey: `ai:ip:${getClientIp(req)}`,
+              maxAttempts: aiMaxAttempts * 2,
+              windowMs: aiWindowMs,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many auto-fill requests. Please wait a moment and try again.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!aiAllowed) return;
 
         const result = await autofillService.autofillTitle({
           title: rawTitle,
@@ -1287,61 +1371,156 @@ export function createAppHandler({
           recState,
           catalog,
         );
-        return sendJson(res, 200, { ...result, duplicateStatus, serverNow: now });
+        return sendJson(
+          res,
+          200,
+          { ...result, duplicateStatus, serverNow: now },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/check-duplicate') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const dupGate = await rateLimiter.consume({
+          bucketKey: `rec-dup:user:${account.supabaseUser.id}`,
+          maxAttempts: 30,
+          windowMs: 5 * 60 * 1000,
+          nowMs: now,
+        });
+        if (!dupGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many duplicate check requests. Please wait a moment.',
+            dupGate.retryAfterMs,
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
         const body = await readJsonBody(req);
         if (typeof body.title !== 'string') {
-          return sendJson(res, 400, { error: 'Title must be a string.' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Title must be a string.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
-        const now = Date.now();
         const { recState } = await getFreshRecommendationsContext(now);
         const duplicateStatus = checkRecommendationDuplicate(
           { title: body.title, year: typeof body.year === 'string' ? body.year : '' },
           recState,
           catalog,
         );
-        return sendJson(res, 200, { duplicateStatus, serverNow: now });
+        return sendJson(
+          res,
+          200,
+          { duplicateStatus, serverNow: now },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations') {
         requireJsonContentType(req);
-        const body = await readJsonBody(req);
         const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const createAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `rec-create:user:${account.supabaseUser.id}`,
+              maxAttempts: 10,
+              windowMs: 15 * 60 * 1000,
+            },
+            {
+              bucketKey: `rec-create:ip:${getClientIp(req)}`,
+              maxAttempts: 20,
+              windowMs: 15 * 60 * 1000,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many recommendation submissions. Please wait a few minutes.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!createAllowed) return;
+        const body = await readJsonBody(req);
         const outcome = await updateRecommendationsCas(now, (recState) => {
-          const added = addPendingRecommendation(recState, body, catalog, now, batchQuota);
+          const added = addPendingRecommendation(
+            recState,
+            body,
+            catalog,
+            now,
+            batchQuota,
+            account.supabaseUser.id,
+          );
           const meta = buildRecommendationsMeta(added.state, batchQuota, now);
           return {
             changed: true,
             next: added.state,
             value: {
-              accepted: added.accepted,
+              accepted: sanitizeRecommendationForClient(added.accepted, false),
               autoSynced: added.autoSynced,
               duplicateOfCatalog: added.duplicateOfCatalog,
-              state: added.state,
+              state: sanitizeRecommendationsStateForClient(added.state),
               catalogMeta: meta,
             },
           };
         });
-        return sendJson(res, 201, { ...outcome, serverNow: now });
+        return sendJson(
+          res,
+          201,
+          { ...outcome, serverNow: now },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/vote') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const voteAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `rec-vote:user:${account.supabaseUser.id}`,
+              maxAttempts: 30,
+              windowMs: 5 * 60 * 1000,
+            },
+            {
+              bucketKey: `rec-vote:ip:${getClientIp(req)}`,
+              maxAttempts: 60,
+              windowMs: 5 * 60 * 1000,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many vote requests. Please wait a moment.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!voteAllowed) return;
         const body = await readJsonBody(req);
         const hasPendingId = typeof body.pendingId === 'string' && body.pendingId.trim().length > 0;
         const hasId = typeof body.id === 'string' && body.id.trim().length > 0;
         if (!hasPendingId && !hasId) {
-          return sendJson(res, 400, { error: 'Provide pendingId or id to vote.' });
+          return sendJson(
+            res,
+            400,
+            { error: 'Provide pendingId or id to vote.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
         }
-        const now = Date.now();
+        const voterLabel =
+          typeof body.voterName === 'string' && body.voterName.trim()
+            ? body.voterName
+            : account.supabaseUser.email?.split('@')[0] || 'Friend';
         const outcome = await updateRecommendationsCas(now, (recState) => {
           const voted = voteRecommendation(
             recState,
             { pendingId: body.pendingId, id: body.id },
-            typeof body.voterName === 'string' ? body.voterName : 'Friend',
+            voterLabel,
+            account.supabaseUser.id,
           );
           const meta = buildRecommendationsMeta(voted.state, batchQuota, now);
           return {
@@ -1351,32 +1530,52 @@ export function createAppHandler({
               voted: !voted.alreadyVoted,
               alreadyVoted: voted.alreadyVoted,
               kind: voted.kind,
-              entry: voted.entry,
-              state: voted.state,
+              entry: sanitizeRecommendationForClient(voted.entry, voted.kind === 'active'),
+              state: sanitizeRecommendationsStateForClient(voted.state),
               catalogMeta: meta,
             },
           };
         });
-        return sendJson(res, 200, { ...outcome, serverNow: now });
+        return sendJson(
+          res,
+          200,
+          { ...outcome, serverNow: now },
+          buildSetCookieHeaderMap(account.setCookies),
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/verify-pin') {
         requireJsonContentType(req);
-        const body = await readJsonBody(req);
         const now = Date.now();
-        if (!requireAdminPin(req, res, body, now)) return;
-        return sendJson(res, 200, {
-          ok: true,
-          required: Boolean(cleanAdminPin),
-          serverNow: now,
-        });
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const body = await readJsonBody(req);
+        const cookieHeaders = buildSetCookieHeaderMap(account.setCookies);
+        if (!(await requireAdminPin(req, res, body, now, account.supabaseUser.id, cookieHeaders))) {
+          return;
+        }
+        return sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            required: true,
+            serverNow: now,
+          },
+          cookieHeaders,
+        );
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/sync') {
         requireJsonContentType(req);
-        const body = await readJsonBody(req);
         const now = Date.now();
-        if (!requireAdminPin(req, res, body, now)) return;
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const body = await readJsonBody(req);
+        const cookieHeaders = buildSetCookieHeaderMap(account.setCookies);
+        if (!(await requireAdminPin(req, res, body, now, account.supabaseUser.id, cookieHeaders))) {
+          return;
+        }
         const outcome = await serializeRecommendationsState(() =>
           store.updateRecommendations((loaded) => {
             const synced = applyBatchSync(loaded, catalog, now);
@@ -1386,25 +1585,30 @@ export function createAppHandler({
               next: synced.state,
               value: {
                 syncedCount: synced.syncedCount,
-                state: synced.state,
+                state: sanitizeRecommendationsStateForClient(synced.state),
                 catalogMeta: meta,
               },
             };
           }),
         );
-        return sendJson(res, 200, { ...outcome, serverNow: now });
+        return sendJson(res, 200, { ...outcome, serverNow: now }, cookieHeaders);
       }
 
       if (req.method === 'POST' && pathname === '/api/recommendations/remove') {
         requireJsonContentType(req);
+        const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
         const body = await readJsonBody(req);
+        const cookieHeaders = buildSetCookieHeaderMap(account.setCookies);
         const hasPendingId = typeof body.pendingId === 'string' && body.pendingId.trim().length > 0;
         const hasId = typeof body.id === 'string' && body.id.trim().length > 0;
         if (!hasPendingId && !hasId) {
-          return sendJson(res, 400, { error: 'Provide pendingId or id to remove.' });
+          return sendJson(res, 400, { error: 'Provide pendingId or id to remove.' }, cookieHeaders);
         }
-        const now = Date.now();
-        if (!requireAdminPin(req, res, body, now)) return;
+        if (!(await requireAdminPin(req, res, body, now, account.supabaseUser.id, cookieHeaders))) {
+          return;
+        }
         const outcome = await updateRecommendationsCas(now, (recState) => {
           const rem = removeRecommendation(recState, { pendingId: body.pendingId, id: body.id });
           if (!rem.removed) return null;
@@ -1412,13 +1616,17 @@ export function createAppHandler({
           return {
             changed: true,
             next: rem.state,
-            value: { removed: true, state: rem.state, catalogMeta: meta },
+            value: {
+              removed: true,
+              state: sanitizeRecommendationsStateForClient(rem.state),
+              catalogMeta: meta,
+            },
           };
         });
         if (!outcome) {
-          return sendJson(res, 404, { error: 'Recommendation not found.' });
+          return sendJson(res, 404, { error: 'Recommendation not found.' }, cookieHeaders);
         }
-        return sendJson(res, 200, { ...outcome, serverNow: now });
+        return sendJson(res, 200, { ...outcome, serverNow: now }, cookieHeaders);
       }
 
       if (req.method === 'GET' && pathname === '/api/state') {
@@ -1453,12 +1661,12 @@ export function createAppHandler({
             buildSetCookieHeaderMap(account.setCookies),
           );
         }
-        const state = await getFreshState(now);
         return sendJson(
           res,
           200,
           {
-            ...state,
+            activeQueue: [],
+            archived: [],
             authMode: 'guest',
             supabaseUser: null,
             serverNow: now,
@@ -1481,8 +1689,22 @@ export function createAppHandler({
         const now = Date.now();
         const account = await resolveRequestAccountContext(req, now, pendingSetCookies);
         const isStateless = body.stateless === true;
-        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         if (isStateless) {
+          const spinGate = await rateLimiter.consume({
+            bucketKey: `spin-stateless:ip:${getClientIp(req)}`,
+            maxAttempts: statelessSpinMaxPerWindow,
+            windowMs: publicWindowMs,
+            nowMs: now,
+          });
+          if (!spinGate.allowed) {
+            return sendRateLimit429(
+              res,
+              'Too many spin requests. Please wait a moment and try again.',
+              spinGate.retryAfterMs,
+              buildSetCookieHeaderMap(account.setCookies),
+            );
+          }
+          const { effectiveCatalog } = await getFreshRecommendationsContext(now);
           const selected = pickRandomEligibleTitle(effectiveCatalog, body.filters, new Set(callerExcluded));
           if (!selected) {
             return sendJson(
@@ -1504,6 +1726,16 @@ export function createAppHandler({
           );
         }
 
+        if (account.authMode === 'guest') {
+          return sendJson(
+            res,
+            401,
+            { error: 'Authentication required to save watchlist spins.' },
+            buildSetCookieHeaderMap(account.setCookies),
+          );
+        }
+
+        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         const spinResult = await executeAccountSpin({
           account,
           now,
@@ -1511,17 +1743,6 @@ export function createAppHandler({
           filters: body.filters,
           callerExcluded,
         });
-        if (account.authMode === 'guest') {
-          return sendJson(
-            res,
-            200,
-            {
-              selected: spinResult.selected,
-              state: { ...spinResult.state, serverNow: now },
-            },
-            buildSetCookieHeaderMap(account.setCookies),
-          );
-        }
         return sendJson(
           res,
           200,
@@ -1545,7 +1766,7 @@ export function createAppHandler({
         return await handleWatchlistItemMutation(
           req,
           res,
-          { requireAuth: false, sessionShape: false, buildMutator: (body, now) => (st) => addSelection(st, body.id, now) },
+          { requireAuth: true, sessionShape: false, buildMutator: (body, now) => (st) => addSelection(st, body.id, now) },
           pendingSetCookies,
         );
       }
@@ -1554,7 +1775,7 @@ export function createAppHandler({
         return await handleWatchlistItemMutation(
           req,
           res,
-          { requireAuth: false, sessionShape: false, buildMutator: (body) => (st) => restoreItem(st, body.id) },
+          { requireAuth: true, sessionShape: false, buildMutator: (body) => (st) => restoreItem(st, body.id) },
           pendingSetCookies,
         );
       }
@@ -1564,7 +1785,7 @@ export function createAppHandler({
           req,
           res,
           {
-            requireAuth: false,
+            requireAuth: true,
             sessionShape: false,
             buildMutator: (body, now) => {
               const hasRatingPayload = body.rating !== undefined || body.note !== undefined;
@@ -1581,7 +1802,7 @@ export function createAppHandler({
           req,
           res,
           {
-            requireAuth: false,
+            requireAuth: true,
             sessionShape: false,
             buildMutator: (body, now) => (st) =>
               rateArchivedItem(st, body.id, { rating: body.rating, note: body.note }, now),
@@ -1854,17 +2075,20 @@ export function createAppHandler({
         }
         const now = Date.now();
         const clientIp = getClientIp(req);
-        const gate = authRateLimiter.checkSignup(clientIp, now);
-        if (gate.blocked) {
-          return sendJson(
+        const signupGate = await rateLimiter.consume({
+          bucketKey: `sb-signup:${clientIp}`,
+          maxAttempts: authMaxRegistrations,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!signupGate.allowed) {
+          return sendRateLimit429(
             res,
-            429,
-            { error: 'Too many signup attempts. Please wait a few minutes.' },
-            { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+            'Too many signup attempts. Please wait a few minutes.',
+            signupGate.retryAfterMs,
           );
         }
         const body = await readJsonBody(req);
-        authRateLimiter.recordSignup(clientIp, now);
         const result = await supabaseAuthManager.signUp({
           email: body.email,
           password: body.password,
@@ -1910,14 +2134,33 @@ export function createAppHandler({
         const now = Date.now();
         const clientIp = getClientIp(req);
         const emailKey = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-        const gate = authRateLimiter.checkLogin(clientIp, emailKey, now);
-        if (gate.blocked) {
-          return sendJson(
+        const ipGate = await rateLimiter.check({
+          bucketKey: `sb-login-ip:${clientIp}`,
+          maxAttempts: authMaxAttempts * 3,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!ipGate.allowed) {
+          return sendRateLimit429(
             res,
-            429,
-            { error: 'Too many login attempts. Please wait a few minutes.' },
-            { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+            'Too many login attempts. Please wait a few minutes.',
+            ipGate.retryAfterMs,
           );
+        }
+        if (emailKey) {
+          const pairGate = await rateLimiter.check({
+            bucketKey: `sb-login-pair:${clientIp}::${emailKey}`,
+            maxAttempts: authMaxAttempts,
+            windowMs: authWindowMs,
+            nowMs: now,
+          });
+          if (!pairGate.allowed) {
+            return sendRateLimit429(
+              res,
+              'Too many login attempts. Please wait a few minutes.',
+              pairGate.retryAfterMs,
+            );
+          }
         }
         try {
           const result = await supabaseAuthManager.signIn({
@@ -1925,7 +2168,12 @@ export function createAppHandler({
             password: body.password,
             req,
           });
-          authRateLimiter.clearLoginFailures(clientIp, emailKey);
+          if (emailKey) {
+            await rateLimiter.reset({
+              bucketKey: `sb-login-pair:${clientIp}::${emailKey}`,
+              nowMs: now,
+            });
+          }
           return sendJson(
             res,
             200,
@@ -1943,7 +2191,20 @@ export function createAppHandler({
           );
         } catch (err) {
           if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
-            authRateLimiter.recordLoginFailure(clientIp, emailKey, now);
+            await rateLimiter.consume({
+              bucketKey: `sb-login-ip:${clientIp}`,
+              maxAttempts: authMaxAttempts * 3,
+              windowMs: authWindowMs,
+              nowMs: now,
+            });
+            if (emailKey) {
+              await rateLimiter.consume({
+                bucketKey: `sb-login-pair:${clientIp}::${emailKey}`,
+                maxAttempts: authMaxAttempts,
+                windowMs: authWindowMs,
+                nowMs: now,
+              });
+            }
           }
           throw err;
         }
@@ -1957,13 +2218,30 @@ export function createAppHandler({
         const body = await readJsonBody(req);
         const now = Date.now();
         const clientIp = getClientIp(req);
-        const gate = authRateLimiter.checkComplete(clientIp, now);
-        if (gate.blocked) {
-          return sendJson(
+        const failGate = await rateLimiter.check({
+          bucketKey: `sb-complete-fail:${clientIp}`,
+          maxAttempts: authMaxAttempts,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!failGate.allowed) {
+          return sendRateLimit429(
             res,
-            429,
-            { error: 'Too many authentication attempts. Please wait a few minutes.' },
-            { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) },
+            'Too many authentication attempts. Please wait a few minutes.',
+            failGate.retryAfterMs,
+          );
+        }
+        const totalGate = await rateLimiter.check({
+          bucketKey: `sb-complete-total:${clientIp}`,
+          maxAttempts: authMaxAttempts * 3,
+          windowMs: authWindowMs,
+          nowMs: now,
+        });
+        if (!totalGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many authentication attempts. Please wait a few minutes.',
+            totalGate.retryAfterMs,
           );
         }
         try {
@@ -1973,7 +2251,12 @@ export function createAppHandler({
             expiresIn: body.expiresIn ?? body.expires_in,
             req,
           });
-          authRateLimiter.recordCompleteTotal(clientIp, now);
+          await rateLimiter.consume({
+            bucketKey: `sb-complete-total:${clientIp}`,
+            maxAttempts: authMaxAttempts * 3,
+            windowMs: authWindowMs,
+            nowMs: now,
+          });
           return sendJson(
             res,
             200,
@@ -1991,7 +2274,18 @@ export function createAppHandler({
           );
         } catch (err) {
           if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
-            authRateLimiter.recordCompleteFailure(clientIp, now);
+            await rateLimiter.consume({
+              bucketKey: `sb-complete-fail:${clientIp}`,
+              maxAttempts: authMaxAttempts,
+              windowMs: authWindowMs,
+              nowMs: now,
+            });
+            await rateLimiter.consume({
+              bucketKey: `sb-complete-total:${clientIp}`,
+              maxAttempts: authMaxAttempts * 3,
+              windowMs: authWindowMs,
+              nowMs: now,
+            });
           }
           throw err;
         }
@@ -2027,8 +2321,29 @@ export function createAppHandler({
 
       if (req.method === 'POST' && pathname === '/api/rooms') {
         requireJsonContentType(req);
-        const body = await readJsonBody(req);
         const now = Date.now();
+        const account = await requireSupabaseAccount(req, res, now, pendingSetCookies);
+        if (!account) return;
+        const roomAllowed = await enforceDualRateLimit({
+          checks: [
+            {
+              bucketKey: `room-create:user:${account.supabaseUser.id}`,
+              maxAttempts: 10,
+              windowMs: 15 * 60 * 1000,
+            },
+            {
+              bucketKey: `room-create:ip:${getClientIp(req)}`,
+              maxAttempts: 20,
+              windowMs: 15 * 60 * 1000,
+            },
+          ],
+          now,
+          res,
+          message: 'Too many room creation requests. Please wait a few minutes.',
+          extraHeaders: buildSetCookieHeaderMap(account.setCookies),
+        });
+        if (!roomAllowed) return;
+        const body = await readJsonBody(req);
         const { room, hostCookieHeader } = await roomManager.createRoom({
           hostName: body.hostName,
           filters: normalizeRoomFiltersInput(body.filters),
@@ -2042,7 +2357,7 @@ export function createAppHandler({
             shareUrl: `/?room=${room.code}`,
             serverNow: now,
           },
-          buildSetCookieHeaderMap(hostCookieHeader),
+          buildSetCookieHeaderMap(account.setCookies, hostCookieHeader),
         );
       }
 
@@ -2051,8 +2366,41 @@ export function createAppHandler({
         const rawCode = roomMatch[1];
         if (req.method === 'GET') {
           const now = Date.now();
+          const clientIp = getClientIp(req);
+          const missGate = await rateLimiter.check({
+            bucketKey: `room-miss:ip:${clientIp}`,
+            maxAttempts: roomMaxMissesPerWindow,
+            windowMs: roomLookupWindowMs,
+            nowMs: now,
+          });
+          if (!missGate.allowed) {
+            return sendRateLimit429(
+              res,
+              'Too many room lookup attempts. Please wait a few minutes.',
+              missGate.retryAfterMs,
+            );
+          }
+          const readGate = await rateLimiter.consume({
+            bucketKey: `room-read:ip:${clientIp}`,
+            maxAttempts: roomMaxReadsPerWindow,
+            windowMs: roomLookupWindowMs,
+            nowMs: now,
+          });
+          if (!readGate.allowed) {
+            return sendRateLimit429(
+              res,
+              'Too many room requests. Please wait a moment and try again.',
+              readGate.retryAfterMs,
+            );
+          }
           const room = await roomManager.getRoom(rawCode, req);
           if (!room) {
+            await rateLimiter.consume({
+              bucketKey: `room-miss:ip:${clientIp}`,
+              maxAttempts: roomMaxMissesPerWindow,
+              windowMs: roomLookupWindowMs,
+              nowMs: now,
+            });
             return sendJson(res, 404, { error: 'Watch room not found or expired.' });
           }
           return sendJson(res, 200, { room, serverNow: now });
@@ -2194,8 +2542,22 @@ export function createAppHandler({
       }
 
       if (req.method === 'GET' && pathname === '/api/where-to-watch') {
+        const now = Date.now();
+        const whereGate = await rateLimiter.consume({
+          bucketKey: `where:ip:${getClientIp(req)}`,
+          maxAttempts: whereMaxPerWindow,
+          windowMs: publicWindowMs,
+          nowMs: now,
+        });
+        if (!whereGate.allowed) {
+          return sendRateLimit429(
+            res,
+            'Too many provider lookup requests. Please wait a moment and try again.',
+            whereGate.retryAfterMs,
+          );
+        }
         const id = reqUrl.searchParams.get('id');
-        const { effectiveCatalog } = await getFreshRecommendationsContext(Date.now());
+        const { effectiveCatalog } = await getFreshRecommendationsContext(now);
         if (!id || !effectiveCatalog.allItemsById.has(id)) {
           return sendJson(res, 400, { error: 'Invalid title id.' });
         }
